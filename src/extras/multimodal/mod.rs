@@ -88,6 +88,7 @@ pub fn persist_bytes(
             "attachment exceeds size limit",
         ));
     }
+    let mut image_size = None;
     if mime.starts_with("image/") {
         let info = crate::extras::image_validate::validate(data)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
@@ -97,6 +98,7 @@ pub fn persist_bytes(
                     "attachment does not contain supported image data",
                 )
             })?;
+        image_size = Some((info.width, info.height));
         if info.mime != mime {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -112,12 +114,13 @@ pub fn persist_bytes(
         .unwrap_or("media");
     let stored_name = format!("{}.{}", Uuid::new_v4(), extension);
     std::fs::write(dir.join(&stored_name), data)?;
-    Ok(SessionAttachment {
-        filename: CompactString::new(filename),
-        stored_name: CompactString::new(stored_name),
-        mime: CompactString::new(mime),
-        size_bytes: data.len() as u64,
-    })
+    Ok(SessionAttachment::new(
+        filename,
+        stored_name,
+        mime,
+        data,
+        image_size,
+    ))
 }
 
 pub fn load_persisted_attachment(

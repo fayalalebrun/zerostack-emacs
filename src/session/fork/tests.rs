@@ -23,12 +23,7 @@ impl Drop for TestData {
 }
 
 fn attachment(name: &str) -> SessionAttachment {
-    SessionAttachment {
-        filename: name.into(),
-        stored_name: name.into(),
-        mime: "image/png".into(),
-        size_bytes: 5,
-    }
+    SessionAttachment::from_stored(name, name, "image/png", 5)
 }
 
 fn load(session: &Session) -> Session {

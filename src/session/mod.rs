@@ -27,12 +27,122 @@ pub enum MessageRole {
     SubagentToolCall,
 }
 
+/// What an attachment costs the model. The provider bills images and audio far
+/// above their byte size, so each kind carries its own token estimate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Audio,
+    Document,
+    #[default]
+    Other,
+}
+
+impl AttachmentKind {
+    pub fn of_mime(mime: &str) -> Self {
+        if mime.starts_with("image/") {
+            Self::Image
+        } else if mime.starts_with("audio/") {
+            Self::Audio
+        } else if mime.starts_with("text/")
+            || mime.contains("json")
+            || mime.contains("pdf")
+            || mime.contains("xml")
+            || mime.contains("csv")
+        {
+            Self::Document
+        } else {
+            Self::Other
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionAttachment {
     pub filename: CompactString,
     pub stored_name: CompactString,
     pub mime: CompactString,
     pub size_bytes: u64,
+    /// Media class, so compaction and accounting treat it precisely.
+    #[serde(default)]
+    pub kind: AttachmentKind,
+    /// Tokens this attachment adds to every request that carries it.
+    #[serde(default)]
+    pub token_estimate: u64,
+    /// Measured audio duration, when the container exposes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+}
+impl SessionAttachment {
+    /// Build an attachment record with its model cost already resolved.
+    ///
+    /// `data` is the payload being stored, so audio duration and image size are
+    /// measured once instead of being guessed at every request.
+    pub fn new(
+        filename: impl Into<CompactString>,
+        stored_name: impl Into<CompactString>,
+        mime: impl Into<CompactString>,
+        data: &[u8],
+        image_size: Option<(u32, u32)>,
+    ) -> Self {
+        use crate::extras::truncate::{
+            estimate_audio_tokens, estimate_document_tokens, estimate_image_tokens, wav_duration_ms,
+        };
+        let mime = mime.into();
+        let kind = AttachmentKind::of_mime(&mime);
+        let duration_ms = if kind == AttachmentKind::Audio {
+            wav_duration_ms(data)
+        } else {
+            None
+        };
+        let token_estimate = match kind {
+            AttachmentKind::Image => match image_size {
+                Some((width, height)) => estimate_image_tokens(width, height),
+                None => estimate_document_tokens(data.len()),
+            },
+            AttachmentKind::Audio => estimate_audio_tokens(duration_ms, data.len()),
+            AttachmentKind::Document | AttachmentKind::Other => {
+                estimate_document_tokens(data.len())
+            }
+        };
+        Self {
+            filename: filename.into(),
+            stored_name: stored_name.into(),
+            mime,
+            size_bytes: data.len() as u64,
+            kind,
+            token_estimate,
+            duration_ms,
+        }
+    }
+
+    /// Rebuild a record from stored metadata when the payload is not at hand.
+    pub fn from_stored(
+        filename: impl Into<CompactString>,
+        stored_name: impl Into<CompactString>,
+        mime: impl Into<CompactString>,
+        size_bytes: u64,
+    ) -> Self {
+        use crate::extras::truncate::{estimate_audio_tokens, estimate_document_tokens};
+        let mime = mime.into();
+        let kind = AttachmentKind::of_mime(&mime);
+        let token_estimate = match kind {
+            AttachmentKind::Audio => estimate_audio_tokens(None, size_bytes as usize),
+            AttachmentKind::Image | AttachmentKind::Document | AttachmentKind::Other => {
+                estimate_document_tokens(size_bytes as usize)
+            }
+        };
+        Self {
+            filename: filename.into(),
+            stored_name: stored_name.into(),
+            mime,
+            size_bytes,
+            kind,
+            token_estimate,
+            duration_ms: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +547,10 @@ pub struct Session {
     #[cfg(feature = "subagents")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagents_enabled: Option<bool>,
+    /// Fingerprints of the context sections the model has already been given.
+    /// Ids map to content hashes; see `agent::world_state`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub world_state: std::collections::BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<CompactString>,
     /// Requested Codex processing tier. Other providers ignore this preference.
@@ -618,6 +732,7 @@ impl Session {
             reasoning_enabled: true,
             #[cfg(feature = "subagents")]
             subagents_enabled: None,
+            world_state: std::collections::BTreeMap::new(),
             reasoning_effort: None,
             service_tier: None,
             overhead_tokens: 0,
@@ -769,6 +884,9 @@ impl Session {
             .iter()
             .rposition(|message| message.role == MessageRole::User)
             .unwrap_or(0);
+        // Publish the provider's real figures before they are moved into the
+        // record, so `get_context_remaining` answers with billed tokens.
+        self.sync_context_usage(Some(usage));
         self.provider_calls.push(SessionProviderCall {
             message_index,
             call_index,
@@ -779,6 +897,28 @@ impl Session {
             duration_ms,
         });
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
+    }
+
+    /// Publish current context pressure for the `get_context_remaining` tool.
+    /// `used` is the provider's reported figure when one is available; otherwise
+    /// the local estimate, which excludes tool schemas but is the best guess.
+    pub fn sync_context_usage(&self, used: Option<crate::event::TokenUsage>) {
+        if self.context_window == 0 {
+            crate::agent::tools::context_remaining::clear_context_usage();
+            return;
+        }
+        let used = used
+            .map(crate::session::SessionTokenUsage::from)
+            .map(|usage| usage.context_tokens())
+            .filter(|tokens| *tokens > 0)
+            .unwrap_or_else(|| self.effective_context_tokens());
+        crate::agent::tools::context_remaining::set_context_usage(
+            crate::agent::tools::context_remaining::ContextUsage {
+                window: self.context_window,
+                used,
+                reserve: 0,
+            },
+        );
     }
 
     pub fn add_message_with_reasoning(
@@ -1184,6 +1324,19 @@ impl Session {
         cut_idx
     }
 
+    /// Emit any context section the model has not seen, has seen an older version
+    /// of, or that no longer applies. Returns how many messages were appended.
+    pub fn apply_world_state(&mut self, sections: &[crate::agent::world_state::Section]) -> usize {
+        let previous = crate::agent::world_state::Snapshot::from_map(self.world_state.clone());
+        let diff = crate::agent::world_state::diff(sections, &previous);
+        self.world_state = diff.snapshot.into_map();
+        let count = diff.messages.len();
+        for message in diff.messages {
+            self.add_message(MessageRole::System, &message);
+        }
+        count
+    }
+
     pub fn needs_compaction(&self, reserve_tokens: u64) -> bool {
         if self.context_window == 0 {
             return false;
@@ -1208,6 +1361,61 @@ impl Session {
             }
         }
         (None, 0)
+    }
+
+    /// Render the state that must survive compaction even though it is only
+    /// implied by the transcript: the active goal, the todo list, and the most
+    /// recent tool results.
+    ///
+    /// `recent_tool_outputs` bounds how many tool results are kept and
+    /// `byte_budget` bounds their combined size. Returns an empty string when
+    /// there is nothing worth carrying.
+    pub fn compaction_state_block(&self, recent_tool_outputs: usize, byte_budget: usize) -> String {
+        let mut block = String::new();
+
+        if let Some(goal) = &self.goal {
+            block.push_str("\n\n## Active goal\n");
+            block.push_str(&format!(
+                "status: {} | priority: {}\n{}",
+                goal.status, goal.priority, goal.content
+            ));
+        }
+
+        let todos = crate::agent::tools::todo::snapshot();
+        if !todos.trim().is_empty() {
+            block.push_str("\n\n## Todo list\n");
+            block.push_str(todos.trim());
+        }
+
+        if recent_tool_outputs > 0 {
+            let mut kept: Vec<&SessionMessage> = self
+                .messages
+                .iter()
+                .filter(|message| message.role == MessageRole::ToolResult)
+                .rev()
+                .take(recent_tool_outputs)
+                .collect();
+            kept.reverse();
+            if !kept.is_empty() {
+                let per_message = byte_budget / kept.len();
+                block.push_str("\n\n## Recent tool output (compacted)\n");
+                for message in kept {
+                    let name = message
+                        .tool_result
+                        .as_ref()
+                        .map(|result| result.name.as_str())
+                        .unwrap_or("tool");
+                    let body = crate::extras::truncate::truncate_cjk(
+                        message.content.as_str(),
+                        per_message,
+                        " …",
+                    );
+                    block.push_str(&format!("\n### {name}\n{body}\n"));
+                }
+            }
+        }
+
+        block.trim_end().to_string()
     }
 
     pub fn compress(&mut self, summary: String, first_kept_index: usize, token_savings: u64) {
@@ -1252,6 +1460,18 @@ impl Session {
             token_savings,
             created_at: CompactString::new(chrono::Utc::now().to_rfc3339()),
         });
+
+        // Sections whose marker survived compaction are still in front of the
+        // model; the rest must be re-emitted on the next turn.
+        let retained = self
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let snapshot = crate::agent::world_state::Snapshot::from_map(self.world_state.clone());
+        self.world_state =
+            crate::agent::world_state::retained_snapshot(&snapshot, &retained).into_map();
 
         // Compaction reindexes messages, so the calibration anchor no longer
         // lines up. Drop it; the next completed turn re-anchors.

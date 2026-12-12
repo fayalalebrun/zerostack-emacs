@@ -1,4 +1,5 @@
 pub(crate) mod bash;
+pub(crate) mod context_remaining;
 pub(crate) mod crc;
 pub(crate) mod edit;
 pub(crate) mod find_files;
@@ -154,9 +155,12 @@ pub(crate) fn truncate_live_tool_output(tool_name: &str, output: &str) -> String
                 .to_string()
         });
 
-    format!(
+    // The char-based cap above bounds the live view; the model policy bounds
+    // what the provider actually bills, so apply it last as a hard ceiling.
+    let bounded = crate::extras::truncate::apply_tool_policy(&format!(
         "{head}\n\n[tool output truncated for live model context: {output_chars} characters; {omitted} omitted]{saved}\n\n{tail}"
-    )
+    ));
+    bounded
 }
 
 pub(crate) fn register_read_context_metadata(output: &str, paths: Vec<String>) {

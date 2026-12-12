@@ -309,6 +309,8 @@ async fn spawn_merge_agent(
         branch_delete_flag = branch_delete_flag
     );
     session.add_message(MessageRole::User, &prompt);
+    // Unchanged sections cost nothing; changed ones are announced once.
+    session.apply_world_state(&crate::agent::builder::build_sections(context));
     let history = crate::agent::runner::convert_history(session);
     #[cfg(feature = "mcp")]
     let mcp_ref = ensure_mcp_manager(mcp_manager, cfg).await;
@@ -460,12 +462,22 @@ async fn start_main_run(
     {
         let session_id = session.id.clone();
         let message = session.messages.last_mut().expect("user message was added");
+        let mut attachment_tokens = 0u64;
         for attachment in &media {
             match crate::extras::multimodal::persist_attachment(&session_id, attachment) {
-                Ok(attachment) => message.attachments.push(attachment),
+                Ok(attachment) => {
+                    // Media is billed far above its byte size; charge the message
+                    // and the session so compaction sees the real pressure.
+                    attachment_tokens = attachment_tokens.saturating_add(attachment.token_estimate);
+                    message.attachments.push(attachment)
+                }
                 Err(error) => tracing::warn!("failed to persist session attachment: {error}"),
             }
         }
+        message.estimated_tokens = message.estimated_tokens.saturating_add(attachment_tokens);
+        session.total_estimated_tokens = session
+            .total_estimated_tokens
+            .saturating_add(attachment_tokens);
     }
     // Mark this message as the rollback target if the turn fails (see the
     // failed-send handling in the main event loop).

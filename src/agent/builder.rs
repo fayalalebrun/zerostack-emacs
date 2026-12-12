@@ -11,11 +11,101 @@ use crate::permission::ask::AskSender;
 use crate::permission::checker::PermCheck;
 use crate::sandbox::Sandbox;
 
-/// Assemble the system-prompt preamble every request carries: the base
-/// `SYSTEM_PROMPT`, tool-use guidance, context files (AGENTS.md, ARCHITECTURE.md,
-/// skills), working directory, `/add`ed files, memory, and the user
-/// `SUFFIX.md`. Extracted from [`build_agent_inner`] so its token cost can be
-/// estimated (see [`estimate_overhead`]) without building an `Agent`.
+/// When true, repository context travels as versioned section messages instead
+/// of inside the system prompt. The session-based UIs enable this so a change
+/// is announced once rather than re-sent on every request.
+static SECTIONS_AS_MESSAGES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sections_as_messages(enabled: bool) {
+    SECTIONS_AS_MESSAGES.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn sections_as_messages() -> bool {
+    SECTIONS_AS_MESSAGES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The part of the preamble that never changes: the base prompt and tool guidance.
+pub fn build_static_preamble() -> String {
+    let mut preamble = String::with_capacity(SYSTEM_PROMPT.len() + TODO_TOOLS_PROMPT.len() + 1);
+    preamble.push_str(SYSTEM_PROMPT);
+    preamble.push('\n');
+    preamble.push_str(TODO_TOOLS_PROMPT);
+    #[cfg(feature = "veles")]
+    preamble.push_str(crate::agent::prompt::CODE_SEARCH_PROMPT);
+    #[cfg(feature = "memory")]
+    preamble.push_str(crate::agent::prompt::MEMORY_TOOLS_PROMPT);
+    preamble
+}
+
+/// Repository context as versioned sections, one per source.
+pub fn build_sections(context: &ContextFiles) -> Vec<crate::agent::world_state::Section> {
+    use crate::agent::world_state::Section;
+    let mut sections = Vec::new();
+    if let Some(agents) = context
+        .agents
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        sections.push(Section::new("agents_md", agents));
+    }
+    if let Some(skills) = crate::context::skills::format_for_prompt(&context.skills)
+        .filter(|text| !text.trim().is_empty())
+    {
+        sections.push(Section::new("skills", skills));
+    }
+    #[cfg(feature = "archmd")]
+    if let Some(arch) = context
+        .architecture
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
+        sections.push(Section::new("architecture", arch));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd = cwd.display().to_string();
+        if !cwd.is_empty() {
+            sections.push(Section::new(
+                "working_dir",
+                format!("Current working directory: {cwd}"),
+            ));
+        }
+    }
+    #[cfg(feature = "memory")]
+    {
+        let mut block = String::new();
+        crate::extras::memory::append_memory_block(&mut block, context.memory.as_deref());
+        let block = block.trim();
+        if !block.is_empty() {
+            sections.push(Section::new("memory", block));
+        }
+    }
+    let mut extra = String::new();
+    for path in &context.extra_files {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if !extra.is_empty() {
+                extra.push_str("\n\n");
+            }
+            extra.push_str(&format!("Content of {}:\n{}", path.display(), content));
+        }
+    }
+    if !extra.trim().is_empty() {
+        sections.push(Section::new("extra_files", extra));
+    }
+    if let Some(suffix) =
+        crate::session::storage::load_suffix().filter(|text| !text.trim().is_empty())
+    {
+        sections.push(Section::new("suffix", suffix));
+    }
+    sections
+}
+
+/// Assemble the full system-prompt preamble: the static part plus repository
+/// context, working directory, `/add`ed files, memory, and `SUFFIX.md`.
+///
+/// Used by one-shot modes (print, subagent children, loop) that have no session
+/// history to carry section messages. Session-based UIs instead call
+/// [`build_static_preamble`] and emit [`build_sections`] through the session.
 pub fn build_preamble(context: &ContextFiles, _reasoning_enabled: bool) -> String {
     let suffix = crate::session::storage::load_suffix();
     let context_agents = context.agents.as_deref().unwrap_or("");
@@ -139,7 +229,11 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
     additional_params: Option<serde_json::Value>,
     #[cfg(feature = "mcp")] mcp_manager: Option<&McpClientManager>,
 ) -> Agent {
-    let preamble = build_preamble(context, reasoning_enabled);
+    let preamble = if sections_as_messages() {
+        build_static_preamble()
+    } else {
+        build_preamble(context, reasoning_enabled)
+    };
 
     let mut builder = AgentBuilder::new(model).preamble(&preamble);
 
@@ -207,7 +301,8 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                 permission.clone(),
                 ask_tx.clone(),
             ))
-            .tool(tools::UpdateGoal::new(permission.clone(), ask_tx.clone()));
+            .tool(tools::UpdateGoal::new(permission.clone(), ask_tx.clone()))
+            .tool(tools::context_remaining::ContextRemainingTool::new());
 
         #[cfg(feature = "subagents")]
         if crate::extras::subagents::is_enabled() {

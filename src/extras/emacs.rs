@@ -8445,12 +8445,12 @@ mod imp {
 
         #[test]
         fn user_lines_render_persisted_attachments() {
-            let attachment = crate::session::SessionAttachment {
-                filename: "clipboard.png".into(),
-                stored_name: "stored.png".into(),
-                mime: "image/png".into(),
-                size_bytes: 1024,
-            };
+            let attachment = crate::session::SessionAttachment::from_stored(
+                "clipboard.png",
+                "stored.png",
+                "image/png",
+                1024,
+            );
 
             let encoded = lines_to_sexp(&render_user_lines("describe this", &[attachment]));
 
@@ -10238,14 +10238,14 @@ mod imp {
                 session.add_message(MessageRole::User, "original prompt");
                 session.add_message(MessageRole::Assistant, "original answer");
                 session.add_message(MessageRole::User, "edit this prompt");
-                session.messages[2]
-                    .attachments
-                    .push(crate::session::SessionAttachment {
-                        filename: "draft.png".into(),
-                        stored_name: "draft.png".into(),
-                        mime: "image/png".into(),
-                        size_bytes: 5,
-                    });
+                session.messages[2].attachments.push(
+                    crate::session::SessionAttachment::from_stored(
+                        "draft.png",
+                        "draft.png",
+                        "image/png",
+                        5,
+                    ),
+                );
                 let media = crate::session::storage::media_dir(&session.id);
                 std::fs::create_dir_all(&media).unwrap();
                 std::fs::write(media.join("draft.png"), b"image").unwrap();

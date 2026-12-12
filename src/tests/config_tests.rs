@@ -310,7 +310,11 @@ fn opencode_go_context_override_and_unknown_model_fallback() {
 
 #[test]
 fn openai_codex_gpt_55_uses_codex_input_window() {
-    let cfg = Config::default();
+    // Pin the baked table: the live catalog, when present, would win.
+    let cfg = Config {
+        use_live_model_catalog: Some(false),
+        ..Config::default()
+    };
     assert_eq!(cfg.resolve_context_window("openai", "gpt-5.5"), 1_050_000);
     assert_eq!(
         cfg.resolve_context_window("openai-codex", "gpt-5.5"),
@@ -321,7 +325,10 @@ fn openai_codex_gpt_55_uses_codex_input_window() {
 
 #[test]
 fn openai_codex_gpt_56_reserves_truncation_tokens() {
-    let cfg = Config::default();
+    let cfg = Config {
+        use_live_model_catalog: Some(false),
+        ..Config::default()
+    };
     for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
         assert_eq!(cfg.resolve_context_window("openai", model), 372_000);
         assert_eq!(cfg.resolve_context_window("openai-codex", model), 362_000);
@@ -331,7 +338,10 @@ fn openai_codex_gpt_56_reserves_truncation_tokens() {
 
 #[test]
 fn openai_codex_keeps_smaller_catalog_limits() {
-    let cfg = Config::default();
+    let cfg = Config {
+        use_live_model_catalog: Some(false),
+        ..Config::default()
+    };
     assert_eq!(
         cfg.resolve_context_window("openai-codex", "gpt-5.3-codex-spark"),
         128_000

@@ -346,6 +346,10 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(not(feature = "acp"))]
     let is_interactive = !cli.print && !cli.resolve_loop_mode() && !emacs_mode;
 
+    // Session-based UIs carry repository context as versioned section messages;
+    // one-shot modes keep it inside the preamble.
+    crate::agent::builder::set_sections_as_messages(is_interactive);
+
     // Load context first so themes are available early.
     // (Version-change / ARCHITECTURE.md prompts are deferred to right before
     // the TUI to avoid blocking startup on stdin.)
@@ -385,7 +389,9 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| cfg.task_enabled.unwrap_or(true)),
         );
     }
-
+    // Model-declared limits: bound tool output the way the provider's catalog
+    // says this model is billed, and remember its media capability.
+    crate::agent::model_caps::install_model_policy(&model);
     // Resolve input/output token costs from quick models or defaults
     let qm_map = config::quick_models_map(&cfg);
     if let Some(qm) = cli.resolve_quick_model(&cfg) {

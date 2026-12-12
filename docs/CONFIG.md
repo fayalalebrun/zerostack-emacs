@@ -217,6 +217,7 @@ Accepted top-level keys:
 | `no_tools`                | boolean | Disable all tools. Default: `false`.                                                                                                                                        |
 | `no_context_files`        | boolean | Disable loading global/project `AGENTS.md`, `CLAUDE.md`, and `ARCHITECTURE.md` (if `archmd` feature enabled) context files. Default: `false`.                               |
 | `context_window`          | integer | Session context-window size used for status and auto-compaction. When unset, auto-detected from the selected model's catalog entry; falls back to `128000` if the model is not in the catalog. A value of `0` disables auto-compaction. |
+| `use-live-model-catalog`  | boolean | Prefer the Codex model catalog cached in `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`) over the baked table, for providers `openai-codex` and `codex`. The live entry supplies the context window, the provider's effective-window share, input modalities, the per-model output-truncation policy, and the reasoning levels. Default: `true`. Set `false` to pin the baked table. See Model capabilities below. |
 | `reserve_tokens`          | integer | Tokens to reserve before compaction is triggered. When unset globally, falls back to the active quick model's `reserve_tokens` field, then to the hardcoded default of `8192`.                                                                                                         |
 | `keep_recent_tokens`      | integer | Approximate recent-token budget kept verbatim during compaction. Default: `10000`.                                                                                          |
 | `max_text_file_size`      | integer | Maximum new-file content or supplied edit text in bytes. Text reads use bounded streaming windows instead of a file-size cap. Default: `1048576` (1 MB).                                                                               |
@@ -303,7 +304,49 @@ compact_enabled = true            # master switch (default true)
 context_window = 24576
 mid_turn_compact_threshold = 0.80 # default: compact above 80% input pressure
 ```
+## Model capabilities
 
+For the `openai-codex` and `codex` providers, zerostack reads the model catalog
+that the Codex backend publishes and the Codex CLI caches in
+`$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`). The file
+is used for four things:
+
+- **Context window.** The entry's `context_window` scaled by
+  `effective_context_window_percent` and capped by `max_context_window`. For
+example, a 500000-token window at 95% gives 475000 usable tokens. The baked
+table remains the fallback when the file is absent or the model is not listed.
+  Set `use-live-model-catalog = false` to pin the baked table.
+- **Output truncation.** The entry's `truncation_policy` (for example 10000
+  tokens) bounds every tool result the model sees. Results are truncated in the
+  middle so the head and the tail both survive. The full output is still saved to
+  disk and the pointer is included in the result. This replaces per-tool caps as
+  the hard ceiling; per-tool limits still apply first.
+- **Input modalities.** `input_modalities` lists `text`, `image`, and `audio`.
+  Image and audio attachments are costed by that class: images by tiling,
+  audio by measured duration (WAV headers are parsed; other containers are
+  estimated from size), documents by bytes. The estimate is stored on the
+  attachment and charged to the message and the session, so compaction sees the
+  real pressure a media-heavy turn creates.
+- **Reasoning levels.** `supported_reasoning_levels` names the efforts the model
+  accepts. `reasoning-effort = "persistent"` is only valid on a model that
+  publishes that level.
+
+### get_context_remaining
+
+The `get_context_remaining` tool reports the remaining window from the last
+provider-reported usage:
+
+```
+Context window: 500000 tokens
+Used: 412000 tokens (87% of usable)
+Reserved for the reply: 0 tokens
+Remaining: 88000 tokens
+```
+
+Useful before a wide search, a whole-file read, or a long tool loop. When no
+provider call has completed yet, the tool reports the local estimate.
+
+## OpenAI API styles and custom headers
 ## OpenAI API styles and custom headers
 
 The `openai` provider (and any custom provider with `"provider_type": "openai"`)

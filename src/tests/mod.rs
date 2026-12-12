@@ -50,6 +50,8 @@ mod multimodal_tests;
 mod picker_tests;
 
 #[cfg(test)]
+mod compaction_state_tests;
+#[cfg(test)]
 mod pricing_tests;
 #[cfg(test)]
 mod provider_tests;
@@ -81,6 +83,8 @@ mod tools_mod_tests;
 mod veles_tests;
 #[cfg(all(test, feature = "git-worktree"))]
 mod worktree_tests;
+#[cfg(test)]
+mod world_state_tests;
 
 #[cfg(test)]
 mod file_tools_tests;

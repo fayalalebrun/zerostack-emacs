@@ -41,6 +41,13 @@ pub struct Config {
     pub no_context_files: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// Prefer the Codex model catalog cached on disk
+    /// (`~/.codex/models_cache.json`) over the baked table. Default: true.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        rename = "use-live-model-catalog"
+    )]
+    pub use_live_model_catalog: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserve_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -234,6 +241,16 @@ impl Config {
     pub fn resolve_context_window(&self, provider: &str, model_id: &str) -> u64 {
         if let Some(cw) = self.context_window {
             return cw;
+        }
+        // The Codex backend publishes a live model catalog; prefer it over the
+        // baked table so a newly served model gets its real window and the
+        // provider's effective share. Set `use-live-model-catalog = false` to
+        // pin the baked table instead.
+        if self.use_live_model_catalog.unwrap_or(true)
+            && matches!(provider, "openai-codex" | "codex")
+            && let Some(window) = crate::agent::model_caps::effective_context_window(model_id)
+        {
+            return window;
         }
         Self::catalog_context_window(provider, model_id).unwrap_or(128_000)
     }

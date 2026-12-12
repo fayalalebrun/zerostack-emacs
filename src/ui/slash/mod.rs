@@ -282,7 +282,18 @@ pub async fn handle_compress(
     if let Some(call) = compression.provider_call {
         session.add_compaction_provider_call(call.call_index, call.usage, call.duration_ms);
     }
-    let summary = compression.summary;
+    // The model's summary covers the narrative; goal, todos, and recent tool
+    // output live outside it and would otherwise be lost with the dropped
+    // messages. Append them so the next turn starts from known state.
+    let state = session.compaction_state_block(6, 12_000);
+    let summary = if state.is_empty() {
+        compression.summary
+    } else {
+        format!(
+            "{}\n\n---\n\n[Retained state]\n{state}",
+            compression.summary.trim_end()
+        )
+    };
 
     if !cli.no_session {
         crate::session::storage::archive_pre_compaction(session)?;

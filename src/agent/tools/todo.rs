@@ -18,6 +18,30 @@ pub struct TodoWriteArgs {
 
 pub static TODO_LIST: std::sync::Mutex<Vec<TodoItem>> = std::sync::Mutex::new(Vec::new());
 
+/// Render the current list as a compact checklist.
+///
+/// Used to carry progress across compaction and to show state in transcripts.
+/// Returns an empty string when no list exists.
+pub fn snapshot() -> String {
+    let todos = TODO_LIST.lock().unwrap_or_else(|e| e.into_inner());
+    if todos.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for item in todos.iter() {
+        let mark = match item.status.as_str() {
+            "completed" => "x",
+            "in_progress" => ">",
+            _ => " ",
+        };
+        out.push_str(&format!(
+            "- [{mark}] {} ({})\n",
+            item.content, item.priority
+        ));
+    }
+    out
+}
+
 pub struct WriteTodoList {
     pub permission: Option<PermCheck>,
     pub ask_tx: Option<AskSender>,

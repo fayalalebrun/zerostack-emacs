@@ -329,12 +329,8 @@ fn corrupt_persisted_tool_image_replays_as_warning() {
 
 #[test]
 fn persisted_attachment_rejects_path_traversal() {
-    let attachment = crate::session::SessionAttachment {
-        filename: "image.png".into(),
-        stored_name: "../image.png".into(),
-        mime: "image/png".into(),
-        size_bytes: 1,
-    };
+    let attachment =
+        crate::session::SessionAttachment::from_stored("image.png", "../image.png", "image/png", 1);
 
     let error = load_persisted_attachment("session-1", &attachment).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
