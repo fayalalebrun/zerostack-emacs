@@ -27,15 +27,15 @@ memory = []
 subagents = []
 archmd = []
 multithread = ["tokio/rt-multi-thread"]  
-multimodal = ["rig/image", "dep:png", "dep:zune-jpeg", "dep:zune-core", "dep:gif", "dep:image-webp"]
+multimodal = ["dep:png", "dep:zune-jpeg", "dep:zune-core", "dep:gif", "dep:image-webp"]
 pdf = ["multimodal", "rig/pdf"]   
 advisor = []
 rtk = []
 veles = ["dep:veles-core"]
 
 [dependencies]
-rig = { version = "0.44", features = ["rmcp"] }
-rmcp = { version = "1.8", optional = true, default-features = false, features = [
+rig = { version = "0.47" }
+rmcp = { version = "3.12", optional = true, default-features = false, features = [
     "client",
     "transport-child-process",
     "transport-streamable-http-client-reqwest",
@@ -87,7 +87,7 @@ mimalloc = { version = "0.1", default-features = false }
 veles-core = { version = "0.6", optional = true }
 
 [dev-dependencies]
-rmcp = { version = "1.8", default-features = false, features = ["server"] }
+rmcp = { version = "3.12", default-features = false, features = ["server"] }
 
 [profile.dev]
 opt-level = 1

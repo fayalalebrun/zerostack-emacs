@@ -12,8 +12,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use rmcp::transport::auth::{
-    AuthClient, AuthError, AuthorizationManager, AuthorizationSession, CredentialStore,
-    StoredCredentials,
+    AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
+    CredentialStore, StoredCredentials,
 };
 
 use super::config::OAuthSettings;
@@ -194,19 +194,24 @@ pub async fn begin_login(
         .map_err(|e| anyhow::anyhow!("OAuth init failed: {e}"))?;
     manager.set_credential_store(FileCredentialStore::new(server_name));
 
-    let metadata = manager
-        .discover_metadata()
+    // rmcp 3 returns the resolved metadata plus how it was found; the manager
+    // still has to be told about it before a session can be created.
+    let resolution = manager
+        .resolve_metadata()
         .await
         .map_err(|e| anyhow::anyhow!("OAuth metadata discovery failed: {e}"))?;
-    manager.set_metadata(metadata);
+    manager.set_metadata(resolution.metadata);
 
     let redirect_uri = settings.redirect_uri();
-    let scope_refs: Vec<&str> = settings.scopes.iter().map(|s| s.as_str()).collect();
+    let request = AuthorizationRequest::new(redirect_uri.clone())
+        .with_scopes(settings.scopes.iter().map(String::as_str))
+        .with_client_name(CLIENT_NAME);
 
-    let session =
-        AuthorizationSession::new(manager, &scope_refs, &redirect_uri, Some(CLIENT_NAME), None)
-            .await
-            .map_err(|e| anyhow::anyhow!("OAuth authorization setup failed: {e}"))?;
+    // A failed setup hands the manager back so a caller could retry; the
+    // login flow has nothing to retry with, so keep the error.
+    let session = AuthorizationSession::new(manager, request)
+        .await
+        .map_err(|(_, e)| anyhow::anyhow!("OAuth authorization setup failed: {e}"))?;
 
     Ok(LoginSession {
         auth_url: session.get_authorization_url().to_string(),

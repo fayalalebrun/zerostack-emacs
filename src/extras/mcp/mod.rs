@@ -202,8 +202,8 @@ mod tests {
     }
 
     impl ServerHandler for StallingServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
                 .with_protocol_version(ProtocolVersion::LATEST)
                 .with_server_info(Implementation::new("stalling-server", "0.1.0"))
         }
@@ -227,7 +227,7 @@ mod tests {
             &self,
             request: CallToolRequestParams,
             _context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResult, ErrorData> {
+        ) -> Result<CallToolResponse, ErrorData> {
             if self.stall_call {
                 return future::pending().await;
             }
@@ -237,16 +237,18 @@ mod tests {
                 .is_some_and(|args| args.contains_key("image"))
             {
                 // A static PNG produced by the test fixture.
-                return Ok(CallToolResult::success(vec![
-                    Content::text("before"),
-                    Content::image(
+                return Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                    ContentBlock::text("before"),
+                    ContentBlock::image(
                         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
                         "image/png",
                     ),
-                    Content::text("after"),
-                ]));
+                    ContentBlock::text("after"),
+                ])));
             }
-            Ok(CallToolResult::success(vec![Content::text("done")]))
+            Ok(CallToolResponse::Complete(CallToolResult::success(vec![
+                ContentBlock::text("done"),
+            ])))
         }
     }
 
@@ -380,7 +382,7 @@ mod tests {
         }
         .into_dynamic()
         .unwrap()
-        .execute(serde_json::json!({"image": true}))
+        .run(serde_json::json!({"image": true}))
         .await
         .unwrap();
         let [before, image, after] = output.as_content() else {
@@ -426,7 +428,7 @@ mod tests {
         let error = tool
             .into_dynamic()
             .unwrap()
-            .execute(serde_json::json!({}))
+            .run(serde_json::json!({}))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("call_tool timed out"));

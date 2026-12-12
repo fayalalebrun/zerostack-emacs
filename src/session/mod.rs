@@ -295,9 +295,28 @@ impl ProviderReasoning {
             None
         };
         if let Some(item) = item {
+            // `blob_slot` names where the item keeps the provider-opaque blob
+            // only that provider can read (a thinking signature, redacted data,
+            // or an encrypted reasoning payload). rig fills it from the wire's
+            // replay target when it decodes a live stream; a session rebuilt
+            // from legacy text/signature fields must name it here, or replay
+            // drops the blob and the provider refuses the turn.
+            let blob_slot: Option<std::borrow::Cow<'static, str>> =
+                match item.get("type").and_then(serde_json::Value::as_str) {
+                    Some("thinking") => Some("/signature".into()),
+                    Some("redacted_thinking") => Some("/data".into()),
+                    Some("reasoning") => Some("/encrypted_content".into()),
+                    _ => None,
+                };
             reasoning.native = Some(rig::message::Native {
                 item,
                 fingerprint: rig::message::Fingerprint::of(&reasoning),
+                // Built here from a stored transcript, not edited from a
+                // provider projection, so there is neither a baseline nor a
+                // detected edit.
+                baseline: None,
+                edited: false,
+                blob_slot,
             });
         }
         reasoning

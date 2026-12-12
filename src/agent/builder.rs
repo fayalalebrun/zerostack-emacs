@@ -259,7 +259,7 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         #[cfg(feature = "mcp")]
         if let Some(hook) = discovery_hook {
             crate::extras::mcp::discovery::eager_names(
-                &agent.tool_server_handle().static_tool_defs(),
+                &agent.tool_server_handle().snapshot().definitions(),
                 &hook,
             );
         }

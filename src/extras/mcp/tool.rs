@@ -4,7 +4,7 @@ use compact_str::CompactString;
 use rig::completion::ToolDefinition;
 use rig::message::ToolResultContent;
 use rig::tool::{DynamicTool, ToolExecutionError, ToolOutput};
-use rmcp::model::{CallToolRequestParams, CallToolResult, JsonObject, RawContent};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, JsonObject};
 use rmcp::service::{Peer, RoleClient};
 
 use crate::agent::tools::check_perm;
@@ -76,12 +76,18 @@ mod tests {
 
     #[test]
     fn text_only_results_keep_existing_format_and_errors() {
-        use rmcp::model::{CallToolResult, Content};
+        use rmcp::model::{CallToolResult, ContentBlock};
 
-        let result = CallToolResult::success(vec![Content::text("first"), Content::text("second")]);
+        let result = CallToolResult::success(vec![
+            ContentBlock::text("first"),
+            ContentBlock::text("second"),
+        ]);
         let output = super::convert_result(result, Some("coaching".into())).unwrap();
         assert_eq!(output.as_text(), Some("coaching\n\nfirstsecond"));
-        let result = CallToolResult::error(vec![Content::text("message"), Content::text("detail")]);
+        let result = CallToolResult::error(vec![
+            ContentBlock::text("message"),
+            ContentBlock::text("detail"),
+        ]);
         let error = super::convert_result(result, None).unwrap_err();
         assert!(error.to_string().contains("message\ndetail"));
     }
@@ -91,13 +97,13 @@ mod tests {
     fn invalid_images_keep_other_tool_result_content() {
         use base64::{Engine, prelude::BASE64_STANDARD};
         use rig::message::ToolResultContent;
-        use rmcp::model::{CallToolResult, Content};
+        use rmcp::model::{CallToolResult, ContentBlock};
 
         let png = BASE64_STANDARD.encode(crate::extras::image_validate::test_png());
         let result = CallToolResult::success(vec![
-            Content::image("not base64", "image/png"),
-            Content::image(png, "image/jpeg"),
-            Content::text("still available"),
+            ContentBlock::image("not base64", "image/png"),
+            ContentBlock::image(png, "image/jpeg"),
+            ContentBlock::text("still available"),
         ]);
         let output = super::convert_result(result, None).unwrap();
         assert_eq!(
@@ -134,6 +140,7 @@ mod tests {
             name: rig::message::ToolName::new("linear_update_project").unwrap(),
             description: "Update a Linear project".into(),
             parameters,
+            annotations: Default::default(),
         };
         let responses =
             rig::providers::openai::responses_api::ResponsesToolDefinition::from(definition);
@@ -212,6 +219,7 @@ impl McpTool {
                 .unwrap_or(Cow::from(""))
                 .to_string(),
             parameters,
+            annotations: Default::default(),
         })
     }
 
@@ -262,7 +270,7 @@ impl McpTool {
                 .map_err(|e| ToolExecutionError::other(format!("Invalid MCP arguments: {e}")))?;
             let params = CallToolRequestParams::new(tool_name.clone()).with_arguments(arguments);
 
-            let result = super::timed_operation(
+            let response = super::timed_operation(
                 "call_tool",
                 &server_name,
                 Some(&tool_name),
@@ -272,8 +280,7 @@ impl McpTool {
             .await
             .map_err(|e| ToolExecutionError::other(e.to_string()))?
             .map_err(|e| ToolExecutionError::other(format!("MCP tool error: {e}")))?;
-
-            convert_result(result, coaching)
+            convert_result(response, coaching)
         }
         .await
     }
@@ -287,8 +294,8 @@ fn convert_result(
         let message = result
             .content
             .into_iter()
-            .filter_map(|item| match item.raw {
-                RawContent::Text(text) => Some(text.text),
+            .filter_map(|item| match item {
+                ContentBlock::Text(text) => Some(text.text),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -305,17 +312,20 @@ fn convert_result(
     #[cfg(feature = "multimodal")]
     let mut image_budget = (crate::extras::multimodal::MAX_MEDIA_BYTES as usize).div_ceil(3) * 4;
     for item in result.content {
-        match item.raw {
-            RawContent::Text(block) => text.push_str(&block.text),
-            RawContent::Resource(resource) => match resource.resource {
+        match item {
+            ContentBlock::Text(block) => text.push_str(&block.text),
+            // `ResourceContents` is non-exhaustive, so unknown future variants
+            // contribute nothing rather than failing the call.
+            ContentBlock::Resource(resource) => match resource.resource {
                 rmcp::model::ResourceContents::TextResourceContents { text: value, .. } => {
                     text.push_str(&value);
                 }
                 rmcp::model::ResourceContents::BlobResourceContents { blob, .. } => {
                     text.push_str(&blob);
                 }
+                _ => {}
             },
-            RawContent::Image(image) => {
+            ContentBlock::Image(image) => {
                 if !text.is_empty() {
                     content.push(ToolResultContent::text(std::mem::take(&mut text)));
                 }

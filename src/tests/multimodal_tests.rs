@@ -153,7 +153,10 @@ fn media_to_messages_produces_user_messages() {
     let UserContent::Document(document) = content.first().unwrap() else {
         panic!("expected document content")
     };
-    assert!(matches!(document.data, DocumentSourceKind::Base64(_)));
+    assert!(matches!(
+        document.data,
+        rig::message::DocumentData::File(DocumentSourceKind::Base64(_))
+    ));
 }
 
 #[cfg(feature = "multimodal")]

@@ -335,7 +335,9 @@ impl OpenCodeGoHttpClient {
                             "OpenCode Console returned a non-string header"
                         ))
                     })?;
-                    parts.headers.insert(name, HeaderValue::from_str(value)?);
+                    let value =
+                        HeaderValue::from_str(value).map_err(|e| to_http_error(e.into()))?;
+                    parts.headers.insert(name, value);
                 }
             }
         }
@@ -344,15 +346,13 @@ impl OpenCodeGoHttpClient {
             .map_err(|e: http::uri::InvalidUri| to_http_error(e.into()))?;
         parts.headers.remove("x-api-key");
         parts.headers.remove(reqwest::header::HOST);
-        parts.headers.insert(
-            reqwest::header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", auth.access))?,
-        );
+        let bearer = HeaderValue::from_str(&format!("Bearer {}", auth.access))
+            .map_err(|e| to_http_error(e.into()))?;
+        parts.headers.insert(reqwest::header::AUTHORIZATION, bearer);
         parts.headers.remove("x-org-id");
         if let Some(org) = &auth.org_id {
-            parts
-                .headers
-                .insert("x-org-id", HeaderValue::from_str(org)?);
+            let org = HeaderValue::from_str(org).map_err(|e| to_http_error(e.into()))?;
+            parts.headers.insert("x-org-id", org);
         }
         value["model"] = serde_json::Value::String(model_id);
         Ok(serde_json::to_vec(&value)
@@ -391,7 +391,7 @@ impl OpenCodeGoHttpClient {
         }
         serde_json::to_vec(&value)
             .map(bytes::Bytes::from)
-            .map_err(|error| http_client::Error::Instance(Box::new(error)))
+            .map_err(|error| http_client::Error::Permanent(Box::new(error)))
     }
 }
 
@@ -495,19 +495,14 @@ impl OpenCodeGoClient {
 }
 
 impl HttpClientExt for OpenCodeGoHttpClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: http_client::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody<U>>>>
+        req: http_client::Request<http_client::Bytes>,
+    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody>>>
     + Send
-    + 'static
-    where
-        T: Into<bytes::Bytes> + Send,
-        U: From<bytes::Bytes> + Send + 'static,
-    {
+    + 'static {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
-        let body = body.into();
         async move {
             parts.headers.extend(this.headers.clone());
             let body = this.authorize(&mut parts, body).await?;
@@ -523,28 +518,21 @@ impl HttpClientExt for OpenCodeGoHttpClient {
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: http_client::Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody<U>>>>
+    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody>>>
     + Send
-    + 'static
-    where
-        U: From<bytes::Bytes> + Send + 'static,
-    {
+    + 'static {
         self.inner.send_multipart(req)
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: http_client::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + Send
-    where
-        T: Into<bytes::Bytes> + Send,
-    {
+        req: http_client::Request<http_client::Bytes>,
+    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + Send {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
-        let body = body.into();
         async move {
             parts.headers.extend(this.headers.clone());
             let body = this.authorize(&mut parts, body).await?;
@@ -579,23 +567,20 @@ impl CodexHttpClient {
         let auth = crate::auth::codex_request_auth()
             .await
             .map_err(to_http_error)?;
-        headers.insert(
-            reqwest::header::AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", auth.access_token))?,
-        );
-        headers.insert(
-            reqwest::header::USER_AGENT,
-            HeaderValue::from_str(&format!(
-                "zerostack/{} ({}; {})",
-                env!("CARGO_PKG_VERSION"),
-                std::env::consts::OS,
-                std::env::consts::ARCH
-            ))?,
-        );
-        headers.insert(
-            HeaderName::from_static("chatgpt-account-id"),
-            HeaderValue::from_str(&auth.account_id)?,
-        );
+        let bearer = HeaderValue::from_str(&format!("Bearer {}", auth.access_token))
+            .map_err(|e| to_http_error(e.into()))?;
+        headers.insert(reqwest::header::AUTHORIZATION, bearer);
+        let user_agent = HeaderValue::from_str(&format!(
+            "zerostack/{} ({}; {})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ))
+        .map_err(|e| to_http_error(e.into()))?;
+        headers.insert(reqwest::header::USER_AGENT, user_agent);
+        let account =
+            HeaderValue::from_str(&auth.account_id).map_err(|e| to_http_error(e.into()))?;
+        headers.insert(HeaderName::from_static("chatgpt-account-id"), account);
         headers.insert(
             HeaderName::from_static("originator"),
             HeaderValue::from_static("zerostack"),
@@ -605,10 +590,8 @@ impl CodexHttpClient {
             .as_deref()
             .filter(|key| !key.is_empty())
         {
-            headers.insert(
-                HeaderName::from_static("session_id"),
-                HeaderValue::from_str(key)?,
-            );
+            let key = HeaderValue::from_str(key).map_err(|e| to_http_error(e.into()))?;
+            headers.insert(HeaderName::from_static("session_id"), key);
         }
         headers.insert(
             HeaderName::from_static("openai-beta"),
@@ -685,7 +668,7 @@ fn ensure_codex_instructions(
     normalize_codex_input_content(object.get_mut("input"));
     serde_json::to_vec(&value)
         .map(bytes::Bytes::from)
-        .map_err(|e| http_client::Error::Instance(Box::new(e)))
+        .map_err(|e| http_client::Error::Permanent(Box::new(e)))
 }
 
 fn remove_uri_format(schema: &mut serde_json::Value) {
@@ -816,24 +799,22 @@ impl std::fmt::Display for CodexHttpError {
 
 impl std::error::Error for CodexHttpError {}
 
+/// Wrap an internal failure for the HTTP layer. `Permanent` says sending the
+/// same request again fails the same way: these come from local credentials,
+/// configuration, and body rewriting, not from a flaky transport.
 fn to_http_error(error: anyhow::Error) -> http_client::Error {
-    http_client::Error::Instance(Box::new(CodexHttpError(format!("{error:#}"))))
+    http_client::Error::Permanent(Box::new(CodexHttpError(format!("{error:#}"))))
 }
 
 impl HttpClientExt for CodexHttpClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: http_client::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody<U>>>>
+        req: http_client::Request<http_client::Bytes>,
+    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody>>>
     + Send
-    + 'static
-    where
-        T: Into<bytes::Bytes> + Send,
-        U: From<bytes::Bytes> + Send + 'static,
-    {
+    + 'static {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
-        let body = body.into();
         async move {
             let body = this.prepare_request_body(&mut parts.headers, body).await?;
             let req = http_client::Request::from_parts(parts, body);
@@ -841,15 +822,12 @@ impl HttpClientExt for CodexHttpClient {
         }
     }
 
-    fn send_multipart<U>(
+    fn send_multipart(
         &self,
         req: http_client::Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody<U>>>>
+    ) -> impl Future<Output = http_client::Result<http_client::Response<http_client::LazyBody>>>
     + Send
-    + 'static
-    where
-        U: From<bytes::Bytes> + Send + 'static,
-    {
+    + 'static {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
         async move {
@@ -859,16 +837,12 @@ impl HttpClientExt for CodexHttpClient {
         }
     }
 
-    fn send_streaming<T>(
+    fn send_streaming(
         &self,
-        req: http_client::Request<T>,
-    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + Send
-    where
-        T: Into<bytes::Bytes> + Send,
-    {
+        req: http_client::Request<http_client::Bytes>,
+    ) -> impl Future<Output = http_client::Result<http_client::StreamingResponse>> + Send {
         let this = self.clone();
         let (mut parts, body) = req.into_parts();
-        let body = body.into();
         async move {
             let body = this.prepare_request_body(&mut parts.headers, body).await?;
             let req = http_client::Request::from_parts(parts, body);

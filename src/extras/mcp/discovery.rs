@@ -40,9 +40,15 @@ pub(crate) struct DiscoveryHook {
 }
 
 impl DiscoveryHook {
-    fn active(&self, history: &[Message], prompt: &Message) -> Vec<String> {
+    /// History items arrive as `Arc<Message>` so a run can share them with its
+    // replay records without cloning; the scan only reads them.
+    fn active(&self, history: &[std::sync::Arc<Message>], prompt: &Message) -> Vec<String> {
         let mut active = self.eager.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        for message in history.iter().chain(std::iter::once(prompt)) {
+        for message in history
+            .iter()
+            .map(std::convert::AsRef::as_ref)
+            .chain(std::iter::once(prompt))
+        {
             if let Message::User { content } = message {
                 for item in content {
                     if let UserContent::ToolResult(result) = item
@@ -211,7 +217,7 @@ pub(crate) fn deferred_tools(tools: Vec<McpTool>) -> (Vec<DynamicTool>, Discover
     (dynamic, hook)
 }
 
-pub(crate) fn eager_names(definitions: &[ToolDefinition], hook: &DiscoveryHook) {
+pub(crate) fn eager_names(definitions: &[std::sync::Arc<ToolDefinition>], hook: &DiscoveryHook) {
     *hook.eager.lock().unwrap_or_else(|e| e.into_inner()) = definitions
         .iter()
         .map(|definition| definition.name.to_string())
@@ -231,6 +237,12 @@ mod tests {
             tool: tool.into(),
             description: description.into(),
         }
+    }
+
+    /// The hook reads history as `Arc<Message>`, so test history is wrapped
+    /// the same way a run wraps it.
+    fn arc_history(messages: Vec<Message>) -> Vec<std::sync::Arc<Message>> {
+        messages.into_iter().map(std::sync::Arc::new).collect()
     }
 
     fn discovery_message(entries: Vec<SearchEntry>, failed: bool) -> Message {
@@ -346,17 +358,26 @@ mod tests {
         let prompt = Message::user("find issues");
         assert!(!hook.active(&[], &prompt).contains(&entry.name));
         let found = discovery_message(vec![entry.clone()], false);
-        assert!(hook.active(&[found.clone()], &prompt).contains(&entry.name));
+        assert!(
+            hook.active(&[found.clone().into()], &prompt)
+                .contains(&entry.name)
+        );
         assert!(hook.active(&[], &found).contains(&entry.name));
         assert!(
             !hook
-                .active(&[discovery_message(vec![entry.clone()], true)], &prompt)
+                .active(
+                    &[discovery_message(vec![entry.clone()], true).into()],
+                    &prompt
+                )
                 .contains(&entry.name)
         );
         let unknown = self::entry("unknown", "missing", "not registered");
         assert!(
             !hook
-                .active(&[discovery_message(vec![unknown.clone()], false)], &prompt)
+                .active(
+                    &[discovery_message(vec![unknown.clone()], false).into()],
+                    &prompt
+                )
                 .contains(&unknown.name)
         );
         let mut session = crate::session::Session::new("openai", "test", 1000);
@@ -378,13 +399,19 @@ mod tests {
         );
         let restored = serde_json::from_str(&serde_json::to_string(&session).unwrap()).unwrap();
         assert!(
-            hook.active(&crate::agent::runner::convert_history(&restored), &prompt)
-                .contains(&entry.name)
+            hook.active(
+                &arc_history(crate::agent::runner::convert_history(&restored)),
+                &prompt
+            )
+            .contains(&entry.name)
         );
         session.compress("summary".into(), 3, 10);
         assert!(
             !hook
-                .active(&crate::agent::runner::convert_history(&session), &prompt)
+                .active(
+                    &arc_history(crate::agent::runner::convert_history(&session)),
+                    &prompt
+                )
                 .contains(&entry.name)
         );
     }
@@ -480,7 +507,7 @@ mod tests {
             .dynamic_tools(vec![search_tool, tool, hidden_tool])
             .add_hook(hook.clone())
             .build();
-        eager_names(&agent.tool_server_handle().static_tool_defs(), &hook);
+        eager_names(&agent.tool_server_handle().snapshot().definitions(), &hook);
         let mut stream = agent.prompt("find issues").stream();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while let Some(item) = stream.next().await {

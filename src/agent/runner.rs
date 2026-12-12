@@ -13,7 +13,8 @@ use rig::completion::message::{
 };
 #[cfg(feature = "multimodal")]
 use rig::completion::message::{
-    AudioMediaType, Document, DocumentMediaType, DocumentSourceKind, ImageMediaType, MimeType,
+    AudioMediaType, DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind,
+    ImageMediaType, MimeType,
 };
 use rig::completion::{Message, PromptError};
 use rig::streaming::{Item, StreamEvent};
@@ -73,7 +74,7 @@ impl rig::agent::AgentHook for ProviderTurnHook {
         _ctx: &rig::agent::HookContext,
         event: rig::agent::OutcomeEvent<'_>,
     ) -> rig::agent::OutcomeAction {
-        if let Ok(rig::effect::Outcome::Completion(response)) = event.outcome
+        if let Some(response) = event.completion()
             && let Some(Message::Assistant(message)) = response.message()
         {
             *self
@@ -106,11 +107,15 @@ impl ProviderTurnHook {
                 .remove(id)
                 .map(|start| start.elapsed().as_millis().try_into().unwrap_or(u64::MAX))
                 .unwrap_or(0);
-            if let UserContent::ToolResult(result) =
-                rig::transcript::tool_result_output(id.clone(), name, result)
-            {
-                let _ = sender.send((result, duration));
-            }
+            // Build the wire-shaped result the UI renders. A failed outcome keeps
+            // its error flag so the model-visible failure stays visible.
+            let wire = rig::message::ToolResult {
+                call: id.clone(),
+                name,
+                content: result.output().as_content().to_vec(),
+                is_error: result.is_error(),
+            };
+            let _ = sender.send((wire, duration));
         }
     }
 }
@@ -707,8 +712,10 @@ pub fn media_to_messages(media: &[crate::extras::multimodal::MediaAttachment]) -
             },
             crate::extras::multimodal::MediaAttachment::Document { data, mime, .. } => {
                 Message::User {
-                    content: vec![UserContent::Document(Document {
-                        data: DocumentSourceKind::Base64(BASE64_STANDARD.encode(data)),
+                    content: vec![UserContent::Document(DocumentContent {
+                        data: DocumentData::File(DocumentSourceKind::Base64(
+                            BASE64_STANDARD.encode(data),
+                        )),
                         media_type: Some(document_media_type(mime)),
                         additional_params: None,
                     })],
@@ -1690,7 +1697,7 @@ mod tests {
         } else {
             rig::tool::ToolResult::success(rig::tool::ToolOutput::text("output"))
         };
-        let outcome = Ok(rig::effect::Outcome::ToolResult { result });
+        let outcome = Ok(rig::effect::Answered::ToolResult { result });
         hook.publish_tool_result(rig::agent::OutcomeEvent {
             id: rig::effect::EffectId::from_raw(1),
             kind: &kind,
@@ -1900,6 +1907,9 @@ mod tests {
         reasoning.native = Some(rig::message::Native {
             item: serde_json::json!({"type":"reasoning", "id":"rs_1", "summary":[{"type":"summary_text", "text":"short summary"}], "encrypted_content":"enc_blob"}),
             fingerprint: rig::message::Fingerprint::of(&reasoning),
+            baseline: None,
+            edited: false,
+            blob_slot: Some("/encrypted_content".into()),
         });
         let content = stream_item(
             serde_json::json!({"event":"end", "part":0, "content":AssistantContent::Reasoning(reasoning.clone())}),
@@ -1922,6 +1932,9 @@ mod tests {
         reasoning.native = Some(rig::message::Native {
             item: serde_json::json!({"type":"thinking", "thinking":reasoning.text, "signature":"signature"}),
             fingerprint: rig::message::Fingerprint::of(&reasoning),
+            baseline: None,
+            edited: false,
+            blob_slot: Some("/signature".into()),
         });
         let content = stream_item(
             serde_json::json!({"event":"end", "part":0, "content":AssistantContent::Reasoning(reasoning.clone())}),

@@ -117,6 +117,7 @@ async fn send_request(
             name: rig::message::ToolName::new("read").unwrap(),
             description: "Read a file".into(),
             parameters: json!({"type":"object", "properties":{"path":{"type":"string"}}, "required":["path"]}),
+            annotations: Default::default(),
         }])
         .max_tokens(256)
         .additional_params(params);
@@ -543,4 +544,186 @@ async fn live_opencode_go_oauth_sparse_config_smoke() {
         count += 1;
     }
     assert!(count > 0);
+}
+
+/// Drive the rewritten transport methods directly. The provider-level tests
+/// above use rig's bundled client through `connect`, so they cannot see the
+/// header extension, the reasoning patch, or the streaming path that
+/// `OpenCodeGoHttpClient` adds on top of it.
+#[tokio::test]
+async fn transport_wrapper_patches_headers_and_body_for_buffered_and_streaming_sends() {
+    use futures::StreamExt;
+    use rig::http_client::{
+        Bytes, HeaderMap, HeaderValue, HttpClientExt, LazyBody, Request, Response,
+        StreamingResponse,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut captures = Vec::new();
+        for turn in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut length = 0;
+            let mut extra_header = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if name.eq_ignore_ascii_case("x-test-header") {
+                        extra_header = Some(value.trim().to_string());
+                    }
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).await.unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            captures.push((extra_header, body));
+            let response = if turn == 0 {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string()
+            } else {
+                let chunk = "data: {\"ok\":true}\n\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    chunk.len(),
+                    chunk
+                )
+            };
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+        }
+        captures
+    });
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-test-header", HeaderValue::from_static("applied"));
+    let client = OpenCodeGoHttpClient {
+        inner: rig::http_client::ReqwestClient::from(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        ),
+        headers,
+        patch_reasoning: true,
+        oauth_config: None,
+    };
+    let body = Bytes::from(
+        json!({
+            "model": "deepseek-v4-flash",
+            "messages": [{ "role": "assistant", "content": "done" }]
+        })
+        .to_string(),
+    );
+
+    let buffered = client
+        .send(
+            Request::post(format!("{base}/chat/completions"))
+                .body(body.clone())
+                .unwrap(),
+        )
+        .await
+        .expect("buffered send");
+    let text = Response::<LazyBody>::into_body(buffered).await.unwrap();
+    assert_eq!(&text[..], b"{}");
+
+    let streaming: StreamingResponse = client
+        .send_streaming(
+            Request::post(format!("{base}/chat/completions"))
+                .body(body)
+                .unwrap(),
+        )
+        .await
+        .expect("streaming send");
+    let mut stream = streaming.into_body();
+    let mut streamed = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        streamed.extend_from_slice(&chunk.unwrap());
+    }
+    assert!(String::from_utf8_lossy(&streamed).contains("\"ok\":true"));
+
+    let captures = server.await.unwrap();
+    assert_eq!(captures.len(), 2);
+    for (header, body) in captures {
+        // Headers configured on the client reach the wire.
+        assert_eq!(header.as_deref(), Some("applied"));
+        // And the DeepSeek reasoning patch ran on both bodies.
+        assert_eq!(body["messages"][0]["reasoning_content"], "");
+        assert_eq!(body["model"], "deepseek-v4-flash");
+    }
+}
+
+/// The Messages route is Anthropic-format: the gateway authenticates it with
+/// `x-api-key`, not a bearer token. rig's default dialect sends exactly that,
+/// so this guards against "fixing" the auth to bearer (which the gateway
+/// rejects with `authentication_error: OpenCode Go requires an API key`).
+#[tokio::test]
+async fn messages_route_sends_the_api_key_header() {
+    use rig::http_client::ReqwestClient;
+    use rig::providers::anthropic;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            headers.push(line.trim_end().to_string());
+        }
+        let body = "{\"type\":\"error\",\"error\":{\"type\":\"authentication_error\"}}";
+        reader
+            .get_mut()
+            .write_all(
+                format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        headers
+    });
+
+    let transport = OpenCodeGoHttpClient {
+        inner: ReqwestClient::from(reqwest::Client::builder().no_proxy().build().unwrap()),
+        headers: rig::http_client::HeaderMap::new(),
+        patch_reasoning: false,
+        oauth_config: None,
+    };
+    let client = anthropic::AnthropicConfig::new("test-key")
+        .with_base_url(&base)
+        .connect(transport);
+    let model: rig::DynModel<rig::operation::Completion> =
+        client.completion("claude-haiku-5-5").into();
+    let request = rig::completion::CompletionRequest::new("ping").max_tokens(8);
+    let _ = model.call(request).await;
+
+    let headers = server.await.unwrap();
+    assert!(
+        headers
+            .iter()
+            .any(|header| header.eq_ignore_ascii_case("x-api-key: test-key")),
+        "messages route must send x-api-key, got {headers:?}"
+    );
+    assert!(
+        !headers
+            .iter()
+            .any(|header| header.to_ascii_lowercase().starts_with("authorization:")),
+        "the gateway rejects bearer auth on this route, got {headers:?}"
+    );
 }

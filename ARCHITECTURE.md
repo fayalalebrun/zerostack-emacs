@@ -105,7 +105,7 @@ Session is serialized to JSON files in `$XDG_DATA_HOME/zerostack/sessions/`. Cha
 
 | Crate | Use |
 |---|---|
-| `rig 0.44` | Agent hooks, contextual tools, streaming, erased completion models, provider clients |
+| `rig 0.47` | Agent hooks, contextual tools, streaming, erased completion models, provider clients. The crate is a facade over `rig-core`, `rig-agent`, `rig-http`, and `rig-reqwest`; custom transports implement `rig::http_client::HttpClientExt` |
 | `clap 4` | Derive-based CLI argument parsing (`src/cli.rs:9`) |
 | `crossterm 0.29` | Terminal raw mode, color, cursor, mouse, paste events — TUI foundation |
 | `tokio 1` | Async runtime (current_thread default), channels (`mpsc`), process, fs |
@@ -120,7 +120,7 @@ Session is serialized to JSON files in `$XDG_DATA_HOME/zerostack/sessions/`. Cha
 | `compact_str`, `smallvec` | Heap-efficient small-string/small-vector types |
 | `veles-core 0.6` | Optional embedded hybrid code search and persistent repository indexes |
 
-Optional (`mcp` feature): `rmcp 1.8` (MCP client with child-process + HTTP transport). Optional (`acp` feature): `agent-client-protocol 0.12`.
+Optional (`mcp` feature): `rmcp 3.13` (MCP client with child-process + HTTP transport; tool results arrive as `ContentBlock` and calls answer as `CallToolResponse`). Optional (`acp` feature): `agent-client-protocol 0.12`.
 
 ## Entry Points
 
