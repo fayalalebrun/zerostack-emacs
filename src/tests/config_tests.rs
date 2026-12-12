@@ -337,3 +337,78 @@ fn openai_codex_keeps_smaller_catalog_limits() {
         128_000
     );
 }
+
+#[test]
+fn project_override_replaces_scalars_and_keeps_untouched_keys() {
+    let base = Config {
+        provider: Some(CompactString::new("anthropic")),
+        model: Some(CompactString::new("claude-sonnet-4-5")),
+        max_tokens: Some(8192),
+        ..Default::default()
+    };
+    let merged =
+        crate::config::load::merge_config_override(&base, "model = \"claude-opus-4-8\"\n").unwrap();
+    assert_eq!(merged.model.as_deref(), Some("claude-opus-4-8"));
+    // Untouched keys survive the merge.
+    assert_eq!(merged.provider.as_deref(), Some("anthropic"));
+    assert_eq!(merged.max_tokens, Some(8192));
+}
+
+#[test]
+fn project_override_merges_tables_per_key() {
+    let mut quick = HashMap::new();
+    quick.insert(
+        "fast".to_string(),
+        crate::config::QuickModelConfig {
+            provider: CompactString::new("openrouter"),
+            model: CompactString::new("deepseek/deepseek-v4-flash"),
+            input_token_cost: 0.1,
+            output_token_cost: 0.2,
+            reserve_tokens: None,
+            temperature: None,
+            extra_body: None,
+            reasoning_effort: None,
+        },
+    );
+    let base = Config {
+        quick_models: Some(quick),
+        ..Default::default()
+    };
+    let merged = crate::config::load::merge_config_override(
+        &base,
+        "[quick_models.fast]\nprovider = \"anthropic\"\nmodel = \"claude-haiku-4-5\"\ninput_token_cost = 1.0\noutput_token_cost = 5.0\n",
+    )
+    .unwrap();
+    let models = merged.quick_models.unwrap();
+    // The existing entry is overridden per field, not replaced wholesale.
+    assert_eq!(models["fast"].provider.as_str(), "anthropic");
+    assert_eq!(models["fast"].model.as_str(), "claude-haiku-4-5");
+}
+
+#[test]
+fn project_override_rejects_invalid_toml() {
+    let error = crate::config::load::merge_config_override(&Config::default(), "model = [")
+        .expect_err("invalid TOML must not merge");
+    assert!(!error.is_empty());
+}
+
+#[test]
+fn unknown_keys_reports_typos_and_accepts_known_keys() {
+    let cfg: Config = toml::from_str("model = \"claude-haiku-4-5\"\n").unwrap();
+    let file: toml::Value = toml::from_str(
+        "model = \"claude-haiku-4-5\"\nmax_token = 5\nchain = { plan-to-code = true }\n",
+    )
+    .unwrap();
+    let file_json = serde_json::to_value(&file).unwrap();
+    let mut unknown = crate::config::load::unknown_keys(&file_json, &cfg);
+    unknown.sort();
+    assert_eq!(unknown, vec!["chain".to_string(), "max_token".to_string()]);
+}
+
+#[test]
+fn unknown_keys_is_empty_for_a_clean_file() {
+    let cfg: Config = toml::from_str("model = \"claude-haiku-4-5\"\n").unwrap();
+    let file: toml::Value = toml::from_str("model = \"claude-haiku-4-5\"\n").unwrap();
+    let file_json = serde_json::to_value(&file).unwrap();
+    assert!(crate::config::load::unknown_keys(&file_json, &cfg).is_empty());
+}

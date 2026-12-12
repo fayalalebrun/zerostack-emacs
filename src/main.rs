@@ -9,6 +9,7 @@ mod docs;
 mod event;
 mod extras;
 mod fs;
+mod logging;
 mod model_discovery;
 mod models_catalog;
 mod permission;
@@ -102,17 +103,14 @@ fn build_permission_checker(
 )]
 #[cfg_attr(not(feature = "multithread"), tokio::main(flavor = "current_thread"))]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,rig=off")),
-        )
-        .init();
-
     crate::startup_profile::mark("main:start");
     let cli = cli::Cli::parse();
+    // Reports go to the data directory; the hook chains to the default one so
+    // the usual message and exit code are unchanged.
+    logging::install_panic_hook();
+    logging::init(&cli);
     crate::startup_profile::mark("cli:parsed");
+
     let (mut cfg, is_first_startup) = config::load();
     crate::startup_profile::mark("config:loaded");
 
@@ -206,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
                             None,
                             provider.as_deref(),
                             model.as_deref(),
+                            None,
                             prompt.as_deref(),
                         )
                         .await
@@ -276,6 +275,7 @@ async fn main() -> anyhow::Result<()> {
                 session,
                 provider,
                 model,
+                name,
                 prompt,
             } => {
                 let metadata = extras::session_cli::start(
@@ -283,6 +283,7 @@ async fn main() -> anyhow::Result<()> {
                     session.as_deref(),
                     provider.as_deref(),
                     model.as_deref(),
+                    name.as_deref(),
                     prompt.as_deref(),
                 )
                 .await?;
@@ -341,9 +342,9 @@ async fn main() -> anyhow::Result<()> {
     let emacs_mode = cli.emacs;
     let allow_missing_startup_key = allow_missing_startup_key(&cli);
     #[cfg(feature = "acp")]
-    let is_interactive = !cli.acp_enabled && !cli.print && !cli.loop_mode && !emacs_mode;
+    let is_interactive = !cli.acp_enabled && !cli.print && !cli.resolve_loop_mode() && !emacs_mode;
     #[cfg(not(feature = "acp"))]
-    let is_interactive = !cli.print && !cli.loop_mode && !emacs_mode;
+    let is_interactive = !cli.print && !cli.resolve_loop_mode() && !emacs_mode;
 
     // Load context first so themes are available early.
     // (Version-change / ARCHITECTURE.md prompts are deferred to right before
@@ -360,10 +361,11 @@ async fn main() -> anyhow::Result<()> {
         model = qm.model.clone();
     }
 
-    let mut session = session::Session::new(
+    let mut session = session::Session::with_name(
         &provider,
         &model,
         cfg.resolve_context_window(&provider, &model),
+        cli.name.as_deref().unwrap_or(""),
     );
     if let Some(id) = &cli.subagent_session_id {
         uuid::Uuid::parse_str(id)
@@ -410,7 +412,14 @@ async fn main() -> anyhow::Result<()> {
     if let Some(session_id) = &cli.session {
         let sessions = session::storage::find_sessions_by_prefix(session_id)?;
         if sessions.is_empty() {
-            anyhow::bail!("no session matching '{}'", session_id);
+            // No ID prefix matched: the selector may be an exact session name.
+            match session::storage::find_session_by_name(session_id)? {
+                Some(named) => {
+                    session = named;
+                    crate::startup_profile::mark("session:loaded");
+                }
+                None => anyhow::bail!("no session matching '{}'", session_id),
+            }
         } else if sessions.len() == 1 {
             session = sessions.into_iter().next().unwrap();
             crate::startup_profile::mark("session:loaded");
@@ -426,13 +435,15 @@ async fn main() -> anyhow::Result<()> {
                     })
                     .unwrap_or_default();
                 let time = crate::ui::events::format_time(&s.updated_at);
+                let name = session_name_suffix(s);
                 eprintln!(
-                    "  {}  {}  {}msgs  {}  {}",
+                    "  {}  {}  {}msgs  {}  {}{}",
                     &s.id[..8],
                     time,
                     s.messages.len(),
                     s.model,
-                    preview
+                    preview,
+                    name
                 );
             }
             anyhow::bail!("be more specific with the session ID prefix");
@@ -1193,6 +1204,15 @@ fn print_section(title: &str, entries: &[(&str, String)]) {
     println!();
 }
 
+/// Listing suffix for a named session: `  [name]`, or nothing when unnamed.
+fn session_name_suffix(session: &session::Session) -> String {
+    if session.name.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", session.name)
+    }
+}
+
 fn print_sessions() {
     let sessions = match session::storage::find_recent_sessions(20) {
         Ok(s) => s,
@@ -1216,21 +1236,22 @@ fn print_sessions() {
                 .unwrap_or_default();
             let time = crate::ui::events::format_time(&s.updated_at);
             println!(
-                "  {}  {}  {}msgs  {}  {}",
+                "  {}  {}  {}msgs  {}  {}{}",
                 &s.id[..8],
                 time,
                 s.messages.len(),
                 s.model,
-                last
+                last,
+                session_name_suffix(s)
             );
         }
         println!();
-        println!("Use --session <id> to load a session by its ID prefix.");
+        println!("Use --session <id-or-name> to load a session by its ID prefix or name.");
     }
 }
 
 pub(crate) fn allow_missing_startup_key(cli: &cli::Cli) -> bool {
-    !cli.print && !cli.loop_mode
+    !cli.print && !cli.resolve_loop_mode()
 }
 
 pub(crate) fn sync_runtime_target_from_session(

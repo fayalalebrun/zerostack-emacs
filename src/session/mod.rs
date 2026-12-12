@@ -553,10 +553,17 @@ impl Session {
     }
 
     pub fn new(provider: &str, model: &str, context_window: u64) -> Self {
+        Self::with_name(provider, model, context_window, "")
+    }
+
+    /// New session carrying a user-visible name. The name is a label only: it
+    /// is stored in the session file, shown in listings, and accepted as a
+    /// `--session`/`/sessions` selector, but identity stays the UUID.
+    pub fn with_name(provider: &str, model: &str, context_window: u64, name: &str) -> Self {
         let now = CompactString::new(chrono::Utc::now().to_rfc3339());
         Session {
             id: CompactString::new(Uuid::new_v4().to_string()),
-            name: CompactString::new(""),
+            name: CompactString::new(name),
             fork_source: None,
             messages: Vec::new(),
             provider_calls: Vec::new(),

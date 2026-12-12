@@ -84,6 +84,7 @@ async fn blocked_goal_requires_concrete_external_reason() {
     assert!(result.unwrap_err().to_string().contains("external reason"));
 }
 
+#[cfg(feature = "subagents")]
 #[tokio::test]
 async fn blocked_goal_with_reason_runs_evaluator() {
     let _guard = TEST_LOCK.lock().unwrap();
@@ -181,6 +182,7 @@ async fn cannot_clear_after_failed_evaluator_verdict() {
     reset_goal();
 }
 
+#[cfg(feature = "subagents")]
 #[tokio::test]
 async fn completed_goal_runs_evaluator() {
     let _guard = TEST_LOCK.lock().unwrap();

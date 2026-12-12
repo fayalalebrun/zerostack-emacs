@@ -17,7 +17,8 @@ Single crate, no workspace. All source under `src/`.
 | `src/permission/` | Security: `checker.rs` (glob+regex rules, doom-loop detection), `ask.rs` (user prompt UI), `pattern.rs` |
 | `src/ui/` | Custom TUI on crossterm (no ratatui): `mod.rs` (event loop), `terminal.rs` (raw mode guard), `renderer.rs` (line buffer + viewport), `input/` (text editor + pickers), `status.rs`, `markdown.rs`, `event_handler.rs`, `cmd_picker.rs` |
 | `src/context/` | Context gathering: embedded themes (`themes.rs`), skills, AGENTS.md/ARCHITECTURE.md loading |
-| `src/config/` | Configuration: `load.rs` (TOML/JSON from disk+env), `types.rs` (QuickModel, CustomProvider, Colors, EditSystem) |
+| `src/config/` | Configuration: `load.rs` (TOML/JSON from disk+env, project-local `.zerostack/config.toml` override, unknown-key warnings), `types.rs` (QuickModel, CustomProvider, Colors, EditSystem) |
+| `src/logging.rs` | Tracing setup, optional log file, and the panic hook that writes crash reports under the data directory |
 | `src/extras/` | Feature-gated extensions: `loop/` (headless), `mcp/` (MCP client), `acp/` (ACP server), `memory/` (persistent memory), `subagents/` (separate-process task delegation + CoW workspaces), `git_worktree/`, `archmd/` |
 | `src/sandbox.rs` | `bwrap`/`zerobox` command wrapping |
 | `src/fs.rs` | Filesystem utilities |

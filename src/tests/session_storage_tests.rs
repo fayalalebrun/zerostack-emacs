@@ -536,3 +536,66 @@ fn suffix_path_is_inside_config_dir() {
     assert_eq!(suffix, config.join("SUFFIX.md"));
     drop(env);
 }
+
+#[test]
+fn find_sessions_by_prefix_matches_names_as_well_as_ids() {
+    let _env = setup_test_env();
+    let mut named = Session::with_name("p", "m", 1000, "Refactor-Plan");
+    named.add_message(MessageRole::User, "one");
+    save_session(&named).unwrap();
+    let mut plain = Session::new("p", "m", 1000);
+    plain.add_message(MessageRole::User, "two");
+    save_session(&plain).unwrap();
+
+    // Case-insensitive name substring.
+    let hits = find_sessions_by_prefix("refactor").unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, named.id);
+    // An ID prefix still matches by id.
+    let by_id = find_sessions_by_prefix(&plain.id[..8]).unwrap();
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0].id, plain.id);
+    // A selector matching both the id and the name yields one entry per session.
+    let both = find_sessions_by_prefix(&named.id[..4]).unwrap();
+    assert!(both.iter().filter(|s| s.id == named.id).count() <= 1);
+}
+
+#[test]
+fn find_session_by_name_is_exact_and_case_insensitive() {
+    let _env = setup_test_env();
+    let mut letter = Session::with_name("p", "m", 1000, "Release Notes");
+    letter.add_message(MessageRole::User, "hi");
+    save_session(&letter).unwrap();
+    let mut other = Session::with_name("p", "m", 1000, "Release Notes v2");
+    other.add_message(MessageRole::User, "hi");
+    save_session(&other).unwrap();
+
+    let found = crate::session::storage::find_session_by_name("release notes")
+        .unwrap()
+        .expect("exact name match");
+    assert_eq!(found.id, letter.id);
+    assert!(
+        crate::session::storage::find_session_by_name("release")
+            .unwrap()
+            .is_none(),
+        "a partial name must not match"
+    );
+}
+
+#[test]
+fn session_name_round_trips_through_storage() {
+    let _env = setup_test_env();
+    let mut session = Session::with_name("p", "m", 1000, "Benchmark run");
+    session.add_message(MessageRole::User, "go");
+    save_session(&session).unwrap();
+    let reloaded = crate::session::storage::find_session_by_name("Benchmark run")
+        .unwrap()
+        .expect("saved session loads");
+    assert_eq!(reloaded.name.as_str(), "Benchmark run");
+}
+
+#[test]
+fn unnamed_session_new_keeps_the_empty_default_name() {
+    let session = Session::new("p", "m", 1000);
+    assert!(session.name.is_empty());
+}

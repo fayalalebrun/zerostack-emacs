@@ -46,8 +46,9 @@ running sessions are not restarted automatically.
 | `/retry` | Load the last user message into the input editor for editing. |
 | `/quit` | Exit zerostack. |
 | `/sessions` | List recent saved sessions (up to 20). |
-| `/sessions <id-prefix>` | Load a session by its ID prefix. |
-| `/sessions delete <id-prefix>` | Delete a session by its ID prefix. |
+| `/sessions <id-prefix-or-name>` | Load a session by its ID prefix or by name. |
+| `/sessions delete <id-prefix-or-name>` | Delete a session by its ID prefix or by name. |
+| `/rename <name>` | Name the current session. The name shows in listings and the Emacs board, and `--session` accepts it. |
 | `/timing` | Show individual command and text-generation block wait times, slowest first. |
 | `/history` | Show global chat history (last 10 entries across sessions). |
 | `/fork` | Copy the full retained conversation into a new session in the same directory. |
@@ -782,8 +783,9 @@ session details. Summaries reduce output, not the underlying snapshot collection
 On Unix, `session start` uses the shared Rust daemon launcher to start a separate
 systemd user service and returns JSON with `session`, `pid`, `path`, `socket`,
 `log`, and `unit` after a readiness handshake. It accepts optional `--provider`,
-`--model`, and `--session ID-PREFIX` to resume a saved session; omit `--prompt`
-for an idle worker. An already-running session is rejected rather than duplicated.
+`--model`, `--name`, and `--session ID-PREFIX` to resume a saved session; omit
+`--prompt` for an idle worker. A new session can be labeled with `--name`; the
+label shows in the Emacs board and in `board list` titles. An already-running session is rejected rather than duplicated.
 Startup has a 30-second deadline; failed startup reports the private log path,
 and a timed-out service is stopped. Logs are retained under
 `<data-dir>/session-logs/` with private file permissions.

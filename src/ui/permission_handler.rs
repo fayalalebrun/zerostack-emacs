@@ -8,6 +8,7 @@ use crate::ui::renderer::Renderer;
 use crate::ui::utils::suggest_pattern;
 
 use super::C_PERM;
+use crate::extras::status_signals::StatusSignals;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_permission_request(
@@ -17,8 +18,17 @@ pub async fn handle_permission_request(
     cli: &Cli,
     user_rx: &mut mpsc::Receiver<UserEvent>,
     agent_line_started: &mut bool,
+    status_signals: &Option<StatusSignals>,
     was_reasoning: &mut bool,
 ) -> anyhow::Result<()> {
+    // Held from the moment the prompt is on screen until just before the
+    // decision returns to the waiting tool, so a listener sees
+    // `blocked:permission` then `state:working` around every wait. The guard's
+    // Drop covers the `?` early returns below.
+    let _blocked = crate::extras::status_signals::blocked_scope(
+        status_signals.as_ref(),
+        crate::extras::status_signals::BlockedReason::Permission,
+    );
     *was_reasoning = false;
     if *agent_line_started {
         renderer.write_line("", Color::White)?;

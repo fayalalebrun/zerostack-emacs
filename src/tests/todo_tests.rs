@@ -3,6 +3,10 @@ use crate::agent::tools::todo::{TODO_LIST, TodoItem, TodoWriteArgs};
 use compact_str::CompactString;
 use rig::tool::Tool;
 
+/// Serializes the tests that mutate the process-wide todo list: they share
+/// `TODO_LIST`, so parallel execution would interleave their writes.
+static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn item(content: &str, status: &str, priority: &str) -> TodoItem {
     TodoItem {
         content: content.to_string(),
@@ -44,6 +48,7 @@ async fn definition_parameters_has_required_fields() {
 
 #[tokio::test]
 async fn call_with_empty_todos() {
+    let _guard = TEST_LOCK.lock().await;
     reset_todo_list();
     let tool = WriteTodoList::new(None, None);
     let args = TodoWriteArgs { todos: vec![] };
@@ -55,6 +60,7 @@ async fn call_with_empty_todos() {
 
 #[tokio::test]
 async fn call_formats_todo_items_with_icons() {
+    let _guard = TEST_LOCK.lock().await;
     reset_todo_list();
     let tool = WriteTodoList::new(None, None);
     let args = TodoWriteArgs {
@@ -83,6 +89,7 @@ async fn call_formats_todo_items_with_icons() {
 
 #[tokio::test]
 async fn call_updates_global_todo_list() {
+    let _guard = TEST_LOCK.lock().await;
     reset_todo_list();
     let tool = WriteTodoList::new(None, None);
     let args = TodoWriteArgs {
@@ -103,6 +110,7 @@ async fn call_updates_global_todo_list() {
 
 #[tokio::test]
 async fn call_overwrites_previous_list() {
+    let _guard = TEST_LOCK.lock().await;
     reset_todo_list();
     let tool = WriteTodoList::new(None, None);
 

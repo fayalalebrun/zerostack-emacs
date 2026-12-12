@@ -1,11 +1,39 @@
 use std::io::Read;
 
+use compact_str::CompactString;
+
 use crate::ui::events::render_session;
 use crate::ui::slash::{SlashCtx, undo_last, write_error, write_ok, write_result};
+
+/// One listing row: short id, time, message count, model, preview, and the
+/// session name when it has one.
+fn format_session_line(s: &crate::session::Session) -> String {
+    let last = s
+        .messages
+        .last()
+        .map(|m| format!("...{}", &m.content.chars().take(30).collect::<String>()))
+        .unwrap_or_default();
+    let time = crate::ui::events::format_time(&s.updated_at);
+    let name = if s.name.is_empty() {
+        String::new()
+    } else {
+        format!("  [{}]", s.name)
+    };
+    format!(
+        "  {}  {}  {}msgs  {}  {}{}",
+        &s.id[..8],
+        time,
+        s.messages.len(),
+        s.model,
+        last,
+        name
+    )
+}
 
 pub async fn handle(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
     match parts[0] {
         "/sessions" => handle_sessions(parts, ctx).await,
+        "/rename" => handle_rename(parts, ctx).await,
         "/clear" | "/new" => handle_clear(ctx).await,
         "/undo" => handle_undo(ctx).await,
         "/redo" => handle_redo(ctx).await,
@@ -16,6 +44,43 @@ pub async fn handle(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()
         "/fork" => handle_fork(parts, ctx).await,
         _ => Ok(()),
     }
+}
+
+async fn handle_rename(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
+    if parts.len() < 2 || parts[1].trim().is_empty() {
+        let current = if ctx.session.name.is_empty() {
+            "current session has no name".to_string()
+        } else {
+            format!("current session name: \"{}\"", ctx.session.name)
+        };
+        write_ok(ctx.renderer, format!("{current}. Usage: /rename <name>"));
+        return Ok(());
+    }
+    anyhow::ensure!(
+        !ctx.cli.no_session,
+        "rename requires session persistence; --no-session is active"
+    );
+    let new_name = parts[1..].join(" ");
+    let new_name = new_name.trim();
+    // The name is also a `--session` selector, so an empty name would make the
+    // session unfindable and a duplicate would make both ambiguous.
+    if let Some(existing) = crate::session::storage::find_session_by_name(new_name)?
+        && existing.id != ctx.session.id
+    {
+        write_error(
+            ctx.renderer,
+            format!(
+                "session {} is already named \"{}\"",
+                &existing.id[..8],
+                new_name
+            ),
+        );
+        return Ok(());
+    }
+    ctx.session.name = CompactString::new(new_name);
+    crate::session::storage::save_session(ctx.session)?;
+    write_ok(ctx.renderer, format!("session renamed to \"{}\"", new_name));
+    Ok(())
 }
 
 async fn handle_fork(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Result<()> {
@@ -112,23 +177,7 @@ async fn handle_sessions(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resu
                 format!("recent sessions ({}):", sessions.len()),
             );
             for s in &sessions {
-                let last = s
-                    .messages
-                    .last()
-                    .map(|m| format!("...{}", &m.content.chars().take(30).collect::<String>()))
-                    .unwrap_or_default();
-                let time = crate::ui::events::format_time(&s.updated_at);
-                write_result(
-                    ctx.renderer,
-                    format!(
-                        "  {}  {}  {}msgs  {}  {}",
-                        &s.id[..8],
-                        time,
-                        s.messages.len(),
-                        s.model,
-                        last
-                    ),
-                );
+                write_result(ctx.renderer, format_session_line(s));
             }
         }
     } else if parts[1] == "delete" && parts.len() >= 3 {
@@ -159,23 +208,7 @@ async fn handle_sessions(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resu
                 format!("multiple sessions match '{}', be more specific", prefix),
             );
             for s in &sessions {
-                let last = s
-                    .messages
-                    .last()
-                    .map(|m| format!("...{}", &m.content.chars().take(30).collect::<String>()))
-                    .unwrap_or_default();
-                let time = crate::ui::events::format_time(&s.updated_at);
-                write_result(
-                    ctx.renderer,
-                    format!(
-                        "  {}  {}  {}msgs  {}  {}",
-                        &s.id[..8],
-                        time,
-                        s.messages.len(),
-                        s.model,
-                        last
-                    ),
-                );
+                write_result(ctx.renderer, format_session_line(s));
             }
         }
     } else {
@@ -208,23 +241,7 @@ async fn handle_sessions(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resu
                 format!("multiple sessions match '{}':", prefix),
             );
             for s in &sessions {
-                let last = s
-                    .messages
-                    .last()
-                    .map(|m| format!("...{}", &m.content.chars().take(30).collect::<String>()))
-                    .unwrap_or_default();
-                let time = crate::ui::events::format_time(&s.updated_at);
-                write_result(
-                    ctx.renderer,
-                    format!(
-                        "  {}  {}  {}msgs  {}  {}",
-                        &s.id[..8],
-                        time,
-                        s.messages.len(),
-                        s.model,
-                        last
-                    ),
-                );
+                write_result(ctx.renderer, format_session_line(s));
             }
         }
     }

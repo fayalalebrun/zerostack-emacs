@@ -12,6 +12,7 @@ pub async fn start(
     session: Option<&str>,
     provider: Option<&str>,
     model: Option<&str>,
+    name: Option<&str>,
     prompt: Option<&str>,
 ) -> anyhow::Result<serde_json::Value> {
     anyhow::ensure!(
@@ -23,6 +24,7 @@ pub async fn start(
         ("--session", session),
         ("--provider", provider),
         ("--model", model),
+        ("--name", name),
     ] {
         if let Some(value) = value {
             args.extend([flag.into(), value.into()]);
@@ -213,6 +215,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             Some(" \n "),
         )
         .await
@@ -305,17 +308,17 @@ mod tests {
     #[tokio::test]
     async fn rejects_missing_workspace() {
         let missing = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-        assert!(start(&missing, None, None, None, None).await.is_err());
+        assert!(start(&missing, None, None, None, None, None).await.is_err());
     }
 
     #[tokio::test]
     async fn rejects_file_workspace_and_empty_prompt() {
         let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         std::fs::write(&path, "fixture").unwrap();
-        assert!(start(&path, None, None, None, None).await.is_err());
+        assert!(start(&path, None, None, None, None, None).await.is_err());
         std::fs::remove_file(path).unwrap();
         assert!(
-            start(&std::env::temp_dir(), None, None, None, Some(" "))
+            start(&std::env::temp_dir(), None, None, None, None, Some(" "))
                 .await
                 .is_err()
         );

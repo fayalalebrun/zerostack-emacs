@@ -30,6 +30,8 @@ mod grep_tests;
 mod input_tests;
 #[cfg(test)]
 mod list_dir_tests;
+#[cfg(test)]
+mod logging_tests;
 #[cfg(all(test, feature = "loop"))]
 mod loop_tests;
 #[cfg(test)]
@@ -46,6 +48,9 @@ mod models_catalog_tests;
 mod multimodal_tests;
 #[cfg(test)]
 mod picker_tests;
+
+#[cfg(test)]
+mod pricing_tests;
 #[cfg(test)]
 mod provider_tests;
 #[cfg(test)]

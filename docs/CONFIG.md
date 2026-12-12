@@ -43,6 +43,23 @@ location only (themes still use `ZS_DATA_DIR` / the default data
 dir). Set `ZS_CONFIG_DIR` when you want the config in a separate path from the
 data files.
 
+## Project-local config
+
+A project can override the global config with `.zerostack/config.toml` in the
+working directory. The file is optional. At startup it merges over the global
+config: keys it sets win, tables such as `quick_models` and `mcp_servers` merge
+per key, and keys it leaves out keep the global value. Every mode reads it, so
+`-p`, `--loop`, and Emacs session daemons apply the same override as the
+terminal UI.
+
+The override is trusted like the global config, so it can change the security
+mode or the permission rules. zerostack prints a note on stderr when it applies
+one. Commit the file to share repository defaults with the team, or add it to
+`.gitignore` to keep per-machine settings out of the repository.
+
+Unknown top-level keys in either config file print a warning. A warning means a
+typo, or a key that needs a cargo feature this build does not have.
+
 All config keys are optional. CLI flags and their environment-backed values
 (such as `ZS_PROVIDER` and `ZS_MODEL`) take precedence where both exist.
 
@@ -802,6 +819,14 @@ listed API key environment variable when that variable is set):
 
 Set `enable-exa-mcp = false` to disable the Exa default without touching
 `mcp_servers`. Set `"mcp_servers": {}` to disable all MCP auto-configuration.
+
+## Status signals
+
+Pass `--status-socket <path>` to report run state to an external supervisor over
+that Unix domain socket. The message set, ordering guarantees, and listener
+rules are in [STATUS_SIGNALS.md](STATUS_SIGNALS.md). There is no config-file key
+for this: the socket path is per process, and the flag is the only way to set
+it.
 
 ## ACP (Agent Communication Protocol) configuration
 

@@ -385,8 +385,8 @@ pub async fn handle_slash(
         "/theme" | "/regen-themes" => content::handle(&parts, &mut ctx).await,
         "/fast" | "/reasoning" | "/thinking" | "/mode" | "/toggle" | "/mcp" | "/editsys"
         | "/advisor" | "/subagents" => settings::handle(&parts, &mut ctx).await,
-        "/sessions" | "/clear" | "/new" | "/undo" | "/retry" | "/quit" | "/exit" | "/history"
-        | "/rewind" | "/fork" => session::handle(&parts, &mut ctx).await,
+        "/sessions" | "/rename" | "/clear" | "/new" | "/undo" | "/retry" | "/quit" | "/exit"
+        | "/history" | "/rewind" | "/fork" => session::handle(&parts, &mut ctx).await,
         "/goal" => goal::handle(&parts, &mut ctx).await,
         "/timing" => timing::handle(&mut ctx).await,
         "/help" => {

@@ -68,6 +68,12 @@ pub struct Cli {
     #[arg(long = "session", help = "Load session by ID prefix")]
     pub session: Option<String>,
 
+    #[arg(
+        long = "name",
+        help = "Name for the session (shown in listings, usable with --session)"
+    )]
+    pub name: Option<String>,
+
     #[arg(long = "no-session", help = "Ephemeral mode, do not save")]
     pub no_session: bool,
 
@@ -308,6 +314,26 @@ pub struct Cli {
     )]
     pub status_socket: Option<String>,
 
+    #[arg(
+        short = 'v',
+        long = "verbose",
+        action = clap::ArgAction::SetTrue,
+        help = "Write trace-level logs to a timestamped file under the data directory"
+    )]
+    pub verbose: bool,
+
+    #[arg(
+        long = "log-file",
+        help = "Write logs to this file (overrides the verbose default path)"
+    )]
+    pub log_file: Option<std::path::PathBuf>,
+
+    #[arg(
+        long = "log-level",
+        help = "Set stderr log level (trace, debug, info, warn, error)"
+    )]
+    pub log_level: Option<String>,
+
     #[arg(help = "Prompt message(s)")]
     pub message: Vec<String>,
 
@@ -393,6 +419,8 @@ pub enum SessionCommand {
         provider: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        #[arg(long, help = "Name for the new session")]
+        name: Option<String>,
         #[arg(long)]
         prompt: Option<String>,
     },
@@ -803,6 +831,20 @@ mod tests {
 }
 
 impl Cli {
+    /// Whether headless loop mode was requested. `--loop` only exists when the
+    /// `loop` feature is compiled in, so call sites must not read the field
+    /// directly: this helper keeps non-default builds compiling.
+    pub fn resolve_loop_mode(&self) -> bool {
+        #[cfg(feature = "loop")]
+        {
+            self.loop_mode
+        }
+        #[cfg(not(feature = "loop"))]
+        {
+            false
+        }
+    }
+
     pub fn resolve_quick_model<'a>(
         &self,
         cfg: &'a config::Config,

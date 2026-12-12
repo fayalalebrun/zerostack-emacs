@@ -592,8 +592,15 @@ async fn handle_agent_done(
         .total_reasoning_tokens
         .saturating_add(usage.reasoning_tokens);
 
+    // Cost prices the *billable* input: for Anthropic routes that folds in the
+    // cache reads/writes that raw `input_tokens` excludes but that are billed.
     session.total_cost += crate::pricing::estimate_cost(
-        billable_input_tokens,
+        crate::pricing::billable_input_tokens(
+            cfg.is_anthropic_native(&session.provider),
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+        ),
         billable_output_tokens,
         session.input_token_cost,
         session.output_token_cost,

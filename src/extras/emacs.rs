@@ -4494,8 +4494,15 @@ mod imp {
                         session.total_reasoning_tokens = session
                             .total_reasoning_tokens
                             .saturating_add(usage.reasoning_tokens);
+                        // Anthropic reports `input_tokens` excluding the cache
+                        // tiers it still bills, so price the billable count.
                         session.total_cost += crate::pricing::estimate_cost(
-                            billable_input_tokens,
+                            crate::pricing::billable_input_tokens(
+                                server.cfg.is_anthropic_native(&session.provider),
+                                usage.input_tokens,
+                                usage.cached_input_tokens,
+                                usage.cache_creation_input_tokens,
+                            ),
                             billable_output_tokens,
                             session.input_token_cost,
                             session.output_token_cost,

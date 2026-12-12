@@ -157,6 +157,126 @@ fn rich_default_config() -> Config {
     }
 }
 
+/// Project-local config override, resolved relative to the process CWD.
+pub const LOCAL_CONFIG_PATH: &str = ".zerostack/config.toml";
+
+/// Parse a config file into JSON for the unknown-key check. The typed parse
+/// has already succeeded by the time this runs, so a failure here only means
+/// the file cannot be inspected — never a reason to abort.
+fn config_file_value(path: &std::path::Path, content: &str) -> Option<serde_json::Value> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("toml") => toml::from_str::<toml::Value>(content)
+            .ok()
+            .and_then(|value| serde_json::to_value(&value).ok()),
+        _ => serde_json::from_str::<serde_json::Value>(content).ok(),
+    }
+}
+
+/// Top-level keys in a parsed config file that do not map to a known `Config`
+/// field — typos, or keys gated behind a cargo feature that is not compiled in.
+/// The known set comes from serializing `cfg` back to JSON, so it tracks field
+/// renames and needs no manual list.
+pub fn unknown_keys(file: &serde_json::Value, cfg: &Config) -> Vec<String> {
+    let Ok(known) = serde_json::to_value(cfg) else {
+        return Vec::new();
+    };
+    let (Some(file_obj), Some(known_obj)) = (file.as_object(), known.as_object()) else {
+        return Vec::new();
+    };
+    file_obj
+        .keys()
+        .filter(|key| !known_obj.contains_key(*key))
+        .cloned()
+        .collect()
+}
+
+fn warn_unknown_keys(source: &str, file: &serde_json::Value, cfg: &Config) {
+    for key in unknown_keys(file, cfg) {
+        eprintln!(
+            "warning: {}: unknown config key '{}' (typo, or requires a cargo feature not compiled in)",
+            source, key
+        );
+    }
+}
+
+/// Merge `.zerostack/config.toml` over the global config when it exists.
+///
+/// The local file is trusted exactly like the global one — it can set any key,
+/// including `yolo` or permission rules — so a note is printed whenever an
+/// override is applied.
+fn apply_local_override(cfg: &mut Config) {
+    let path = std::path::Path::new(LOCAL_CONFIG_PATH);
+    if !path.exists() {
+        return;
+    }
+    let content = std::fs::read_to_string(path).unwrap_or_else(|e| {
+        eprintln!(
+            "error: failed to read project config ({}): {}\n\
+             Fix the file or remove it to use the global config.",
+            path.display(),
+            e,
+        );
+        std::process::exit(1);
+    });
+    match merge_config_override(cfg, &content) {
+        Ok(merged) => {
+            tracing::info!(
+                "applied project-local config override from {}",
+                path.display()
+            );
+            eprintln!(
+                "note: applied project-local config override from {}",
+                path.display()
+            );
+            if let Some(value) = config_file_value(path, &content) {
+                warn_unknown_keys(LOCAL_CONFIG_PATH, &value, &merged);
+            }
+            *cfg = merged;
+        }
+        Err(e) => {
+            eprintln!(
+                "error: {} is not a valid config: {}\n\
+                 Fix the file or remove it to use the global config.",
+                path.display(),
+                e,
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Merge a project-local TOML config fragment over `base`: keys present in
+/// `local_toml` win, tables (`quick_models`, `mcp_servers`, ...) merge per key,
+/// and scalars and arrays replace.
+pub fn merge_config_override(base: &Config, local_toml: &str) -> Result<Config, String> {
+    let local: toml::Value = toml::from_str(local_toml).map_err(|e| e.to_string())?;
+    let local_json = serde_json::to_value(&local).map_err(|e| e.to_string())?;
+    // `Config` skips `None` fields when serializing, so the base JSON holds
+    // exactly the keys that are set and the local JSON exactly the keys the
+    // project file sets.
+    let mut base_json = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    deep_merge_json(&mut base_json, local_json);
+    serde_json::from_value(base_json).map_err(|e| e.to_string())
+}
+
+/// Deep-merge `over` into `base`: objects merge recursively per key, any other
+/// value replaces.
+fn deep_merge_json(base: &mut serde_json::Value, over: serde_json::Value) {
+    match (base, over) {
+        (serde_json::Value::Object(base_map), serde_json::Value::Object(over_map)) => {
+            for (key, value) in over_map {
+                match base_map.get_mut(&key) {
+                    Some(existing) => deep_merge_json(existing, value),
+                    None => {
+                        base_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        (slot, value) => *slot = value,
+    }
+}
+
 pub fn load() -> (Config, bool) {
     let path = resolve_config_path();
     let is_first_startup = !path.exists();
@@ -182,7 +302,7 @@ pub fn load() -> (Config, bool) {
             );
             std::process::exit(1);
         });
-        match path.extension().and_then(|e| e.to_str()) {
+        let parsed: Config = match path.extension().and_then(|e| e.to_str()) {
             Some("toml") => toml::from_str(&content).unwrap_or_else(|e| {
                 eprintln!(
                     "error: {} is not a valid config: {}\n\
@@ -201,8 +321,18 @@ pub fn load() -> (Config, bool) {
                 );
                 std::process::exit(1);
             }),
+        };
+        // Warn about keys the typed parse silently dropped: typos, or settings
+        // that need a cargo feature this build does not have.
+        if let Some(value) = config_file_value(&path, &content) {
+            warn_unknown_keys(&path.display().to_string(), &value, &parsed);
         }
+        parsed
     };
+
+    // Project-local override, applied before MCP defaults so a local file can
+    // switch a default server on.
+    apply_local_override(&mut cfg);
 
     #[cfg(feature = "mcp")]
     inject_mcp_defaults(&mut cfg);

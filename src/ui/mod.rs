@@ -2151,7 +2151,7 @@ pub async fn run_interactive(
             } => {
                 handle_permission_request(
                     ask_req, &mut renderer, session, cli,
-                    &mut user_rx, &mut agent_line_started, &mut was_reasoning,
+                    &mut user_rx, &mut agent_line_started, &status_signals, &mut was_reasoning,
                 ).await?;
                 refresh_display(&mut renderer, &mut input, session, is_running, loop_label.as_deref(), perm_mode().as_deref(), btw_total_cost, btw_total_in, btw_total_out)?;
             }
@@ -2162,8 +2162,16 @@ pub async fn run_interactive(
                     crate::event::BtwEvent::Done { id, response, usage } => {
                         let billable_input_tokens = usage.billable_input_tokens();
                         let billable_output_tokens = usage.billable_output_tokens();
+                        // Same cache-aware pricing as the main turn: the side
+                        // question pays the same Anthropic cache tiers.
                         btw_total_cost += crate::pricing::estimate_cost(
-                            billable_input_tokens, billable_output_tokens,
+                            crate::pricing::billable_input_tokens(
+                                cfg.is_anthropic_native(&session.provider),
+                                usage.input_tokens,
+                                usage.cached_input_tokens,
+                                usage.cache_creation_input_tokens,
+                            ),
+                            billable_output_tokens,
                             session.input_token_cost, session.output_token_cost,
                         );
                         btw_total_in = btw_total_in.saturating_add(billable_input_tokens);
@@ -2454,7 +2462,7 @@ pub async fn run_interactive(
                                             let _ = handle_permission_request(
                                                 ask_req, &mut renderer, session, cli,
                                                 &mut user_rx, &mut agent_line_started,
-                                                &mut merge_was_reasoning,
+                                                &status_signals, &mut merge_was_reasoning,
                                             ).await;
                                             None
                                         }

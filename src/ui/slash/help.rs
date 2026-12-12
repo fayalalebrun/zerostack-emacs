@@ -47,9 +47,13 @@ pub fn handle(_parts: &[&str], ctx: &mut SlashCtx<'_>) {
     );
     write_result(
         ctx.renderer,
-        "  /sessions <id>         load a session (by ID prefix)",
+        "  /sessions <id|name>    load a session (by ID prefix or name)",
     );
     write_result(ctx.renderer, "  /sessions delete <id>  delete a session");
+    write_result(
+        ctx.renderer,
+        "  /rename <name>         name the current session",
+    );
     write_result(
         ctx.renderer,
         "  /fork [idx]            fork full conversation, or before a user message (same directory)",

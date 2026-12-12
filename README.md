@@ -27,6 +27,9 @@ Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/lates
 - **Persistent memory** (gated): plain-Markdown memory across sessions: a global MEMORY.md plus per-project daily logs, scratchpad, and notes, injected into the system prompt each session
 - **Subagents**: Parallel and fast, used for exploring the codebase
 - **ARCHITECTURE.md**: Our own companion file for AGENTS.md, it allows to offer a shared core knowledge for all agents working on the same codebase
+- **Named sessions**: `--name` and `/rename` label a session; listings and the Emacs board show the label, and `--session` accepts it
+- **Project-local config**: `.zerostack/config.toml` overrides global settings per repository; unknown keys warn at startup
+- **Status signals**: run-state events (`start`, `stop`, `git-conflict`, permission waits) over a Unix socket ([docs/STATUS_SIGNALS.md](docs/STATUS_SIGNALS.md))
 
 **NOTE**: Windows support is not tested is any way, but feel free to try and open an issue if you encounter any bugs!
 

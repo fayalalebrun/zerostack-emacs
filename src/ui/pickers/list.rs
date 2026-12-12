@@ -33,6 +33,7 @@ const BASE_COMMANDS: &[&str] = &[
     "/quit",
     "/reasoning",
     "/regen-themes",
+    "/rename",
     "/retry",
     "/review",
     "/sessions",
