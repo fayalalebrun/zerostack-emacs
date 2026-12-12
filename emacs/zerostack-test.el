@@ -3437,6 +3437,21 @@
     (insert "Caption")
     (should-error (zerostack-copy-image) :type 'user-error)))
 
+(ert-deftest zerostack-board-groups-missing-directories-for-relink ()
+  (with-temp-buffer
+    (zerostack-board--insert-missing-directories
+     '((:path "/old/repo" :sessions ((:title "First") (:title "Second")))
+       (:path "/old/repo/docs" :sessions ((:title "Docs")))
+       (:path "/old/repos" :sessions ((:title "Other")))))
+    (goto-char (point-min))
+    (should (search-forward "/old/repo (2 sessions)" nil t))
+    (cl-letf (((symbol-function 'zerostack-board--relink)
+               (lambda (&rest args) args)))
+      (search-forward "Relink…")
+      (should (equal (button-activate (button-at (1- (point)))) '("/old/repo" 2 nil)))
+      (search-forward "Relink directory tree…")
+      (should (equal (button-activate (button-at (1- (point)))) '("/old/repo" 3 t))))))
+
 (provide 'zerostack-test)
 
 ;;; zerostack-test.el ends here

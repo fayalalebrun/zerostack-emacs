@@ -350,6 +350,18 @@ pub enum Command {
 pub enum BoardCommand {
     #[command(about = "List board metadata as JSON, optionally filtered or summarized")]
     List(BoardListArgs),
+    #[command(about = "Relink saved sessions from a missing directory")]
+    Relink {
+        old: std::path::PathBuf,
+        new: std::path::PathBuf,
+        #[arg(
+            long,
+            help = "Include missing subdirectories, preserving relative paths"
+        )]
+        tree: bool,
+        #[arg(long, help = "Abort if the number of matching sessions changed")]
+        expect_count: Option<usize>,
+    },
 }
 
 #[derive(clap::Args, Debug, Clone, Default)]

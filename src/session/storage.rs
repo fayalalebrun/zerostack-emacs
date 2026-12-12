@@ -73,7 +73,7 @@ pub fn save_session(session: &Session) -> anyhow::Result<()> {
     atomic_write(&path, serialize_session(session)?.as_bytes())
 }
 
-fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let dir = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("file has no parent directory: {}", path.display()))?;

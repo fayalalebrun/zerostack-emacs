@@ -1058,6 +1058,7 @@ Keep manual model entry available without credentials or a listing endpoint."
   (let* ((needs-attention (plist-get (cdr snapshot) :needs-attention))
          (projects (plist-get (cdr snapshot) :projects))
          (loose-workspaces (plist-get (cdr snapshot) :loose-workspaces))
+         (missing (plist-get (cdr snapshot) :missing-directories))
          (pinned-workspaces (zerostack-board--pinned-workspaces snapshot))
          (all-workspaces (append loose-workspaces pinned-workspaces))
          (inhibit-read-only t))
@@ -1071,7 +1072,7 @@ Keep manual model entry available without credentials or a listing endpoint."
       (dolist (session needs-attention)
         (zerostack-board--insert-attention-session session))
       (insert "\n"))
-    (if (or needs-attention projects all-workspaces)
+    (if (or needs-attention projects all-workspaces missing)
         (progn
           (dolist (project projects)
             (zerostack-board--insert-project project))
@@ -1079,8 +1080,57 @@ Keep manual model entry available without credentials or a listing endpoint."
             (insert "\n")
             (insert (propertize "other workspaces\n" 'face 'zerostack-heading-face))
             (dolist (workspace all-workspaces)
-              (zerostack-board--insert-loose-workspace workspace))))
+              (zerostack-board--insert-loose-workspace workspace)))
+          (when missing
+            (zerostack-board--insert-missing-directories missing)))
       (insert (propertize "no saved sessions\n" 'face 'zerostack-muted-face)))))
+
+(defun zerostack-board--missing-descendant-p (path parent)
+  "Return non-nil when PATH is a strict descendant of PARENT."
+  (let ((prefix (file-name-as-directory parent)))
+    (and (string-prefix-p prefix path)
+         (> (length path) (length prefix)))))
+
+(defun zerostack-board--insert-missing-directories (groups)
+  "Insert the missing directory GROUPS and their relink actions."
+  (insert "\n" (propertize "Missing directories\n" 'face 'zerostack-heading-face))
+  (dolist (group groups)
+    (let* ((path (plist-get group :path))
+           (sessions (plist-get group :sessions))
+           (descendants (cl-remove-if-not
+                         (lambda (entry)
+                           (zerostack-board--missing-descendant-p (plist-get entry :path) path))
+                         groups))
+           (count (length sessions)))
+      (insert (format "  %s (%d sessions)  " path count))
+      (insert-text-button "Relink…" 'follow-link t
+                          'action (lambda (_) (zerostack-board--relink path count nil)))
+      (when descendants
+        (let ((tree-count (+ count (cl-loop for entry in descendants
+                                            sum (length (plist-get entry :sessions))))))
+          (insert "  ")
+          (insert-text-button "Relink directory tree…" 'follow-link t
+                              'action (lambda (_) (zerostack-board--relink path tree-count t)))))
+      (insert "\n")
+      (dolist (session sessions)
+        (insert (format "    %s %s%s\n" (plist-get session :short-id)
+                        (plist-get session :title)
+                        (if (plist-get session :alive) " [running]" "")))))))
+
+(defun zerostack-board--relink (old count tree)
+  "Relink COUNT sessions from OLD, including descendants when TREE is non-nil."
+  (let ((new (expand-file-name (read-directory-name "Relink to directory: " nil nil t))))
+    (when (yes-or-no-p (format "Relink %d session(s) from %s to %s%s? Running sessions will stop. "
+                               count old new (if tree " (preserve subdirectories)" "")))
+      (let ((output (with-temp-buffer
+                      (let ((status (apply #'call-process zerostack-command nil '(t t) nil
+                                           "board" "relink" old new "--expect-count"
+                                           (number-to-string count) (when tree '("--tree")))))
+                        (cons status (string-trim (buffer-string)))))))
+        (zerostack-board-refresh)
+        (unless (equal (car output) 0)
+          (user-error "%s" (cdr output)))
+        (message "%s" (cdr output))))))
 
 (defun zerostack-board--insert-project (project)
   "Insert one PROJECT node and its children."

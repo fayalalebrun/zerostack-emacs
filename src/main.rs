@@ -253,11 +253,19 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if let Some(cli::Command::Board {
-        command: cli::BoardCommand::List(filters),
-    }) = &cli.command
-    {
-        extras::emacs_board::print_json(filters)?;
+    if let Some(cli::Command::Board { command }) = &cli.command {
+        match command {
+            cli::BoardCommand::List(filters) => extras::emacs_board::print_json(filters)?,
+            cli::BoardCommand::Relink {
+                old,
+                new,
+                tree,
+                expect_count,
+            } => {
+                let count = extras::emacs_board::relink(old, new, *tree, *expect_count)?;
+                println!("Relinked {count} sessions");
+            }
+        }
         return Ok(());
     }
     #[cfg(unix)]

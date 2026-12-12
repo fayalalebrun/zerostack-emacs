@@ -569,6 +569,18 @@ messages, and compaction summaries, but excludes tool calls, tool results, and
 reasoning. Results open the matching saved session. The first search may need
 to build the local embedding index.
 
+The **Missing directories** section groups saved sessions by their original
+working directory. Choose **Relink…** to change that directory for the group.
+Choose **Relink directory tree…** to include missing descendant directories and
+preserve their relative paths. The destination directories must already exist.
+Relinking stops affected sessions in the live session registry before writing
+changes. It does not restart them. Relinking keeps session IDs and does not
+rewrite paths in the conversation.
+
+From the CLI, use `zerostack board list --summary` to find `missing_directories`,
+then run `zerostack board relink /old/path /new/path`. Add `--tree` to include
+missing descendants or `--expect-count N` to reject an unexpected match count.
+
 The snapshot shape is:
 
 ```lisp

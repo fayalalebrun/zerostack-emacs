@@ -108,6 +108,7 @@ struct BoardSnapshot {
     needs_attention: Vec<BoardSession>,
     projects: Vec<BoardProject>,
     loose_workspaces: Vec<BoardLooseWorkspace>,
+    missing_directories: Vec<BoardLooseWorkspace>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -264,7 +265,7 @@ fn filter_board(
             .into();
         !project.worktrees.is_empty()
     });
-    snapshot.loose_workspaces.retain_mut(|workspace| {
+    let filter_workspace = |workspace: &mut BoardLooseWorkspace| {
         if repo.is_some() || path.is_some_and(|path| workspace.path != path) {
             return false;
         }
@@ -278,7 +279,9 @@ fn filter_board(
             .unwrap_or_default()
             .into();
         !workspace.sessions.is_empty()
-    });
+    };
+    snapshot.loose_workspaces.retain_mut(filter_workspace);
+    snapshot.missing_directories.retain_mut(filter_workspace);
     let selected: HashSet<_> = snapshot
         .projects
         .iter()
@@ -289,6 +292,12 @@ fn filter_board(
                 .loose_workspaces
                 .iter()
                 .flat_map(|workspace| &workspace.sessions),
+        )
+        .chain(
+            snapshot
+                .missing_directories
+                .iter()
+                .flat_map(|group| &group.sessions),
         )
         .map(|entry| entry.id.as_str())
         .collect();
@@ -323,6 +332,12 @@ fn board_summary(snapshot: &BoardSnapshot) -> serde_json::Value {
                 .iter()
                 .flat_map(|workspace| &workspace.sessions),
         )
+        .chain(
+            snapshot
+                .missing_directories
+                .iter()
+                .flat_map(|group| &group.sessions),
+        )
         .collect();
     let projects: Vec<_> = snapshot
         .projects
@@ -349,6 +364,11 @@ fn board_summary(snapshot: &BoardSnapshot) -> serde_json::Value {
         .iter()
         .map(|workspace| workspace_summary(&workspace.path, &workspace.sessions))
         .collect();
+    let missing: Vec<_> = snapshot
+        .missing_directories
+        .iter()
+        .map(|group| workspace_summary(&group.path, &group.sessions))
+        .collect();
     serde_json::json!({
         "provider": snapshot.provider, "model": snapshot.model,
         "subagent_provider": snapshot.subagent_provider, "subagent_model": snapshot.subagent_model,
@@ -358,7 +378,7 @@ fn board_summary(snapshot: &BoardSnapshot) -> serde_json::Value {
             "sessions": sessions.len(), "alive_sessions": sessions.iter().filter(|session| session.alive).count(),
             "needs_attention": snapshot.needs_attention.len(),
         },
-        "projects": projects, "loose_workspaces": loose,
+        "projects": projects, "loose_workspaces": loose, "missing_directories": missing,
     })
 }
 
@@ -366,6 +386,146 @@ pub fn print_board() -> anyhow::Result<()> {
     let snapshot = collect_board()?;
     println!("{}", board_to_sexp(&snapshot));
     Ok(())
+}
+
+pub fn relink(
+    old: &Path,
+    new: &Path,
+    tree: bool,
+    expect_count: Option<usize>,
+) -> anyhow::Result<usize> {
+    relink_saved(old, new, tree, expect_count, stop_relink_sessions)
+}
+
+#[cfg(unix)]
+fn stop_relink_sessions(ids: &[&str]) -> anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let live = live_sessions_by_id()?;
+    for id in ids {
+        let Some(meta) = live.get(*id) else { continue };
+        let socket = Path::new(&meta.socket);
+        if !socket_alive(socket) {
+            continue;
+        }
+        anyhow::ensure!(
+            meta.pid > 1 && meta.pid != std::process::id(),
+            "invalid process ID for session {id}"
+        );
+        let status = Command::new("kill")
+            .args(["-TERM", &meta.pid.to_string()])
+            .status()
+            .with_context(|| format!("could not stop session {id}"))?;
+        anyhow::ensure!(
+            status.success() || !socket_alive(socket),
+            "could not stop session {id}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while socket_alive(socket) {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "session {id} did not stop; no paths were changed"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn stop_relink_sessions(_: &[&str]) -> anyhow::Result<()> {
+    Ok(())
+}
+
+fn relink_saved(
+    old: &Path,
+    new: &Path,
+    tree: bool,
+    expect_count: Option<usize>,
+    stop_sessions: impl FnOnce(&[&str]) -> anyhow::Result<()>,
+) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        old.is_absolute() && !old.is_dir(),
+        "source must be a missing absolute directory"
+    );
+    let new = new
+        .canonicalize()
+        .context("cannot resolve destination directory")?;
+    anyhow::ensure!(new.is_dir(), "destination must be a directory");
+    let sessions: Vec<StoredBoardSession> = storage::read_session_records()?;
+    let mut changes = Vec::new();
+    for session in sessions {
+        let dir = Path::new(&session.working_dir);
+        let Ok(relative) = dir.strip_prefix(old) else {
+            continue;
+        };
+        if (!tree && !relative.as_os_str().is_empty()) || dir.is_dir() {
+            continue;
+        }
+        anyhow::ensure!(
+            relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))),
+            "invalid saved subdirectory: {}",
+            dir.display()
+        );
+        let target = if relative.as_os_str().is_empty() {
+            new.clone()
+        } else {
+            new.join(relative)
+        };
+        anyhow::ensure!(
+            target.is_dir(),
+            "destination directory does not exist: {}",
+            target.display()
+        );
+        let target = target.to_str().context("destination path is not UTF-8")?;
+        changes.push((session.id, session.working_dir, target.to_owned()));
+    }
+    anyhow::ensure!(
+        !changes.is_empty(),
+        "no saved sessions match {}",
+        old.display()
+    );
+    anyhow::ensure!(
+        expect_count.is_none_or(|count| count == changes.len()),
+        "the session count changed; refresh and try again"
+    );
+    stop_sessions(
+        &changes
+            .iter()
+            .map(|(id, _, _)| id.as_str())
+            .collect::<Vec<_>>(),
+    )?;
+
+    // Read again after stopping the processes so their last writes are retained.
+    let mut updates = Vec::new();
+    for (id, saved_dir, target) in changes {
+        let path = storage::session_path(&id);
+        let original = std::fs::read(&path)?;
+        let mut record: serde_json::Value = serde_json::from_slice(&original)?;
+        anyhow::ensure!(
+            record["id"].as_str() == Some(id.as_str())
+                && record["working_dir"].as_str() == Some(saved_dir.as_str()),
+            "session {id} changed; refresh and try again"
+        );
+        record["working_dir"] = target.into();
+        updates.push((id, path, original, serde_json::to_vec_pretty(&record)?));
+    }
+    let count = updates.len();
+    for (index, (id, path, original, contents)) in updates.into_iter().enumerate() {
+        (|| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                std::fs::read(&path)? == original,
+                "session changed; refresh and try again"
+            );
+            storage::atomic_write(&path, &contents)
+        })()
+        .with_context(|| {
+            format!("could not relink session {id}; {index} earlier sessions were relinked")
+        })?;
+    }
+    Ok(count)
 }
 
 fn collect_board() -> anyhow::Result<BoardSnapshot> {
@@ -394,7 +554,17 @@ fn collect_board() -> anyhow::Result<BoardSnapshot> {
     let mut projects: HashMap<PathBuf, ProjectBuilder> = HashMap::new();
     let mut loose: HashMap<PathBuf, Vec<BoardSession>> = HashMap::new();
 
+    let mut missing = HashMap::<PathBuf, Vec<BoardSession>>::new();
     for session in sessions {
+        let saved_dir = Path::new(&session.working_dir);
+        let live_meta = live.get(&session.id);
+        if !session_directory_exists(saved_dir) {
+            missing
+                .entry(saved_dir.into())
+                .or_default()
+                .push(board_session(&session, live_meta));
+            continue;
+        }
         let dir = session
             .parent_session_id
             .as_ref()
@@ -402,10 +572,11 @@ fn collect_board() -> anyhow::Result<BoardSnapshot> {
             .map(String::as_str)
             .unwrap_or(session.working_dir.as_str());
         let dir = Path::new(dir);
-        if !session_directory_exists(dir) {
-            continue;
-        }
-        let live_meta = live.get(session.id.as_str());
+        let dir = if session_directory_exists(dir) {
+            dir
+        } else {
+            saved_dir
+        };
         let board_session = board_session(&session, live_meta);
         if attention.contains(session.id.as_str()) {
             needs_attention.push(board_session.clone());
@@ -442,26 +613,8 @@ fn collect_board() -> anyhow::Result<BoardSnapshot> {
         .map(|builder| project_from_builder(builder, &subagent_workspaces))
         .collect::<Vec<_>>();
     sort_projects(&mut projects);
-    let mut loose_workspaces = loose
-        .into_iter()
-        .map(|(path, mut sessions)| {
-            sort_sessions(&mut sessions);
-            let alive = sessions.iter().any(|session| session.alive);
-            let updated_at = sessions
-                .iter()
-                .map(|session| session.updated_at.as_str())
-                .max()
-                .unwrap_or_default()
-                .to_string();
-            BoardLooseWorkspace {
-                path,
-                alive,
-                updated_at,
-                sessions,
-            }
-        })
-        .collect::<Vec<_>>();
-    sort_loose_workspaces(&mut loose_workspaces);
+    let loose_workspaces = workspace_groups(loose);
+    let missing_directories = workspace_groups(missing);
     sort_sessions(&mut needs_attention);
     #[cfg(feature = "subagents")]
     let subagents_enabled = cfg.task_enabled.unwrap_or(true);
@@ -483,7 +636,32 @@ fn collect_board() -> anyhow::Result<BoardSnapshot> {
         needs_attention,
         projects,
         loose_workspaces,
+        missing_directories,
     })
+}
+
+fn workspace_groups(groups: HashMap<PathBuf, Vec<BoardSession>>) -> Vec<BoardLooseWorkspace> {
+    let mut loose_workspaces = groups
+        .into_iter()
+        .map(|(path, mut sessions)| {
+            sort_sessions(&mut sessions);
+            let alive = sessions.iter().any(|session| session.alive);
+            let updated_at = sessions
+                .iter()
+                .map(|session| session.updated_at.as_str())
+                .max()
+                .unwrap_or_default()
+                .to_string();
+            BoardLooseWorkspace {
+                path,
+                alive,
+                updated_at,
+                sessions,
+            }
+        })
+        .collect::<Vec<_>>();
+    sort_loose_workspaces(&mut loose_workspaces);
+    loose_workspaces
 }
 
 fn board_defaults(cfg: &Config) -> (String, String, String, String, Vec<String>) {
@@ -949,7 +1127,7 @@ fn socket_alive(path: &Path) -> bool {
 
 fn board_to_sexp(snapshot: &BoardSnapshot) -> String {
     format!(
-        "(zerostack-board :version 1 :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}))",
+        "(zerostack-board :version 1 :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}))",
         sexp_quote(&snapshot.provider),
         sexp_quote(&snapshot.model),
         snapshot
@@ -986,6 +1164,12 @@ fn board_to_sexp(snapshot: &BoardSnapshot) -> String {
             .join(" "),
         snapshot
             .loose_workspaces
+            .iter()
+            .map(loose_workspace_to_sexp)
+            .collect::<Vec<_>>()
+            .join(" "),
+        snapshot
+            .missing_directories
             .iter()
             .map(loose_workspace_to_sexp)
             .collect::<Vec<_>>()
@@ -1119,6 +1303,83 @@ fn short_id(id: &str) -> &str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn groups_and_relinks_missing_sessions() {
+        let root = std::env::temp_dir().join(format!("zs-relink-{}", uuid::Uuid::new_v4()));
+        let previous = storage::set_test_data_dir(Some(root.join("data")));
+        let old = root.join("old");
+        let new = root.join("new");
+        let save = |dir: &Path| {
+            let mut session = crate::session::Session::new("test", "model", 1000);
+            session.working_dir = dir.to_str().unwrap().into();
+            storage::save_session(&session).unwrap();
+            session.id.to_string()
+        };
+        let a = save(&old);
+        let b = save(&old);
+        let child = save(&old.join("docs"));
+        let sibling = save(&root.join("older"));
+        let snapshot = collect_board().unwrap();
+        assert_eq!(snapshot.missing_directories.len(), 3);
+        assert_eq!(
+            snapshot
+                .missing_directories
+                .iter()
+                .find(|g| g.path == old)
+                .unwrap()
+                .sessions
+                .len(),
+            2
+        );
+        let load = |id: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(storage::session_path(id)).unwrap()).unwrap()
+        };
+        let original = load(&a);
+        let idle = |_: &[&str]| Ok(());
+        std::fs::create_dir_all(&new).unwrap();
+        assert!(relink_saved(&old, &new, true, None, idle).is_err());
+        assert!(relink_saved(&old, &new, false, Some(1), idle).is_err());
+        assert!(
+            relink_saved(&old, &new, false, Some(2), |_| anyhow::bail!("stop failed")).is_err()
+        );
+        assert_eq!(load(&a), original);
+        assert_eq!(
+            relink_saved(&old, &new, false, Some(2), |ids| {
+                assert_eq!(
+                    ids.iter().copied().collect::<HashSet<_>>(),
+                    HashSet::from([a.as_str(), b.as_str()])
+                );
+                let mut latest = load(&b);
+                latest["name"] = "Last saved before stop".into();
+                std::fs::write(storage::session_path(&b), serde_json::to_vec(&latest)?)?;
+                Ok(())
+            })
+            .unwrap(),
+            2
+        );
+        assert_eq!(load(&b)["name"], "Last saved before stop");
+        let mut expected = original;
+        expected["working_dir"] = new.canonicalize().unwrap().to_str().unwrap().into();
+        assert_eq!(load(&a), expected);
+        assert_eq!(load(&b)["working_dir"], expected["working_dir"]);
+        assert_eq!(
+            load(&child)["working_dir"],
+            old.join("docs").to_str().unwrap()
+        );
+        std::fs::create_dir_all(new.join("docs")).unwrap();
+        assert_eq!(relink_saved(&old, &new, true, Some(1), idle).unwrap(), 1);
+        assert_eq!(
+            load(&child)["working_dir"],
+            new.canonicalize().unwrap().join("docs").to_str().unwrap()
+        );
+        assert_eq!(
+            load(&sibling)["working_dir"],
+            root.join("older").to_str().unwrap()
+        );
+        storage::set_test_data_dir(previous);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn filter_fixture() -> BoardSnapshot {
         let entry = |id: &str, cwd: &str, alive| {
             let session = crate::session::Session::new("test", "model", 1000);
@@ -1178,6 +1439,7 @@ mod tests {
                     vec![worktree("/q", vec![entry("bb1", "/q", true)])],
                 ),
             ],
+            missing_directories: vec![],
             loose_workspaces: vec![BoardLooseWorkspace {
                 path: "/loose".into(),
                 alive: false,
@@ -1690,6 +1952,7 @@ mod tests {
             subagents_enabled: false,
             needs_attention: vec![session("attention-session", "2026-06-21T00:00:00Z", true)],
             projects,
+            missing_directories: vec![],
             loose_workspaces: vec![BoardLooseWorkspace {
                 path: PathBuf::from("/nongit"),
                 alive: false,
