@@ -392,6 +392,8 @@ async fn main() -> anyhow::Result<()> {
     // Model-declared limits: bound tool output the way the provider's catalog
     // says this model is billed, and remember its media capability.
     crate::agent::model_caps::install_model_policy(&model);
+    // User hooks: guards and logging around tool calls, prompts, and compaction.
+    crate::extras::hooks::install(cfg.hooks.clone());
     // Resolve input/output token costs from quick models or defaults
     let qm_map = config::quick_models_map(&cfg);
     if let Some(qm) = cli.resolve_quick_model(&cfg) {

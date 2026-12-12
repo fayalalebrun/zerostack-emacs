@@ -1119,3 +1119,51 @@ The `/advisor` slash command provides runtime control:
 /advisor max-uses <n>       Set max advisor calls per request (0 = unlimited)
 /advisor context-limit <n>  Set max kilobytes of conversation context
 ```
+
+## Hooks
+
+`[[hooks]]` binds a shell command to an agent event. Hooks guard and log
+activity. Remove the section to disable them; nothing runs when no hook is
+configured.
+
+```toml
+[[hooks]]
+event = "pre_tool_use"
+matcher = "bash"
+command = "grep -q 'rm -rf /' && { echo 'refusing rm -rf /'; exit 2; } || exit 0"
+timeout_ms = 5000
+
+[[hooks]]
+event = "user_prompt_submit"
+command = "tee -a ~/.local/state/zerostack/prompts.jsonl >/dev/null"
+```
+
+| Field | Meaning |
+|---|---|
+| `event` | One of `session_start`, `session_end`, `user_prompt_submit`, `pre_tool_use`, `post_tool_use`, `pre_compact`, `post_compact`, `stop` |
+| `matcher` | Optional tool name filter for tool events. `*` is a wildcard, so `task*` matches `task` and `task_output`. Omitted means every tool |
+| `command` | Shell command, run with `bash -lc` |
+| `timeout_ms` | Kill the hook after this many milliseconds (default `10000`, minimum `100`) |
+
+The command reads one JSON object on stdin:
+
+```json
+{ "event": "pre_tool_use", "tool": "bash", "payload": "cargo test" }
+```
+
+`payload` is the command for `bash`, the path for file tools, and the prompt for
+`user_prompt_submit`.
+
+Exit codes:
+
+| Code | Effect |
+|---|---|
+| `0` | Pass. Non-empty stdout is shown to the user as a notice |
+| `2` | Block. Non-empty stdout, else stderr, becomes the reason the model sees |
+| other | Pass, with a warning when stderr is non-empty |
+
+A timeout passes with a warning. When several hooks match one event, they run in
+configuration order and the first block stops the rest.
+
+Only `pre_tool_use` is wired to tool execution today. The other events are
+recognised and dispatched, but no call site sends them yet.

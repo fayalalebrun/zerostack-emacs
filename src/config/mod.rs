@@ -21,6 +21,9 @@ use crate::extras::acp::config::AcpServerConfig;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// Command hooks. See `src/extras/hooks.rs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<crate::extras::hooks::HookConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<CompactString>,
     #[serde(skip_serializing_if = "Option::is_none")]

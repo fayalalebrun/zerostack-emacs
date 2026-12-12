@@ -27,6 +27,8 @@ pub mod advisor;
 
 pub mod emacs;
 
+pub mod hooks;
+
 pub mod emacs_attention;
 
 pub mod emacs_board;
