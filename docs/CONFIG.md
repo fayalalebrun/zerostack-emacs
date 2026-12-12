@@ -805,6 +805,11 @@ no stored token fails to connect until you log in. OAuth callbacks preserve the
 RFC 9207 `iss` parameter for issuer validation, including servers such as Linear
 that require it.
 
+The authorization server may live on a private address (a LAN name or a
+Tailscale `100.64.0.0/10` address). zerostack allows private addresses for the
+metadata lookups, because the server URL comes from your own config. Link-local
+and other reserved ranges stay rejected.
+
 ### Recommended MCP servers
 
 When `mcp_servers` is not explicitly set, three recommended MCP servers are

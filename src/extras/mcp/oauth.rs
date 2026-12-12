@@ -149,6 +149,20 @@ pub fn logout(server_name: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
+/// Create the OAuth manager for a server URL.
+///
+/// rmcp resolves the authorization server through an SSRF filter that rejects
+/// private and carrier-grade-NAT addresses unless the base URL is a loopback
+/// name or the same class of IP literal. Self-hosted MCP servers routinely live
+/// on a LAN or Tailscale name (`100.64.0.0/10`), so allow private addresses
+/// here: the URL comes from the user's own config, not from a remote peer.
+/// Link-local and other blocked ranges stay rejected.
+async fn auth_manager(url: &str) -> anyhow::Result<AuthorizationManager> {
+    AuthorizationManager::new_allowing_private_addresses(url)
+        .await
+        .map_err(|e| anyhow::anyhow!("OAuth init failed: {e}"))
+}
+
 /// Build an [`AuthClient`] for a server that already has stored credentials.
 ///
 /// Returns an error (without prompting) when no usable token is stored, so the
@@ -158,9 +172,7 @@ pub async fn build_auth_client(
     url: &str,
     _settings: &OAuthSettings,
 ) -> anyhow::Result<AuthClient<reqwest::Client>> {
-    let mut manager = AuthorizationManager::new(url)
-        .await
-        .map_err(|e| anyhow::anyhow!("OAuth init failed: {e}"))?;
+    let mut manager = auth_manager(url).await?;
     manager.set_credential_store(FileCredentialStore::new(server_name));
 
     let restored = manager
@@ -189,9 +201,7 @@ pub async fn begin_login(
     url: &str,
     settings: &OAuthSettings,
 ) -> anyhow::Result<LoginSession> {
-    let mut manager = AuthorizationManager::new(url)
-        .await
-        .map_err(|e| anyhow::anyhow!("OAuth init failed: {e}"))?;
+    let mut manager = auth_manager(url).await?;
     manager.set_credential_store(FileCredentialStore::new(server_name));
 
     // rmcp 3 returns the resolved metadata plus how it was found; the manager

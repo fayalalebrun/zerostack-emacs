@@ -171,3 +171,94 @@ fn oauth_config_round_trips_through_serde() {
     assert_eq!(discovery_timeout_secs, 20);
     assert_eq!(tool_timeout_secs, 0);
 }
+
+/// Minimal HTTP/1.1 responder: answers one request per connection, then closes.
+/// Returns the base URL and a handle that serves `requests` connections.
+fn spawn_mock_auth_server(requests: usize) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base = format!("http://127.0.0.1:{port}");
+    let body_base = base.clone();
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(read) = stream.read(&mut buf) else {
+                continue;
+            };
+            let request = String::from_utf8_lossy(&buf[..read]).to_string();
+            let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+
+            let (status, payload) = match path.as_str() {
+                // RFC 9728 protected resource metadata.
+                p if p.contains("oauth-protected-resource") => (
+                    "200 OK",
+                    format!(
+                        r#"{{"resource":"{body_base}/mcp","authorization_servers":["{body_base}/api"]}}"#
+                    ),
+                ),
+                // RFC 8414 authorization server metadata.
+                p if p.contains("oauth-authorization-server") => (
+                    "200 OK",
+                    format!(
+                        r#"{{"issuer":"{body_base}/api","authorization_endpoint":"{body_base}/api/mcp/authorize","token_endpoint":"{body_base}/api/mcp/token","registration_endpoint":"{body_base}/api/mcp/register","response_types_supported":["code"],"grant_types_supported":["authorization_code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"]}}"#
+                    ),
+                ),
+                // Dynamic client registration.
+                "/api/mcp/register" => (
+                    "201 Created",
+                    r#"{"client_id":"mock-client","client_id_issued_at":1,"client_name":"zerostack","redirect_uris":["http://127.0.0.1:8970/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code"],"response_types":["code"]}"#.to_string(),
+                ),
+                _ => ("404 Not Found", "{}".to_string()),
+            };
+
+            let response = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    (base, handle)
+}
+
+/// The login flow must discover metadata and build a PKCE authorization URL for
+/// a server whose authorization server is a self-hosted, private address. The
+/// mock listens on loopback; the address-policy regression itself is covered by
+/// the live Kaneo check in the PR that added this test.
+#[tokio::test]
+async fn begin_login_discovers_metadata_and_builds_pkce_url() {
+    let (base, handle) = spawn_mock_auth_server(4);
+    let url = format!("{base}/mcp");
+    let settings = OAuthSettings::default();
+
+    let session = oauth::begin_login("mock", &url, &settings)
+        .await
+        .expect("begin_login should complete discovery and registration");
+
+    let auth_url = &session.auth_url;
+    assert!(
+        auth_url.starts_with(&format!("{base}/api/mcp/authorize?")),
+        "unexpected authorization endpoint: {auth_url}"
+    );
+    assert!(auth_url.contains("client_id=mock-client"), "{auth_url}");
+    assert!(
+        auth_url.contains("code_challenge_method=S256"),
+        "{auth_url}"
+    );
+    assert!(
+        auth_url.contains(&format!(
+            "redirect_uri=http%3A%2F%2F127.0.0.1%3A{DEFAULT_REDIRECT_PORT}%2Fcallback"
+        )),
+        "{auth_url}"
+    );
+
+    handle.join().unwrap();
+}
