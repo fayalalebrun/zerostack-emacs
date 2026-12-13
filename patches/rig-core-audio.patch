@@ -1,6 +1,6 @@
 --- a/src/providers/openai/responses_api/mod.rs
 +++ b/src/providers/openai/responses_api/mod.rs
-@@ -187,7 +187,24 @@
+@@ -187,7 +187,29 @@
                          UserContent::Document(document) => {
                              document_part(document).ok_or_else(|| unsendable("document"))?
                          }
@@ -8,20 +8,25 @@
 +                        // ZeroStack patch: the Responses API accepts inline audio, so send it
 +                        // instead of failing the request. Upstream rig rejects it here and the
 +                        // history shaper then substitutes a text placeholder.
++                        // The Responses API takes audio as a URL field, like an image:
++                        // a data URI carrying the MIME type. The API rejects the
++                        // chat-completions shape (`input_audio` with data and format)
++                        // with "Missing required parameter: audio_url".
 +                        UserContent::Audio(audio) => {
-+                            let DocumentSourceKind::Base64(data) = &audio.data else {
-+                                return Err(unsendable("audio"));
-+                            };
-+                            json!({
-+                                "type": "input_audio",
-+                                "input_audio": {
-+                                    "data": data,
-+                                    "format": match &audio.media_type {
-+                                        Some(kind) => json!(kind),
-+                                        None => json!("wav"),
-+                                    },
++                            let source = match &audio.data {
++                                DocumentSourceKind::Base64(data) => {
++                                    let mime = audio
++                                        .media_type
++                                        .as_ref()
++                                        .map(|kind| kind.to_mime_type())
++                                        .unwrap_or("audio/wav");
++                                    format!("data:{mime};base64,{data}")
 +                                }
-+                            })
++                                DocumentSourceKind::Url(url) => url.clone(),
++                                DocumentSourceKind::FileId(file_id) => file_id.clone(),
++                                _ => return Err(unsendable("audio")),
++                            };
++                            json!({ "type": "input_audio", "audio_url": source })
 +                        }
                          UserContent::Video(_) => return Err(unsendable("video")),
                      };

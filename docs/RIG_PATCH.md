@@ -32,9 +32,11 @@ Two hunks in `patches/rig-core-audio.patch`, 42 lines total:
    base64 audio. Without this the shaper substitutes the placeholder before the
    encoder runs.
 2. `src/providers/openai/responses_api/mod.rs` — the `UserContent::Audio` arm
-   emits `{"type": "input_audio", "input_audio": {"data": …, "format": …}}`
-   instead of failing. The shape mirrors `wire/chat.rs`, which the same API
-   family already uses for chat completions.
+   emits `{"type": "input_audio", "audio_url": "data:<mime>;base64,<bytes>"}`
+   instead of failing. The Responses API takes audio as a URL field, like
+   `input_image`, not the chat-completions shape: sending `input_audio` with
+   `data` and `format` is rejected with `Missing required parameter:
+   ...audio_url`.
 
 Nothing in `rig-agent`, `rig-http`, or `rig-reqwest` needs to change: the encoder
 lives in rig-core.
@@ -80,15 +82,27 @@ Verified:
 - The patch compiles and the crate builds against it; chat-completions audio
   serialisation is unchanged.
 
-Not verified:
+Verified directly against the API (2026-12-13), with the same credentials the
+codex route uses:
 
-- That the model *perceives* the recording. Delivery happens on the turn after
-  the read, because a tool result cannot carry audio (rig has no such content
-  variant) and rig 0.47's hook API cannot inject a message after a tool call.
-  So the recording rides history replay at the start of the next turn, and only
-  then can a model answer questions about it.
-- A print-mode run (`-p ...`) is not a valid test of this: tool results are not
-  persisted to the session there, so nothing is attached to replay.
+    POST https://chatgpt.com/backend-api/codex/responses
+    {"model":"gpt-6.3-astra","store":false,"stream":true,"input":[
+      {"type":"message","role":"user","content":[
+        {"type":"input_text","text":"How many seconds of audio is attached, and is it a
+         pure tone or speech?"},
+        {"type":"input_audio","audio_url":"data:audio/wav;base64,…"}]}]}
+
+    → "The audio is 3 seconds long and contains a pure tone."
+
+The file was a synthetic 3 s 660 Hz WAV, so both the duration and the content
+came from the audio. A 0 s WAV returns `audio_too_short`, which is a further
+confirmation that the part is decoded rather than ignored.
+
+Not verified: the round trip from a zerostack tool result. Delivery happens on
+the turn after the read, because a tool result cannot carry audio (rig has no
+such content variant) and rig 0.47's hook API cannot inject a message after a tool
+call. A print-mode run (`-p ...`) is not a valid test: tool results are not
+persisted to the session there, so nothing is attached to replay.
 
 A correct live check is therefore two turns in an interactive session: read the
 recording, then ask about it in the following message.
@@ -96,5 +110,5 @@ recording, then ask about it in the following message.
 ## Cost
 
 `vendor/rig-core` is 8.4 MB of source. The patch is two hunks, so an upgrade is a
-rebase of 42 lines against a file that moves slowly. If upstream ever adds audio
+rebase of 42 lines against a file that moves slowly (47 lines today). If upstream ever adds audio
 to the Responses encoder, delete `vendor/` and the `[patch.crates-io]` section.
