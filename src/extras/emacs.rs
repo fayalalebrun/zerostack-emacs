@@ -304,8 +304,18 @@ mod imp {
         }
     }
 
+    /// The thinking a turn produced, summarised on its activity row.
+    ///
+    /// Reasoning is part of the activity, not a transcript line: it belongs
+    /// beside the tool activity it precedes, with the full text in the log.
+    struct ThinkingRow {
+        bytes: usize,
+        preview: String,
+    }
+
     struct ActivityLog {
         artifact: ArtifactInfo,
+        thinking: Option<ThinkingRow>,
         message_index: usize,
         calls: usize,
         pending: HashMap<String, String>,
@@ -318,6 +328,15 @@ mod imp {
 
     impl ActivityLog {
         fn row(&self) -> WireLine {
+            if let Some(thinking) = &self.thinking {
+                let mut text = format!("◇ thinking · {}", format_bytes(thinking.bytes));
+                if !thinking.preview.is_empty() {
+                    text.push_str(" · ");
+                    text.push_str(&thinking.preview);
+                }
+                return WireLine::with_artifact(text, "zs-muted", self.artifact.clone())
+                    .with_source(self.message_index, MessageRole::ToolCall);
+            }
             let text = if self.pending.len() == 1 {
                 format!(
                     "⟳ {} · {} completed",
@@ -3885,8 +3904,6 @@ mod imp {
         let mut response_start_line: Option<usize> = None;
         let mut stream_render = StreamRenderState::new(Instant::now());
         let mut reasoning_buf = String::new();
-        let mut reasoning_start_line: Option<usize> = None;
-        let mut reasoning_segment = 0usize;
         let mut awaiting_compaction_relief = false;
         let mut continued_after_auto_compact = false;
 
@@ -3947,51 +3964,66 @@ mod imp {
                         continue;
                     }
                     reasoning_buf.push_str(&safe);
-                    let filename = reasoning_artifact_filename(reasoning_segment);
-                    let artifact = match server
-                        .write_artifact_file(turn, "thinking", &filename, &reasoning_buf)
-                        .await
-                    {
-                        Ok(artifact) => Some(artifact),
-                        Err(e) => {
-                            tracing::warn!("failed to write Emacs reasoning artifact: {e}");
-                            None
-                        }
-                    };
-                    if response_start_line.is_none() {
-                        if let Some(artifact) = artifact.as_ref() {
-                            let start = match reasoning_start_line {
-                                Some(start) => start,
-                                None => {
-                                    let start = server.mutable.lock().await.line_count;
-                                    reasoning_start_line = Some(start);
-                                    start
-                                }
-                            };
-                            server
-                                .send_render_event(
-                                    "reasoning-render",
-                                    turn,
-                                    start,
-                                    vec![WireLine::with_artifact(
-                                        format!("thinking: {}", format_bytes(artifact.bytes)),
-                                        "zs-reasoning",
-                                        artifact.clone(),
-                                    )],
-                                )
-                                .await;
-                        }
-                    }
+                    // Thinking is activity, not transcript: the row carries the size and
+                    // a preview, and the full text goes into the activity log the row
+                    // opens. A turn that produced no tool calls still gets a row, so
+                    // the reasoning does not disappear.
+                    let key = format!("thinking-{turn}");
                     let preview = preview_text(&safe);
+                    let mut activity = server.activity.lock().await;
+                    if !activity.groups.contains_key(&key) {
+                        let artifact = create_render_artifact(
+                            Some(&server),
+                            turn,
+                            "activity-log",
+                            "activity",
+                            "",
+                        )
+                        .await?;
+                        activity.groups.insert(
+                            key.clone(),
+                            ActivityLog {
+                                artifact,
+                                thinking: None,
+                                message_index: server.mutable.lock().await.line_count,
+                                calls: 0,
+                                pending: Default::default(),
+                                results: Default::default(),
+                                failed: 0,
+                                unknown: 0,
+                                interrupted: Default::default(),
+                                exceptions: Default::default(),
+                            },
+                        );
+                    }
+                    let log = activity
+                        .groups
+                        .get_mut(&key)
+                        .expect("group was just inserted");
+                    let bytes = reasoning_buf.len();
+                    log.thinking = Some(ThinkingRow {
+                        bytes,
+                        preview: preview.clone(),
+                    });
+                    let record = format!(
+                        "(:thinking :bytes {bytes} :preview {})\n",
+                        sexp_quote(&preview)
+                    );
+                    if let Err(error) = log.append_record(record).await {
+                        tracing::warn!("failed to append thinking record: {error}");
+                    }
+                    let row = log.row();
+                    let start = log.message_index;
+                    activity.mark_dirty(key);
+                    activity.next_flush = Some(Instant::now());
+                    drop(activity);
+                    server
+                        .send_render_event("activity-row-render", turn, start, vec![row])
+                        .await;
                     server
                         .broadcast_event(
                             "reasoning",
-                            format!(
-                                " :turn {} :preview {}{}",
-                                turn,
-                                sexp_quote(&preview),
-                                artifact_field(artifact.as_ref()),
-                            ),
+                            format!(" :turn {} :preview {}", turn, sexp_quote(&preview),),
                         )
                         .await;
                 }
@@ -4053,11 +4085,7 @@ mod imp {
                     // A later model call may emit a new reasoning stream after this
                     // tool result. Keep its text and artifact separate so the new
                     // trace neither repeats nor overwrites the previous trace.
-                    advance_reasoning_render_segment(
-                        &mut reasoning_buf,
-                        &mut reasoning_start_line,
-                        &mut reasoning_segment,
-                    );
+                    advance_reasoning_render_segment(&mut reasoning_buf);
                     let _render_guard = server.tool_render_lock.lock().await;
                     let summary = format_tool_call_summary(&name, &args);
                     let message_index;
@@ -4256,11 +4284,7 @@ mod imp {
                         response_buf.clear();
                         response_start_line = None;
                         stream_render.reset(Instant::now());
-                        advance_reasoning_render_segment(
-                            &mut reasoning_buf,
-                            &mut reasoning_start_line,
-                            &mut reasoning_segment,
-                        );
+                        advance_reasoning_render_segment(&mut reasoning_buf);
                         server
                             .append_lines(
                                 "retry-continuation-render",
@@ -4400,11 +4424,7 @@ mod imp {
                                 response_buf.clear();
                                 response_start_line = None;
                                 stream_render.reset(Instant::now());
-                                advance_reasoning_render_segment(
-                                    &mut reasoning_buf,
-                                    &mut reasoning_start_line,
-                                    &mut reasoning_segment,
-                                );
+                                advance_reasoning_render_segment(&mut reasoning_buf);
                                 let history = {
                                     let session = server.session.lock().await;
                                     assistant_index = session.messages.len();
@@ -4569,11 +4589,7 @@ mod imp {
                         response_buf.clear();
                         response_start_line = None;
                         stream_render.reset(Instant::now());
-                        advance_reasoning_render_segment(
-                            &mut reasoning_buf,
-                            &mut reasoning_start_line,
-                            &mut reasoning_segment,
-                        );
+                        advance_reasoning_render_segment(&mut reasoning_buf);
                         let history = {
                             let session = server.session.lock().await;
                             assistant_index = session.messages.len();
@@ -4628,11 +4644,7 @@ mod imp {
                                 response_buf.clear();
                                 response_start_line = None;
                                 stream_render.reset(Instant::now());
-                                advance_reasoning_render_segment(
-                                    &mut reasoning_buf,
-                                    &mut reasoning_start_line,
-                                    &mut reasoning_segment,
-                                );
+                                advance_reasoning_render_segment(&mut reasoning_buf);
                                 let history = {
                                     let session = server.session.lock().await;
                                     assistant_index = session.messages.len();
@@ -5028,6 +5040,7 @@ mod imp {
                     ActivityLog {
                         artifact: create_render_artifact(server, 0, "activity-log", "activity", "")
                             .await?,
+                        thinking: None,
                         message_index: index,
                         calls: 0,
                         pending: Default::default(),
@@ -5434,6 +5447,7 @@ mod imp {
             activity.groups.insert(
                 key.clone(),
                 ActivityLog {
+                    thinking: None,
                     artifact: server
                         .create_artifact(
                             turn,
@@ -7175,18 +7189,12 @@ mod imp {
         WireLine::new(String::new(), "zs-normal")
     }
 
-    fn reasoning_artifact_filename(segment: usize) -> String {
-        format!("thinking-{segment}.txt")
-    }
-
-    fn advance_reasoning_render_segment(
-        reasoning_buf: &mut String,
-        reasoning_start_line: &mut Option<usize>,
-        reasoning_segment: &mut usize,
-    ) {
+    /// Start a fresh reasoning buffer.
+    ///
+    /// A later model call may emit new reasoning after a tool result. The buffer is
+    /// cleared so the next turn's thinking row counts only its own text.
+    fn advance_reasoning_render_segment(reasoning_buf: &mut String) {
         reasoning_buf.clear();
-        *reasoning_start_line = None;
-        *reasoning_segment = reasoning_segment.saturating_add(1);
     }
 
     fn runtime_root() -> PathBuf {
@@ -8802,22 +8810,12 @@ mod imp {
         }
 
         #[test]
-        fn tool_calls_start_a_fresh_reasoning_render_segment() {
+        fn a_tool_call_starts_a_fresh_reasoning_buffer() {
+            // The next model call reasons afresh, and its activity row counts only
+            // its own text instead of repeating the earlier trace.
             let mut reasoning_buf = "prior trace".to_string();
-            let mut reasoning_start_line = Some(4);
-            let mut reasoning_segment = 0;
-            advance_reasoning_render_segment(
-                &mut reasoning_buf,
-                &mut reasoning_start_line,
-                &mut reasoning_segment,
-            );
+            advance_reasoning_render_segment(&mut reasoning_buf);
             assert!(reasoning_buf.is_empty());
-            assert_eq!(reasoning_start_line, None);
-            assert_eq!(reasoning_segment, 1);
-            assert_ne!(
-                reasoning_artifact_filename(0),
-                reasoning_artifact_filename(reasoning_segment)
-            );
         }
 
         #[test]
