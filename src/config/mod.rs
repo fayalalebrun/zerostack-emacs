@@ -384,8 +384,20 @@ impl Config {
         // is the one place that knows which effort the next turn will use. The
         // persistent budget follows it: started here, kept while unchanged, and
         // cleared when the effort moves away from it.
+        if configured.is_some() && resolved.is_none() {
+            // A typo or an effort the model does not list would otherwise vanish
+            // silently, and the session would run at the default effort.
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "reasoning effort '{}' is not supported by {provider}/{model_id}; using the default",
+                    configured.unwrap_or_default()
+                );
+            }
+        }
         let settings = self.persistent.clone().unwrap_or_default();
-        crate::agent::persistent::activate(resolved, &settings);
+        crate::agent::persistent::activate(resolved.as_deref(), &settings);
         resolved.map(CompactString::new)
     }
 

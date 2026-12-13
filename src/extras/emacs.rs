@@ -1814,7 +1814,7 @@ mod imp {
         let level = string_arg(cmd, "level")
             .or_else(|| atom_arg(cmd, "level"))
             .unwrap_or_else(|| "toggle".to_string());
-        if crate::provider::valid_reasoning_effort(&level) {
+        if crate::provider::effort_for_request(&level).is_some() {
             let mut mutable = server.mutable.lock().await;
             let (provider, model) = current_provider_model(server).await;
             let Some(effort) =
@@ -1822,9 +1822,13 @@ mod imp {
             else {
                 anyhow::bail!("reasoning effort '{level}' is not supported by {provider}/{model}");
             };
-            mutable.reasoning_effort = Some(CompactString::new(effort));
+            mutable.reasoning_effort = Some(CompactString::new(effort.clone()));
             let label = thinking_label(mutable.reasoning_enabled);
-            let effort = mutable.reasoning_effort.as_deref().unwrap_or(effort);
+            let effort = mutable
+                .reasoning_effort
+                .clone()
+                .unwrap_or_else(|| effort.into());
+            let effort = effort.as_str();
             {
                 let mut session = server.session.lock().await;
                 session.reasoning_effort = Some(CompactString::new(effort));

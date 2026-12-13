@@ -1023,15 +1023,28 @@ pub fn supports_reasoning_effort(provider: &str, model: &str) -> bool {
     }
 }
 
-pub(crate) fn valid_reasoning_effort(effort: &str) -> bool {
-    matches!(
-        effort,
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
-    )
+/// Normalize an effort to the value to send, or `None` when it is not an
+/// effort identifier at all.
+///
+/// The catalog is the authority on which efforts a model accepts, so this function
+/// only maps aliases and rejects nonsense. A value the catalog lists but this
+/// crate has never heard of (`ultra`, `persistent`) passes through unchanged;
+/// a closed allowlist here would reject what the provider advertises.
+pub(crate) fn effort_for_request(effort: &str) -> Option<String> {
+    let effort = effort.trim().to_ascii_lowercase();
+    if let Some(canonical) = canonical_reasoning_effort(&effort) {
+        return Some(canonical.to_string());
+    }
+    let valid = !effort.is_empty()
+        && effort.len() <= 32
+        && effort
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
+    valid.then_some(effort)
 }
 
 pub(crate) fn supports_reasoning_effort_value(provider: &str, model: &str, effort: &str) -> bool {
-    let Some(effort) = canonical_reasoning_effort(effort) else {
+    let Some(effort) = effort_for_request(effort) else {
         return false;
     };
     // The catalog is the authority when it describes the model: it is the
@@ -1042,16 +1055,18 @@ pub(crate) fn supports_reasoning_effort_value(provider: &str, model: &str, effor
     if !supports_reasoning_effort(provider, model) {
         return false;
     }
-    supported_reasoning_efforts(provider, model).contains(&effort)
+    supported_reasoning_efforts(provider, model)
+        .iter()
+        .any(|known| *known == effort)
 }
 
 pub(crate) fn normalize_reasoning_effort_value(
     provider: &str,
     model: &str,
     effort: &str,
-) -> Option<&'static str> {
-    let effort = canonical_reasoning_effort(effort)?;
-    supports_reasoning_effort_value(provider, model, effort).then_some(effort)
+) -> Option<String> {
+    let effort = effort_for_request(effort)?;
+    supports_reasoning_effort_value(provider, model, &effort).then_some(effort)
 }
 
 fn canonical_reasoning_effort(effort: &str) -> Option<&'static str> {
@@ -1987,7 +2002,7 @@ fn build_openrouter_client(key: &str, base_url: Option<&str>) -> anyhow::Result<
 
 fn openai_reasoning_params(effort: Option<&str>) -> Option<serde_json::Value> {
     effort
-        .filter(|effort| valid_reasoning_effort(effort))
+        .and_then(effort_for_request)
         .map(|effort| serde_json::json!({ "reasoning": { "effort": effort } }))
 }
 
@@ -2552,26 +2567,39 @@ mod opencode_go_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenCodeGoApi, OpenCodeGoHttpClient, canonical_reasoning_effort, ensure_codex_instructions,
+        OpenCodeGoApi, OpenCodeGoHttpClient, effort_for_request, ensure_codex_instructions,
         normalize_reasoning_effort_value, openai_reasoning_params, opencode_go_api,
         opencode_go_reasoning_params, openrouter_anthropic_routing, parse_opencode_go_models,
-        supported_reasoning_efforts, supports_reasoning_effort_value, valid_reasoning_effort,
+        supported_reasoning_efforts, supports_reasoning_effort_value,
     };
     use bytes::Bytes;
     use serde_json::json;
 
     #[test]
-    fn persistent_is_an_effort_and_travels_in_the_request() {
-        // `persistent` is a capability of the model, not a harness mode: it must
-        // be accepted, canonicalized, and forwarded like any other effort. Which
-        // models accept it is decided by the catalog, not by this list.
-        assert!(valid_reasoning_effort("persistent"));
-        assert_eq!(canonical_reasoning_effort("persistent"), Some("persistent"));
+    fn a_catalog_effort_the_crate_does_not_know_still_travels() {
+        // `ultra` is advertised by several models and named nowhere in this
+        // crate. A closed allowlist here would reject what the provider
+        // advertises, which is the same mistake as gating a catalog fact with a
+        // hardcoded switch.
+        assert_eq!(effort_for_request("ultra"), Some("ultra".to_string()));
         assert_eq!(
-            openai_reasoning_params(Some("persistent")),
-            Some(json!({ "reasoning": { "effort": "persistent" } }))
+            effort_for_request("persistent"),
+            Some("persistent".to_string())
         );
-        assert_eq!(openai_reasoning_params(Some("not-an-effort")), None);
+        assert_eq!(
+            openai_reasoning_params(Some("ultra")),
+            Some(json!({ "reasoning": { "effort": "ultra" } }))
+        );
+    }
+
+    #[test]
+    fn aliases_are_canonicalized_and_junk_is_rejected() {
+        assert_eq!(effort_for_request("OFF"), Some("none".to_string()));
+        assert_eq!(effort_for_request(" High "), Some("high".to_string()));
+        assert_eq!(effort_for_request("xhigh"), Some("xhigh".to_string()));
+        assert_eq!(effort_for_request(""), None);
+        assert_eq!(effort_for_request("not an effort!"), None);
+        assert_eq!(openai_reasoning_params(Some("two words")), None);
     }
 
     #[test]
@@ -2973,7 +3001,7 @@ mod tests {
         ));
         assert_eq!(
             normalize_reasoning_effort_value("openai-codex", "gpt-5.5", "off"),
-            Some("none")
+            Some("none".to_string())
         );
         assert_eq!(
             normalize_reasoning_effort_value("openai-codex", "gpt-5.5", "max"),
@@ -2987,11 +3015,11 @@ mod tests {
             for effort in ["xhigh", "max"] {
                 assert_eq!(
                     normalize_reasoning_effort_value("openai-codex", model, effort),
-                    Some(effort)
+                    Some(effort.to_string())
                 );
                 assert_eq!(
                     normalize_reasoning_effort_value("openai", model, effort),
-                    Some(effort)
+                    Some(effort.to_string())
                 );
             }
         }

@@ -118,8 +118,7 @@ pub struct Cli {
 
     #[arg(
         long = "reasoning-effort",
-        value_parser = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"],
-        help = "Reasoning effort for supported models (off/none, low, medium, high, xhigh, max, persistent)"
+        help = "Reasoning effort for models that advertise one. Known values: off, none, minimal, low, medium, high, xhigh, max, persistent; a model may advertise others (ultra). The catalog decides what is accepted"
     )]
     pub reasoning_effort: Option<String>,
 
