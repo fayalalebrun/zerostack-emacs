@@ -155,7 +155,7 @@ impl Tool for ReadTool {
                     mime,
                 );
                 let description = format!(
-                    "Read audio: {} ({mime}, {file_size} bytes). The recording is recorded in the session; it reaches the model only when both the model and the provider route accept audio.",
+                    "Read audio: {} ({mime}, {file_size} bytes). The recording is attached to this result and reaches the model on the NEXT turn, when both the model and the provider route accept audio. Do not claim to have heard it in this turn.",
                     path
                 );
                 let description = match coaching {

@@ -66,15 +66,32 @@ done > patches/rig-core-audio.patch
   multimodal tests assert the codex route accepts audio the model accepts, and
   that a route without an audio part (`anthropic`) still refuses it — so
   reverting the vendor directory to pristine source fails those tests.
-- Live check, one turn:
+- The encoder change is exercised only when a request actually carries audio, so
+  a green test suite is not proof that a recording was heard.
 
-  ```sh
-  zerostack --provider openai-codex --model gpt-6.3-astra \
-    -p "Read the audio file /path/to/recording.wav and tell me what it says."
-  ```
+## What is verified, and what is not
 
-  Before the patch the model answers that it received an attachment with no
-  audio. After it, it reports the content.
+Verified:
+
+- `read` on a WAV produces a session attachment (`kind: audio`, duration parsed,
+  token cost charged) — visible in the session JSON.
+- The gate refuses audio on routes whose wire cannot encode it and accepts it on
+  `openai-codex` after this patch.
+- The patch compiles and the crate builds against it; chat-completions audio
+  serialisation is unchanged.
+
+Not verified:
+
+- That the model *perceives* the recording. Delivery happens on the turn after
+  the read, because a tool result cannot carry audio (rig has no such content
+  variant) and rig 0.47's hook API cannot inject a message after a tool call.
+  So the recording rides history replay at the start of the next turn, and only
+  then can a model answer questions about it.
+- A print-mode run (`-p ...`) is not a valid test of this: tool results are not
+  persisted to the session there, so nothing is attached to replay.
+
+A correct live check is therefore two turns in an interactive session: read the
+recording, then ask about it in the following message.
 
 ## Cost
 
