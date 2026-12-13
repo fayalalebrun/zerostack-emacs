@@ -155,14 +155,35 @@ impl Tool for ReadTool {
                     mime,
                 );
                 let description = format!(
-                    "Read audio: {} ({mime}, {file_size} bytes). The recording is attached to this result and reaches the model on the NEXT turn, when both the model and the provider route accept audio. Do not claim to have heard it in this turn.",
+                    "Read audio: {} ({mime}, {file_size} bytes). The recording is attached to this result; listen to it.",
                     path
                 );
                 let description = match coaching {
                     Some(msg) => format!("{msg}\n\n{description}"),
                     None => description,
                 };
-                return Ok(rig::tool::ToolOutput::text(description));
+                // The recording rides the same request: a tool result cannot carry
+                // audio, so the vendored Responses encoder turns this marker into a
+                // user message with the audio part, right after the function output.
+                // The session attachment is kept for replay and compaction.
+                let encoded = std::fs::read(&path)
+                    .ok()
+                    .map(|bytes| BASE64_STANDARD.encode(bytes));
+                let mut content = vec![rig::completion::message::ToolResultContent::Text(
+                    rig::completion::message::Text::new(description.clone()),
+                )];
+                if let Some(encoded) = encoded {
+                    content.push(rig::completion::message::ToolResultContent::Json {
+                        value: serde_json::json!({
+                            "zerostack_audio": {
+                                "description": description,
+                                "url": format!("data:{mime};base64,{encoded}"),
+                            }
+                        }),
+                    });
+                }
+                return Ok(rig::tool::ToolOutput::content(content)
+                    .map_err(|error| ToolError::Msg(error.to_string()))?);
             }
             if (image_magic || image_path) && file_size > crate::extras::multimodal::MAX_MEDIA_BYTES
             {
@@ -389,6 +410,50 @@ mod tests {
             content.iter().nth(1),
             Some(ToolResultContent::Image(_))
         ));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "multimodal")]
+    #[tokio::test]
+    async fn an_audio_read_carries_the_recording_in_the_same_turn() {
+        // A tool result cannot carry audio, so the read hands the recording over
+        // as a JSON marker that the vendored Responses encoder turns into a user
+        // message in the same request. Without the marker part, the model hears
+        // nothing until the next turn.
+        let path =
+            std::env::temp_dir().join(format!("zerostack-read-audio-{}.wav", uuid::Uuid::new_v4()));
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&36u32.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&8000u32.to_le_bytes());
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, &wav).unwrap();
+        let tool = ReadTool::new(None, None, None, 2000);
+        let output = tool
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                ReadArgs {
+                    path: path.to_string_lossy().to_string(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await
+            .expect("an audio read succeeds");
+        let debug = format!("{output:?}");
+        assert!(debug.contains("text"), "{debug}");
+        assert!(
+            debug.contains("json"),
+            "the recording must ride the same turn as a marker part: {debug}"
+        );
         std::fs::remove_file(path).unwrap();
     }
 

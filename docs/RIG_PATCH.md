@@ -112,3 +112,42 @@ recording, then ask about it in the following message.
 `vendor/rig-core` is 8.4 MB of source. The patch is two hunks, so an upgrade is a
 rebase of 42 lines against a file that moves slowly (47 lines today). If upstream ever adds audio
 to the Responses encoder, delete `vendor/` and the `[patch.crates-io]` section.
+
+## Same-turn audio
+
+A recording read by a tool reaches the model in the **same turn**, which is what
+makes it usable: the answer arrives in the reply to the prompt that asked for the
+file, not one prompt later.
+
+It works in three steps:
+
+1. `read` returns the description as text plus a marker part:
+   `{"zerostack_audio": {"description": …, "url": "data:audio/wav;base64,…"}}`.
+   It still registers the session attachment, which stays the replay and
+   compaction record.
+2. `result_output` in the vendored encoder recognises the marker, keeps the
+   description as the function output's text, and collects the URL. The marker is
+   never sent to the API.
+3. Right after the `function_call_output` item, the encoder pushes a user message
+   carrying `{"type": "input_audio", "audio_url": url}`. A function output cannot
+   carry content parts, but a user message can, and the API accepts audio there.
+
+`rig-agent` needs no patch: the marker travels in `ToolResultContent::Json`, which
+already exists, so the loop and the crates.io crates are untouched.
+
+Verified, single turn, print mode, codex route:
+
+```
+file:    /tmp/qz-1.wav — 0.7 s at 300 Hz, then 0.7 s at 1200 Hz
+prompt:  use the read tool on /tmp/qz-1.wav, then answer: total duration, how
+         many distinct tones, does the pitch rise or fall
+answer:  1.4 seconds, 2 distinct tones, rising pitch.
+```
+
+The filename carries no hint, so all three facts came from the audio. Two earlier
+attempts to prove this were invalid and are recorded here so the mistake is not
+repeated: a 3 s file named `tone3s.wav` leaked its answer in the name, and a
+print-mode run before the marker existed had no audio in the request at all.
+
+Chat-completions routes still get audio only on the next turn: their tool
+messages carry text, and their audio encoding happens on user messages.
