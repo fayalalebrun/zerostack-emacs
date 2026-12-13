@@ -429,6 +429,34 @@ assistant turns render persisted `thinking:12k` markers, and persisted tool
 results include elapsed execution time on the output line, e.g.
 `◈ result (12 chars) [1.2s]:`.
 
+Reasoning appears as a live activity row, not as a transcript line. The first
+reasoning chunk of a segment sends `thinking-row` with a synthetic
+`:message-index` above every real message index, an `activity-log`-style
+artifact holding the full text, and a row that reads
+`◇ thinking · 1.6 KB · <preview>`. Later chunks reuse the same index, so the
+receiver replaces the row in place instead of appending. A tool call starts a
+new segment and therefore a new row. The server counts the row as one rendered
+line, so the assistant reply renders below it instead of overwriting it.
+
+```lisp
+(event :type thinking-row
+       :turn 1
+       :message-index 1001000
+       :lines ((:text "◇ thinking · 218 B · We need answer math."
+                :face zs-muted
+                :message-index 1001000
+                :role tool-call
+                :artifact (:kind thinking
+                           :path ".../artifacts/turn-1/thinking-0.txt"
+                           :mime "text/plain; charset=utf-8"
+                           :bytes 218
+                           :preview "We need answer math."
+                           :ephemeral t)))
+```
+
+The row is live activity, not history: it holds the trace while the turn runs
+and the full text stays in the artifact. Receivers must treat both
+`:kind activity-log` and `:kind thinking` as activity rows.
 Reasoning chunks and short tool outputs are written to files inside the live
 session runtime directory instead of being sent inline. Long tool outputs and
 display patches are stored under the persistent session data directory, with

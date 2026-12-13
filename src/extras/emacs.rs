@@ -38,6 +38,9 @@ mod imp {
     const DEFAULT_COLS: usize = 100;
     const EVENT_BUFFER: usize = 512;
     const ARTIFACT_PREVIEW_CHARS: usize = 240;
+    /// Thinking rows live outside the message sequence, so their synthetic index
+    /// starts above any real message index a session will reach.
+    const THINKING_ROW_INDEX_BASE: usize = 1_000_000;
     const STREAM_RENDER_INTERVAL: Duration = Duration::from_millis(33);
     const SUBAGENT_FINALIZE_PROMPT: &str = "The soft deadline has been reached. Stop all new work now. Use this one tool-free final turn only to summarize the work already completed, what was verified, and what remains. Do not start additional tasks or broad investigations.";
 
@@ -3960,24 +3963,22 @@ mod imp {
                     };
                     if response_start_line.is_none() {
                         if let Some(artifact) = artifact.as_ref() {
-                            let start = match reasoning_start_line {
-                                Some(start) => start,
-                                None => {
-                                    let start = server.mutable.lock().await.line_count;
-                                    reasoning_start_line = Some(start);
-                                    start
-                                }
-                            };
+                            let index = thinking_row_index(turn, reasoning_segment);
+                            let row = thinking_row(artifact, &reasoning_buf, index);
+                            if reasoning_start_line.is_none() {
+                                // The row occupies a line, so the reply that follows must
+                                // render below it instead of replacing it.
+                                let mut mutable = server.mutable.lock().await;
+                                reasoning_start_line = Some(mutable.line_count);
+                                mutable.line_count = mutable.line_count.saturating_add(1);
+                            }
                             server
-                                .send_render_event(
-                                    "reasoning-render",
-                                    turn,
-                                    start,
-                                    vec![WireLine::with_artifact(
-                                        format!("thinking: {}", format_bytes(artifact.bytes)),
-                                        "zs-reasoning",
-                                        artifact.clone(),
-                                    )],
+                                .broadcast_event(
+                                    "thinking-row",
+                                    format!(
+                                        " :turn {turn} :message-index {index} :lines {}",
+                                        lines_to_sexp(&[row])
+                                    ),
                                 )
                                 .await;
                         }
@@ -5536,6 +5537,28 @@ mod imp {
                 ),
             )
             .await;
+    }
+
+    /// One row per reasoning segment, so a later model call after a tool result
+    /// gets its own row instead of rewriting the earlier trace.
+    fn thinking_row_index(turn: u64, segment: usize) -> usize {
+        THINKING_ROW_INDEX_BASE + (turn as usize) * 1_000 + segment
+    }
+
+    fn thinking_row(artifact: &ArtifactInfo, buf: &str, index: usize) -> WireLine {
+        let preview = preview_text(buf.trim());
+        let preview = preview.trim();
+        let text = format!(
+            "\u{25c7} thinking \u{b7} {} \u{b7} {}",
+            format_bytes(artifact.bytes),
+            preview
+        );
+        let mut row = WireLine::with_artifact(text, "zs-muted", artifact.clone());
+        // Both fields are needed: the protocol carries the index only for lines
+        // that also name a role, and the receiver keys activity rows by index.
+        row.message_index = Some(index);
+        row.role = Some(MessageRole::ToolCall);
+        row
     }
 
     fn tool_call_row(summary: &str, artifact: Option<ArtifactInfo>, label: &str) -> WireLine {
@@ -8818,6 +8841,37 @@ mod imp {
                 reasoning_artifact_filename(0),
                 reasoning_artifact_filename(reasoning_segment)
             );
+        }
+        #[test]
+        fn a_thinking_row_reports_its_size_and_preview() {
+            let artifact = ArtifactInfo {
+                kind: "thinking",
+                path: std::path::PathBuf::from("/tmp/thinking.txt"),
+                mime: "text/plain",
+                bytes: 1600,
+                preview: String::new(),
+                ephemeral: false,
+            };
+            let row = thinking_row(&artifact, "checking the arithmetic first", 1_000_001);
+            assert_eq!(row.face, "zs-muted");
+            assert_eq!(
+                row.text,
+                "◇ thinking · 1.6 KB · checking the arithmetic first"
+            );
+            // The index is what lets a later update find this row again, and it
+            // must not collide with a real message index.
+            assert_eq!(row.message_index, Some(1_000_001));
+            assert_eq!(row.artifact.as_ref().map(|a| a.kind), Some("thinking"));
+        }
+
+        #[test]
+        fn thinking_rows_do_not_collide_between_turns_or_segments() {
+            assert_ne!(thinking_row_index(1, 0), thinking_row_index(2, 0));
+            assert_ne!(thinking_row_index(1, 0), thinking_row_index(1, 1));
+            assert!(thinking_row_index(1, 0) >= THINKING_ROW_INDEX_BASE);
+            // A long session can reach a few thousand messages; the base leaves
+            // room for a thousand segments per turn.
+            assert!(thinking_row_index(9_999, 0) > 9_999);
         }
 
         #[test]

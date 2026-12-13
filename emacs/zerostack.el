@@ -3350,6 +3350,20 @@ _F_ fork
                               (eq (get-text-property marker 'zerostack-message-role) 'tool-call)))
                        zerostack--line-markers)))
        (zerostack--replace-lines index (plist-get plist :lines) 1)))
+    ('thinking-row
+     (zerostack--flush-backfill)
+     (zerostack--set-thinking t)
+     (let* ((index (or (plist-get plist :message-index) 0))
+            (lines (or (plist-get plist :lines) nil))
+            (markers (and zerostack--activity-rows
+                          (gethash index zerostack--activity-rows)))
+            (live (and markers (marker-position (car markers)))))
+       ;; A thinking row is not part of the message sequence, so the first event
+       ;; creates it at the end of the transcript and later events replace it in
+       ;; place through the activity-row cache.
+       (if live
+           (zerostack--update-activity-row plist)
+         (zerostack--replace-lines most-positive-fixnum lines))))
     ('loop-started
      (zerostack--update-loop-state plist)
      (zerostack--set-thinking t))
@@ -3706,7 +3720,7 @@ _F_ fork
            (end (and markers (marker-position (cadr markers)))))
       (if (and start end (< start end)
                (equal (get-text-property start 'zerostack-message-index) index)
-               (eq (plist-get (get-text-property start 'zerostack-activity-artifact) :kind) 'activity-log))
+               (memq (plist-get (get-text-property start 'zerostack-activity-artifact) :kind) '(activity-log thinking)))
           (zerostack--without-undo
             (let ((saved-point (copy-marker (point) nil))
                   (row-offset (and (>= (point) start) (< (point) end) (- (point) start)))
@@ -3733,7 +3747,7 @@ _F_ fork
 (defun zerostack--insert-wire-line (line &optional skip-artifact-cache)
   "Insert LINE at point; SKIP-ARTIFACT-CACHE avoids repeated cache lookup."
   (when (and zerostack--pending-activity-rows
-             (eq (plist-get (plist-get line :artifact) :kind) 'activity-log))
+             (memq (plist-get (plist-get line :artifact) :kind) '(activity-log thinking)))
     (when-let* ((index (plist-get line :message-index))
                 (pending (gethash index zerostack--pending-activity-rows)))
       (setq line pending)
@@ -3757,7 +3771,7 @@ _F_ fork
     (when artifact
       (unless skip-artifact-cache (zerostack--remember-artifact artifact))
       (zerostack--make-artifact-region
-       (if (and (eq (plist-get artifact :kind) 'activity-log)
+       (if (and (memq (plist-get artifact :kind) '(activity-log thinking))
                 (string-match "\\[activity\\]" text))
            (+ start (match-beginning 0))
          start)
@@ -3766,7 +3780,7 @@ _F_ fork
       (dolist (item latex)
         (zerostack--remember-latex item)))
     (insert (propertize "\n" 'read-only t 'rear-nonsticky t))
-    (when (eq (plist-get artifact :kind) 'activity-log)
+    (when (memq (plist-get artifact :kind) '(activity-log thinking))
       (add-text-properties start (point) `(zerostack-activity-artifact ,artifact))
       (unless zerostack--activity-rows
         (setq zerostack--activity-rows (make-hash-table :test 'eql)))
@@ -4082,7 +4096,7 @@ _F_ fork
 
 (defun zerostack--open-artifact (artifact)
   "Open ARTIFACT, enabling live reload only for live tool output."
-  (if (eq (plist-get artifact :kind) 'activity-log)
+  (if (memq (plist-get artifact :kind) '(activity-log thinking))
       (zerostack--open-activity (plist-get artifact :path))
     (find-file (plist-get artifact :path))
     (when (eq (plist-get artifact :kind) 'live-tool-output)
