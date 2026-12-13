@@ -3328,9 +3328,9 @@ _F_ fork
                                (or (plist-get plist :lines) nil)))
     ('session-prepend
      (zerostack--queue-prepend-lines (or (plist-get plist :lines) nil)))
-    ((or 'user-render 'assistant-render 'tool-render 'error-render 'retry-render)
+    ((or 'user-render 'assistant-render 'reasoning-render 'tool-render 'error-render 'retry-render)
      (when (memq (plist-get plist :type)
-                 '(assistant-render tool-render retry-render))
+                 '(assistant-render reasoning-render tool-render retry-render))
        (zerostack--set-thinking t)
        (unless zerostack--status
          (zerostack--set-status "thinking...")))
