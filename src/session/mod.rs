@@ -1,3 +1,4 @@
+pub(crate) mod audio;
 pub mod chat_history;
 pub mod fork;
 pub mod storage;
@@ -73,6 +74,8 @@ pub struct SessionAttachment {
     /// Measured audio duration, when the container exposes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_evicted: bool,
 }
 impl SessionAttachment {
     /// Build an attachment record with its model cost already resolved.
@@ -113,6 +116,7 @@ impl SessionAttachment {
             size_bytes: data.len() as u64,
             kind,
             token_estimate,
+            audio_evicted: false,
             duration_ms,
         }
     }
@@ -140,6 +144,7 @@ impl SessionAttachment {
             size_bytes,
             kind,
             token_estimate,
+            audio_evicted: false,
             duration_ms: None,
         }
     }

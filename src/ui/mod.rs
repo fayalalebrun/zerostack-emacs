@@ -438,6 +438,9 @@ async fn start_main_run(
         mcp_ref,
     )
     .await;
+    if let Some(note) = session.preflight_audio() {
+        tracing::info!("{note}");
+    }
     let history = crate::agent::runner::convert_history(session);
     // Media the model cannot accept is refused before it is sent; the notices
     // become transcript entries, because a silent drop reads as the model
@@ -901,6 +904,7 @@ pub async fn run_interactive(
     // turn is stopped (see `stop_turn_context_exhausted`); if it comes back
     // under, relief worked and the flag clears so a later accumulation can
     // compact again. Reset at every turn boundary.
+    let mut audio_retries = 0;
     let mut awaiting_compaction_relief = false;
     let mut review_mode_restore = None;
 
@@ -2087,6 +2091,19 @@ pub async fn run_interactive(
                         awaiting_compaction_relief = false;
                     }
                 }
+                if let AgentEvent::Error { message, reasoning } = &event
+                    && is_running && response_buf.is_empty() && reasoning.is_empty() && !was_reasoning
+                    && let Some(active) = agent.as_ref()
+                    && let Some(note) = session.retry_audio(message,&mut audio_retries) {
+                    if !cli.no_session {crate::session::storage::save_session(session)?;}
+                    renderer.write_line(&note,Color::DarkGrey)?;
+                    let (prompt,history)=crate::agent::runner::audio_retry_input(session);
+                    let runner=active.clone().spawn_runner(prompt,history);
+                    agent_rx=Some(runner.event_rx);
+                    main_abort=Some(runner.abort_handle);
+                    continue;
+                }
+                if matches!(&event,AgentEvent::Done{..}|AgentEvent::Error{..}) {audio_retries=0;}
                 if let AgentEvent::Error { message, reasoning } = &event
                     && is_running
                     && !loop_running

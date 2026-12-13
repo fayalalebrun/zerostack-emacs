@@ -151,3 +151,19 @@ print-mode run before the marker existed had no audio in the request at all.
 
 Chat-completions routes still get audio only on the next turn: their tool
 messages carry text, and their audio encoding happens on user messages.
+
+## Interactive audio window
+
+Before a new Emacs or terminal prompt, ZeroStack checks stored recordings and
+pending uploads on OpenAI and Codex routes. The local limits are 20 minutes
+of measured audio and 64 MiB of file data. WAV headers supply the duration.
+For other formats, `get_context_remaining` reports an upper bound on the time
+left. The provider can still reject the combined audio.
+
+On an explicit combined `audio_too_large` rejection before response output,
+ZeroStack removes enough older recordings to meet both limits. If the estimated
+size already fits, it removes one older recording. It retries up to three times. It
+keeps the current turn together. It saves the omission on that attachment,
+not on the file. Other uses of the same recording remain independent. Emacs
+shows the removal in the activity log. This does not change the file size
+limit for a single `read` call.

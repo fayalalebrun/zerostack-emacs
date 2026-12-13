@@ -113,8 +113,14 @@ impl Tool for ContextRemainingTool {
             "Enough room to continue normally."
         };
         Ok(format!(
-            "Context window: {} tokens\nUsed: {} tokens ({}% of usable)\nReserved for the reply: {} tokens\nRemaining: {} tokens\n\n{}",
-            usage.window, usage.used, percent, usage.reserve, remaining, guidance
+            "Context window: {} tokens\nUsed: {} tokens ({}% of usable)\nReserved for the reply: {} tokens\nRemaining: {} tokens{}\n\n{}",
+            usage.window,
+            usage.used,
+            percent,
+            usage.reserve,
+            remaining,
+            crate::session::audio::report(),
+            guidance
         ))
     }
 }

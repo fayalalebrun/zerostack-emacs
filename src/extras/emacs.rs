@@ -3806,9 +3806,10 @@ mod imp {
         text: String,
         turn: u64,
     ) -> anyhow::Result<Option<String>> {
-        let (history, user_index, mut assistant_index, attachments) = {
+        let (history, user_index, mut assistant_index, attachments, audio_note) = {
             let mut session = server.session.lock().await;
             let user_index = session.messages.len();
+            let audio_note = session.preflight_audio();
             let history = convert_history(&session);
             #[cfg(feature = "multimodal")]
             let (history, media) = {
@@ -3841,7 +3842,13 @@ mod imp {
                     },
                 );
             }
-            (history, user_index, assistant_index, attachments)
+            (
+                history,
+                user_index,
+                assistant_index,
+                attachments,
+                audio_note,
+            )
         };
         server
             .append_lines(
@@ -3931,6 +3938,10 @@ mod imp {
             .await
         };
         drop(context);
+        let mut audio_retries = 0;
+        if let Some(note) = audio_note {
+            audio_activity(&server, turn, assistant_index, &note).await?;
+        }
         let mut runner = agent.clone().spawn_runner(text, history);
         {
             let mut mutable = server.mutable.lock().await;
@@ -4712,6 +4723,23 @@ mod imp {
                     return Ok(Some(response.to_string()));
                 }
                 AgentEvent::Error { message, reasoning } => {
+                    if response_buf.is_empty() && reasoning.is_empty() && reasoning_buf.is_empty() {
+                        let retry = {
+                            let mut session = server.session.lock().await;
+                            session
+                                .retry_audio(&message, &mut audio_retries)
+                                .map(|note| {
+                                    (note, crate::agent::runner::audio_retry_input(&session))
+                                })
+                        };
+                        if let Some((note, (prompt, history))) = retry {
+                            audio_activity(&server, turn, assistant_index, &note).await?;
+                            runner = agent.clone().spawn_runner(prompt, history);
+                            server.mutable.lock().await.abort_handle =
+                                Some(runner.abort_handle.clone());
+                            continue;
+                        }
+                    }
                     persist_partial_assistant_output(&server, &response_buf, reasoning).await?;
                     if should_recover_context_limit(
                         &message,
@@ -5618,6 +5646,30 @@ mod imp {
                 }
             }
         }
+    }
+
+    async fn audio_activity(
+        server: &Arc<Server>,
+        turn: u64,
+        index: usize,
+        note: &str,
+    ) -> anyhow::Result<()> {
+        if !server.cli.no_session {
+            crate::session::storage::save_session(&*server.session.lock().await)?;
+        }
+        let id = format!("audio-trim-{}", uuid::Uuid::new_v4());
+        start_activity_call(server, turn, index, &id, note, &serde_json::json!({})).await?;
+        let mut activity = server.activity.lock().await;
+        let key = activity.calls[&id].clone();
+        let log = activity.groups.get_mut(&key).unwrap();
+        log.pending.remove(&id);
+        log.append_record(format!("(:id {} :status complete)", sexp_quote(&id)))
+            .await?;
+        if log.pending.is_empty() {
+            activity.pending_groups.remove(&key);
+        }
+        activity.mark_dirty(key);
+        Ok(())
     }
 
     async fn start_activity_call(

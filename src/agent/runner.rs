@@ -431,6 +431,24 @@ pub fn convert_history(session: &Session) -> Vec<Message> {
     convert_history_inner(session)
 }
 
+/// Rebuild from recorded results rather than executing any tool again.
+pub(crate) fn audio_retry_input(session: &Session) -> (String, Vec<Message>) {
+    let mut history = convert_history(session);
+    if let Some(last) = session
+        .messages
+        .last()
+        .filter(|m| m.role == MessageRole::User)
+    {
+        history.pop();
+        (last.content.to_string(), history)
+    } else {
+        (
+            "Continue from the recorded tool results. Do not repeat completed calls.".into(),
+            history,
+        )
+    }
+}
+
 fn convert_history_inner(session: &Session) -> Vec<Message> {
     let (summary, first_kept) = session.compacted_context();
     let remaining = session.messages.len().saturating_sub(first_kept);
@@ -467,6 +485,13 @@ fn convert_history_inner(session: &Session) -> Vec<Message> {
             MessageRole::User => {
                 #[cfg(feature = "multimodal")]
                 for attachment in &msg.attachments {
+                    if attachment.audio_evicted {
+                        messages.push(Message::user(format!(
+                            "[{}: audio removed from context]",
+                            attachment.filename
+                        )));
+                        continue;
+                    }
                     // Gated per turn, not at attach time: the model may have
                     // changed since the media was added to the session.
                     if !crate::extras::multimodal::model_accepts(
@@ -636,6 +661,13 @@ fn tool_result_messages(
     for attachment in &result.attachments {
         // A tool result can carry media the active model does not accept, for
         // example when the model was switched after the call.
+        if attachment.audio_evicted {
+            output.push_str(&format!(
+                "\n[{}: audio removed from context]",
+                attachment.filename
+            ));
+            continue;
+        }
         if !crate::extras::multimodal::model_accepts(provider, model, attachment) {
             let reason = crate::extras::multimodal::media_refusal(provider, model, attachment.kind)
                 .unwrap_or_else(|| "not deliverable".to_string());
