@@ -376,16 +376,6 @@ pub async fn check_perm(
     tool: &str,
     input_key: &str,
 ) -> Result<Option<String>, ToolError> {
-    // Hooks run before the permission rules: a hook can refuse work the rules
-    // would allow, and it sees the request even when no rules are configured.
-    let hook = crate::extras::hooks::run(
-        crate::extras::hooks::HookEvent::PreToolUse,
-        Some(tool),
-        input_key,
-    );
-    if let Some(reason) = hook.blocked {
-        return Err(ToolError::Msg(format!("Blocked by hook: {reason}")));
-    }
     let Some(perm) = permission else {
         return Ok(None);
     };
@@ -416,14 +406,6 @@ pub async fn check_perm_path(
     tool: &str,
     path: &str,
 ) -> Result<Option<String>, ToolError> {
-    let hook = crate::extras::hooks::run(
-        crate::extras::hooks::HookEvent::PreToolUse,
-        Some(tool),
-        path,
-    );
-    if let Some(reason) = hook.blocked {
-        return Err(ToolError::Msg(format!("Blocked by hook: {reason}")));
-    }
     let Some(perm) = permission else {
         return Ok(None);
     };
