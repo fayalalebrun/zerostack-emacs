@@ -307,6 +307,11 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                 ask_tx.clone(),
             ))
             .tool(tools::UpdateGoal::new(permission.clone(), ask_tx.clone()))
+            .tool(tools::SleepTool::new(permission.clone(), ask_tx.clone()))
+            .tool(tools::RequestUserInputTool::new(
+                permission.clone(),
+                ask_tx.clone(),
+            ))
             .tool(tools::context_remaining::ContextRemainingTool::new());
 
         #[cfg(feature = "subagents")]

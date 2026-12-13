@@ -52,6 +52,8 @@ mod picker_tests;
 #[cfg(test)]
 mod compaction_state_tests;
 #[cfg(test)]
+mod interact_tests;
+#[cfg(test)]
 mod pricing_tests;
 #[cfg(test)]
 mod provider_tests;

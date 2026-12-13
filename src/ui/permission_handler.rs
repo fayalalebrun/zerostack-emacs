@@ -35,6 +35,12 @@ pub async fn handle_permission_request(
         *agent_line_started = false;
     }
 
+    // A question uses the same channel as a permission prompt but takes a typed
+    // answer, so the model can ask mid-turn instead of ending its turn.
+    if ask_req.tool == "request_user_input" {
+        return ask_question(ask_req, renderer, user_rx).await;
+    }
+
     renderer.write_line(
         &format!("[permission] {}: {}", ask_req.tool, ask_req.input),
         C_PERM,
@@ -97,5 +103,58 @@ pub async fn handle_permission_request(
         }
     }
 
+    Ok(())
+}
+
+/// Ask a question and read a typed answer.
+///
+/// Enter submits, Esc cancels, Backspace edits. The typed text is shown in the
+/// prompt line as it is entered, so the user can see what will be sent.
+async fn ask_question(
+    ask_req: crate::permission::ask::AskRequest,
+    renderer: &mut Renderer,
+    user_rx: &mut mpsc::Receiver<UserEvent>,
+) -> anyhow::Result<()> {
+    use crate::permission::ask::UserDecision;
+    use crossterm::event::KeyCode;
+
+    renderer.write_line(&format!("[question] {}", ask_req.input), C_PERM)?;
+    renderer.write_line("  type an answer, Enter to send, ESC to cancel", C_PERM)?;
+
+    let mut typed = String::new();
+    let decision = loop {
+        renderer.permission_prompt = Some(super::renderer::PermissionPrompt {
+            tool: format!("[question] {}", ask_req.input).into(),
+            options: format!("  > {typed}").into(),
+        });
+        renderer.render_viewport()?;
+        renderer.draw_bottom("", 0, &[], false)?;
+        tokio::select! {
+            Some(ev) = user_rx.recv() => {
+                if let UserEvent::Key(key) = ev {
+                    match key.code {
+                        KeyCode::Enter => break UserDecision::Answer(typed.trim().to_string()),
+                        KeyCode::Esc => break UserDecision::Deny,
+                        KeyCode::Backspace => {
+                            typed.pop();
+                        }
+                        KeyCode::Char(ch) => typed.push(ch),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    };
+
+    renderer.permission_prompt = None;
+    match &decision {
+        UserDecision::Answer(answer) => {
+            renderer.write_line(&format!("  -> {answer}"), Color::Green)?;
+        }
+        _ => {
+            renderer.write_line("  -> cancelled", Color::DarkGrey)?;
+        }
+    }
+    let _ = ask_req.reply.send(decision);
     Ok(())
 }

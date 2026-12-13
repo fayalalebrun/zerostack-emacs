@@ -17,4 +17,7 @@ pub enum UserDecision {
     AllowOnce,
     AllowAlways(String),
     Deny,
+    /// Free-text answer to a question the agent asked mid-turn. Only
+    /// `request_user_input` sends this.
+    Answer(String),
 }
