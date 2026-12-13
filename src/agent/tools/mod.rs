@@ -8,6 +8,7 @@ pub(crate) mod grep;
 pub(crate) mod list_dir;
 pub(crate) mod read;
 mod read_text;
+pub(crate) mod shell;
 pub(crate) mod todo;
 #[cfg(feature = "veles")]
 pub(crate) mod veles;
@@ -219,6 +220,7 @@ pub use goal::UpdateGoal;
 pub use grep::GrepTool;
 pub use list_dir::ListDirTool;
 pub use read::ReadTool;
+pub use shell::ShellTool;
 pub use todo::WriteTodoList;
 #[cfg(feature = "veles")]
 pub use veles::VelesTool;

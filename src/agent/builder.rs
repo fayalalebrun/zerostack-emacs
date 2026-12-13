@@ -282,6 +282,11 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                 sandbox.clone(),
                 max_bash_output_lines,
             ))
+            .tool(tools::ShellTool::new(
+                permission.clone(),
+                ask_tx.clone(),
+                sandbox.clone(),
+            ))
             .tool(tools::GrepTool::new(
                 permission.clone(),
                 ask_tx.clone(),
