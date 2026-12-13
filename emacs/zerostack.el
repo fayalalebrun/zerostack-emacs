@@ -328,6 +328,9 @@ math macros while keeping the original LaTeX source and artifact link intact."
 (defvar-local zerostack-board--session-limits nil)
 (defvar-local zerostack-session-search--process nil)
 (defvar-local zerostack-session-search--query nil)
+(defvar zerostack--loaded-file (or load-file-name buffer-file-name)
+  "File this Emacs loaded zerostack from, so version skew can name it.")
+
 (defvar zerostack--config-command-function nil
   "Optional test hook used instead of invoking `zerostack-command config'.")
 
@@ -3451,9 +3454,13 @@ _F_ fork
      (when-let ((message (plist-get plist :message)))
        (zerostack--set-notice message)))
     (_
+     ;; An unknown type means this Emacs is running an older zerostack.el than
+     ;; the daemon it talks to. Say so, instead of leaving a bare event name.
      (zerostack--append-local-line
-      (format "event: %S" (plist-get plist :type))
-      'zs-muted))))
+      (format "unhandled event %S: this Emacs runs an older zerostack.el; reload %s"
+              (plist-get plist :type)
+              (or (bound-and-true-p zerostack--loaded-file) "emacs/zerostack.el"))
+      'zs-error))))
 
 (defun zerostack--update-loop-state (plist)
   "Update local loop state from PLIST."
