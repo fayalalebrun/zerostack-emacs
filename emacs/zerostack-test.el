@@ -382,6 +382,37 @@
        (when (buffer-live-p buffer)
          (kill-buffer buffer)))))
 
+(ert-deftest zerostack-test-question-selection-and-draft ()
+  (zerostack-test--with-buffer
+    (zerostack--insert-input "draft")
+    (let ((event '(:type question-request :request 4 :question "Color?" :options ("Red" "Blue")))
+          sent)
+      (setq zerostack--send-function (lambda (line) (setq sent (read line))))
+      (zerostack--handle-event event)
+      (zerostack--handle-event event)
+      (should (zerostack--needs-input-p))
+      (should-not (zerostack--pending-permissions-p))
+      (should-not (string-match-p "allow always" (buffer-string)))
+      (let ((last-command-event ?2)) (zerostack-question-digit))
+      (zerostack-send-input)
+      (should (equal sent '(question-answer :request 4 :decision answer :text "Blue")))
+      (zerostack--handle-event '(:type question-answered :request 4))
+      (should-not zerostack-question-mode)
+      (should (equal "draft" (buffer-substring-no-properties zerostack--input-marker zerostack--controls-start-marker))))))
+
+(ert-deftest zerostack-test-question-custom-and-cancel ()
+  (zerostack-test--with-buffer
+    (let (sent)
+      (setq zerostack--send-function (lambda (line) (setq sent (read line))))
+      (zerostack--handle-event '(:type question-request :request 5 :question "Name?"))
+      (zerostack--handle-event '(:type question-request :request 6 :question "Age?"))
+      (zerostack--insert-input "one\ntwo")
+      (zerostack-send-input)
+      (should (equal sent '(question-answer :request 5 :decision answer :text "one\ntwo")))
+      (zerostack--handle-event '(:type question-answered :request 5))
+      (zerostack-question-cancel)
+      (should (equal sent '(question-answer :request 6 :decision cancel))))))
+
 (defmacro zerostack-test--with-board-buffer (&rest body)
   "Run BODY in a temporary `zerostack-board-mode' buffer."
   (declare (indent 0) (debug t))
@@ -3094,6 +3125,29 @@
             (should-error (zerostack-activity-refresh) :type 'user-error)
             (should (= zerostack--activity-offset offset))))
       (delete-file path))))
+
+(ert-deftest zerostack-test-activity-streaming-thinking-link ()
+  (let* ((path (make-temp-file "zs-log" nil nil "(:id \"a\" :summary \"bash\" :status complete)\n"))
+         (text (make-temp-file "zs-thinking" nil ".txt" "sample text"))
+         (name (zerostack--activity-buffer-name path)))
+    (unwind-protect
+        (save-window-excursion
+          (zerostack--open-activity path)
+          (dolist (size '(3 11))
+            (write-region (format "(:id \"b\" :summary \"thinking (%d B)\" :status complete :artifact (:kind thinking :path %S))\n" size text) nil path t 'silent)
+            (with-temp-buffer
+              (zerostack--handle-event
+               `(:type activity-row :message-index 1 :lines ((:artifact (:kind activity-log :path ,path)))))))
+          (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                         "✓ bash\n◇ thinking (11 B)\n"))
+          (goto-char (point-min))
+          (search-forward "think")
+          (call-interactively (key-binding (kbd "RET")))
+          (should (equal (buffer-string) "sample text")))
+      (when (get-buffer name) (kill-buffer name))
+      (when (get-file-buffer text) (kill-buffer (get-file-buffer text)))
+      (delete-file path)
+      (delete-file text))))
 
 (ert-deftest zerostack-test-activity-details-handle-partial-and-invalid-records ()
   (let ((path (make-temp-file "zs-activity-")))

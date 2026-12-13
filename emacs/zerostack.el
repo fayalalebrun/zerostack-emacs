@@ -1513,7 +1513,7 @@ Keep manual model entry available without credentials or a listing endpoint."
          (thinking (and chat-buffer
                         (with-current-buffer chat-buffer zerostack--thinking))))
     (cond
-     ((and alive (equal (plist-get session :activity) "waiting-permission"))
+     ((and alive (member (plist-get session :activity) '("waiting-permission" "waiting-input")))
       'zerostack-board-input-face)
      ((and alive (equal (plist-get session :activity) "running"))
       'zerostack-board-thinking-face)
@@ -2825,6 +2825,107 @@ When BINARY is non-nil, DATA is written with binary coding."
                     (min (point) (marker-position zerostack--controls-start-marker))))
     (insert "\n")))
 
+(defvar-local zerostack--questions nil)
+(defvar-local zerostack--question-draft nil)
+(defvar-local zerostack--choice nil)
+
+(defun zerostack--question-options ()
+  (plist-get (car zerostack--questions) :options))
+
+(defun zerostack--question-send (answer)
+  "Send ANSWER for the current question.  Nil cancels it."
+  (unless zerostack--questions (user-error "No pending question"))
+  (let ((id (plist-get (car zerostack--questions) :request)))
+    (if answer
+        (progn
+          (when (string-blank-p answer) (user-error "Choose an option or type an answer"))
+          (zerostack--send-command 'question-answer :request id :decision 'answer :text answer))
+      (zerostack--send-command 'question-answer :request id :decision 'cancel))))
+
+(defun zerostack-question-cancel ()
+  "Cancel the question, not the turn."
+  (interactive)
+  (zerostack--question-send nil))
+
+(defun zerostack-question-complete ()
+  "Read a choice or a custom answer in the minibuffer."
+  (interactive)
+  (let* ((question (car zerostack--questions))
+         (answer (completing-read (concat (plist-get question :question) " ")
+                                  (zerostack--question-options))))
+    (when (eq question (car zerostack--questions))
+      (zerostack--question-send answer))))
+
+(defun zerostack--choose (index)
+  (setq zerostack--choice index)
+  (zerostack--refresh-prompt)
+  (goto-char zerostack--controls-start-marker))
+
+(defun zerostack-question-next (&optional backwards)
+  "Select the next option, or the previous one if BACKWARDS."
+  (interactive)
+  (let ((count (length (zerostack--question-options))))
+    (when (> count 0)
+      (zerostack--choose (mod (+ (or zerostack--choice (if backwards 0 -1))
+                                 (if backwards -1 1)) count)))))
+
+(defun zerostack-question-digit ()
+  "Select a numbered option only in an empty answer field."
+  (interactive)
+  (let ((index (- last-command-event ?1)))
+    (if (and (= (point) zerostack--input-marker zerostack--controls-start-marker)
+             (nth index (zerostack--question-options)))
+        (zerostack--choose index)
+      (self-insert-command 1))))
+
+(define-minor-mode zerostack-question-mode
+  "Answer a pending agent question in the session buffer."
+  :lighter " ? Awaiting input"
+  :keymap (let ((map (make-sparse-keymap)))
+            (dotimes (i 9) (define-key map (vector (+ ?1 i)) #'zerostack-question-digit))
+            (define-key map (kbd "TAB") #'zerostack-question-next)
+            (define-key map (kbd "<backtab>") (lambda () (interactive) (zerostack-question-next t)))
+            (define-key map (kbd "C-g") (lambda () (interactive) (zerostack--choose nil)))
+            (define-key map (kbd "C-c C-c") #'zerostack-send-input)
+            (define-key map (kbd "C-c C-k") #'zerostack-question-cancel)
+            (define-key map (kbd "C-c C-i") #'zerostack-question-complete)
+            map))
+
+(defun zerostack--set-questions (questions)
+  "Show one of QUESTIONS at a time.  Preserve the original prompt draft."
+  (unless (eq (car questions) (car zerostack--questions))
+    (zerostack--ensure-prompt)
+    (unless zerostack--questions
+      (setq zerostack--question-draft
+            (buffer-substring-no-properties zerostack--input-marker zerostack--controls-start-marker)))
+    (zerostack--clear-input)
+    (setq zerostack--choice nil zerostack--questions questions)
+    (zerostack-question-mode (if questions 1 -1))
+    (zerostack--refresh-prompt)
+    (unless questions
+      (zerostack--insert-input zerostack--question-draft)
+      (setq zerostack--question-draft nil)))
+  (setq zerostack--questions questions)
+  (zerostack-board--refresh-if-visible))
+
+(defun zerostack--insert-question ()
+  (let ((start (point)) (question (car zerostack--questions)))
+    (insert (propertize "\n?  " 'face 'zerostack-prompt-face)
+            (propertize (plist-get question :question) 'face 'bold) "\n")
+    (cl-loop for answer in (zerostack--question-options) for i from 0 do
+             (let ((value answer))
+               (insert "   ")
+               (insert-text-button (format "[%d] %s" (1+ i) value)
+                                   'face (if (eq i zerostack--choice) 'highlight 'zerostack-link-face)
+                                   'follow-link t 'action (lambda (_) (zerostack--question-send value)))
+               (insert "\n")))
+    (insert "   ")
+    (insert-text-button "[Other answer]" 'follow-link t 'action (lambda (_) (zerostack-question-complete)))
+    (insert "  ")
+    (insert-text-button "[Cancel]" 'follow-link t 'action (lambda (_) (zerostack-question-cancel)))
+    (insert "\n\n")
+    (add-text-properties start (point) '(read-only t rear-nonsticky t))))
+
 (defun zerostack-send-input ()
   "Send the current input line as a normal zerostack prompt."
   (interactive)
@@ -2833,11 +2934,15 @@ When BINARY is non-nil, DATA is written with binary coding."
                (buffer-substring-no-properties
                 (marker-position zerostack--input-marker)
                 (marker-position zerostack--controls-start-marker)))))
-    (zerostack--clear-input)
     (cond
+     (zerostack--questions
+      (zerostack--question-send
+       (if (and (string-empty-p text) zerostack--choice)
+           (nth zerostack--choice (zerostack--question-options)) text)))
      ((string-empty-p text)
       (zerostack--append-local-line "empty input" 'zs-muted))
      (t
+      (zerostack--clear-input)
       (zerostack-send-prompt text)))))
 
 (when (featurep 'hydra)
@@ -3343,7 +3448,17 @@ _F_ fork
     ('fast-mode
      (zerostack--update-provider-model plist))
     ('activity-row
-     (zerostack--update-activity-row plist))
+     (zerostack--update-activity-row plist)
+     (when-let* ((line (car (plist-get plist :lines)))
+                 (artifact (plist-get line :artifact))
+                 ((eq (plist-get artifact :kind) 'activity-log))
+                 (path (plist-get artifact :path))
+                 (buffer (get-buffer (zerostack--activity-buffer-name path))))
+       (with-current-buffer buffer
+         (when (equal path zerostack--activity-path)
+           (condition-case err
+               (zerostack-activity-refresh)
+             (error (message "Activity refresh: %s" (error-message-string err))))))))
     ('tool-row
      (zerostack--flush-backfill)
      (when-let ((index (cl-position-if
@@ -3403,6 +3518,14 @@ _F_ fork
     ('reasoning
      (zerostack--set-thinking t)
      (zerostack--remember-artifact (plist-get plist :artifact)))
+    ('question-request
+     (unless (cl-find (plist-get plist :request) zerostack--questions
+                      :key (lambda (q) (plist-get q :request)))
+       (zerostack--set-questions (append zerostack--questions (list plist)))))
+    ('question-answered
+     (zerostack--set-questions
+      (cl-remove (plist-get plist :request) zerostack--questions
+                 :key (lambda (q) (plist-get q :request)))))
     ('permission-request
      (zerostack--handle-permission-request plist)
      (zerostack-board--refresh-if-visible))
@@ -3471,7 +3594,7 @@ _F_ fork
 
 (defun zerostack--needs-input-p ()
   "Return non-nil when the current session is waiting for user input."
-  (zerostack--pending-permissions-p))
+  (or (and zerostack--questions t) (zerostack--pending-permissions-p)))
 
 (defun zerostack--pending-permissions-p ()
   "Return non-nil when the current session is waiting for permission."
@@ -3502,6 +3625,7 @@ _F_ fork
 
 (defun zerostack--clear-pending-permissions ()
   "Clear pending permission state and refresh the prompt line."
+  (when zerostack--questions (zerostack--set-questions nil))
   (when (hash-table-p zerostack--pending-permissions)
     (clrhash zerostack--pending-permissions))
   (when (and (markerp zerostack--prompt-start-marker)
@@ -4134,7 +4258,9 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
     (save-excursion
       (goto-char (if markers (car markers) (point-max)))
       (let ((start (point)))
-        (insert (propertize (concat (car style) " ") 'face (cdr style)))
+        (insert (if (eq (plist-get artifact :kind) 'thinking)
+                    (propertize "◇ " 'face 'zerostack-muted-face)
+                  (propertize (concat (car style) " ") 'face (cdr style))))
         (if artifact
             ;; A thinking entry points at its reasoning text, so the name itself
             ;; opens the buffer that holds it.
@@ -4169,11 +4295,14 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
   (setq-local truncate-lines t)
   (define-key zerostack-activity-mode-map (kbd "g") #'zerostack-activity-refresh))
 
+(defun zerostack--activity-buffer-name (path)
+  (format "*zerostack activity: %s*" (abbreviate-file-name path)))
+
 (defun zerostack--open-activity (path)
   "Display the activity log at PATH without changing the chat window."
   (when (file-remote-p path)
     (user-error "Activity logs must be local"))
-  (let ((buffer (get-buffer-create (format "*zerostack activity: %s*" (abbreviate-file-name path)))))
+  (let ((buffer (get-buffer-create (zerostack--activity-buffer-name path))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'zerostack-activity-mode)
         (zerostack-activity-mode)
@@ -4312,7 +4441,8 @@ inserted into the transcript."
 
 (defun zerostack--insert-prompt-text ()
   "Insert the current prompt text at point."
-  (let ((prefix (zerostack--prompt-prefix)))
+  (when zerostack--questions (zerostack--insert-question))
+  (let ((prefix (if zerostack--questions "" (zerostack--prompt-prefix))))
     (when (not (string-empty-p prefix))
       (insert (propertize (format "%s | " prefix)
                           'face 'zerostack-muted-face
@@ -4320,6 +4450,7 @@ inserted into the transcript."
                           'front-sticky t
                           'rear-nonsticky t))))
   (insert (propertize (cond
+                       (zerostack--questions "zs answer> ")
                        ((zerostack--pending-permissions-p)
                         "zs waiting for permission> ")
                        ((and zerostack--loop-active zerostack--thinking)

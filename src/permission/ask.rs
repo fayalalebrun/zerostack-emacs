@@ -9,6 +9,8 @@ pub type AskReceiver = mpsc::Receiver<AskRequest>;
 pub struct AskRequest {
     pub tool: CompactString,
     pub input: String,
+    /// Some (including an empty list) identifies a question, never a permission.
+    pub options: Option<Vec<String>>,
     pub reply: oneshot::Sender<UserDecision>,
 }
 

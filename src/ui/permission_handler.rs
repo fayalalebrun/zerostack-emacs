@@ -37,7 +37,7 @@ pub async fn handle_permission_request(
 
     // A question uses the same channel as a permission prompt but takes a typed
     // answer, so the model can ask mid-turn instead of ending its turn.
-    if ask_req.tool == "request_user_input" {
+    if ask_req.options.is_some() {
         return ask_question(ask_req, renderer, user_rx).await;
     }
 
@@ -118,13 +118,17 @@ async fn ask_question(
     use crate::permission::ask::UserDecision;
     use crossterm::event::KeyCode;
 
-    renderer.write_line(&format!("[question] {}", ask_req.input), C_PERM)?;
+    let mut prompt = ask_req.input;
+    if let Some(options) = ask_req.options.filter(|v| !v.is_empty()) {
+        prompt.push_str(&format!(" [options: {}]", options.join(" | ")));
+    }
+    renderer.write_line(&format!("[question] {}", prompt), C_PERM)?;
     renderer.write_line("  type an answer, Enter to send, ESC to cancel", C_PERM)?;
 
     let mut typed = String::new();
     let decision = loop {
         renderer.permission_prompt = Some(super::renderer::PermissionPrompt {
-            tool: format!("[question] {}", ask_req.input).into(),
+            tool: format!("[question] {}", prompt).into(),
             options: format!("  > {typed}").into(),
         });
         renderer.render_viewport()?;

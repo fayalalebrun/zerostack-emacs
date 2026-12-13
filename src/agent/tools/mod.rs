@@ -355,6 +355,7 @@ async fn handle_ask_inner(
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     ask_tx
         .send(AskRequest {
+            options: None,
             tool: CompactString::new(tool),
             input: input.to_string(),
             reply: reply_tx,

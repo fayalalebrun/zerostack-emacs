@@ -2,6 +2,24 @@
 
 All slash commands are available from the TUI input prompt.
 
+## Emacs questions
+
+When `request_user_input` pauses a turn, the board marks the session for input.
+The session shows the question above `zs answer>`. Click an option to send it.
+With an empty answer, use `1`–`9` to select an option. Use `TAB` or `S-TAB`
+to move between options. Press `RET` to send. Press `C-g` to clear the selection.
+
+You can also type a custom answer. Use `M-RET` for a new line. Use `C-c C-c`
+to send. Use `C-c C-i` for minibuffer completion. Use `C-c C-k` to cancel the
+question without stopping the turn. The original prompt draft returns after
+the last question. The transcript keeps the question and answer.
+
+The daemon sends `question-request` with `:request`, `:question` and `:options`.
+It replays pending questions on attach. Send `(question-answer :request 4
+:decision answer :text "Blue")` or `(question-answer :request 4 :decision cancel)`.
+All clients receive `question-answered` with the request ID. Permission decisions
+cannot answer a question.
+
 ## Emacs compact activity
 
 Consecutive tool calls, including reads, searches, commands, edits, and MCP
@@ -10,7 +28,9 @@ progress remain in conversational order. `[activity]` opens a separate, styled
 buffer with one row per call: status, a short call summary, duration, and
 output/diff links. `[details]` opens full arguments and the call ID separately;
 raw JSON, IDs, blank separators, and duplicate result headings stay out of the
-activity list. Press `g` to read new records and update only affected call rows;
+activity list. When the provider sends reasoning text, `◇ thinking (N KB)`
+appears in order with the calls. Press `RET` on the label to open the text.
+Open activity buffers read new records on activity updates. Press `g` for a manual refresh;
 no background refresh hooks or per-call overlays are installed. Existing logs
 use the same compact layout when refreshed with the updated client.
 

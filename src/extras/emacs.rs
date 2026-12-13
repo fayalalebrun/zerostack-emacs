@@ -139,6 +139,13 @@ mod imp {
         if mutable
             .pending_permissions
             .values()
+            .any(|req| req.options.is_some() && !req.reply.is_closed())
+        {
+            return "waiting-input";
+        }
+        if mutable
+            .pending_permissions
+            .values()
             .any(|request| !request.reply.is_closed())
         {
             return "waiting-permission";
@@ -289,6 +296,7 @@ mod imp {
     impl ActivityState {
         /// One group per assistant message, so its calls and its thinking share
         /// one activity log instead of splitting into separate entries.
+        #[cfg(test)]
         fn group_for_message(&self, message_index: usize) -> Option<String> {
             self.groups
                 .iter()
@@ -1144,6 +1152,8 @@ mod imp {
                     | "compact-started"
                     | "compact-done"
                     | "aborted"
+                    | "question-request"
+                    | "question-answered"
                     | "permission-request"
                     | "permission-answered"
             ) {
@@ -1440,6 +1450,7 @@ mod imp {
             "loop-stop" => handle_loop_stop(&server, &cmd, out).await,
             "loop-status" => handle_loop_status(&server, &cmd, out).await,
             "abort" => handle_abort(&server, &cmd, out).await,
+            "question-answer" => handle_question_answer(&server, &cmd, out).await,
             "permission-answer" => handle_permission_answer(&server, &cmd, out).await,
             "list-sessions" => handle_list_sessions(&cmd, out).await,
             "dismiss-attention" => handle_dismiss_attention(&server, &cmd, out).await,
@@ -1531,13 +1542,13 @@ mod imp {
             mutable
                 .pending_permissions
                 .iter()
-                .map(|(&id, req)| (id, permission_request_fields(id, &req.tool, &req.input)))
+                .filter(|(_, req)| !req.reply.is_closed())
+                .map(|(&id, req)| (id, ask_event(id, req)))
                 .collect::<Vec<_>>()
         };
         pending.sort_unstable_by_key(|(id, _)| *id);
-        for (_, fields) in pending {
-            out.send(server.event_form("permission-request", fields).await)
-                .await?;
+        for (_, (event, fields)) in pending {
+            out.send(server.event_form(event, fields).await).await?;
         }
         crate::startup_profile::mark("emacs:attach_sent");
         spawn_session_latex_render(Arc::clone(server), cols);
@@ -3509,6 +3520,13 @@ mod imp {
         let decision = atom_arg(cmd, "decision").context("permission-answer requires :decision")?;
         let (ask_req, last_pending_permission) = {
             let mut mutable = server.mutable.lock().await;
+            anyhow::ensure!(
+                mutable
+                    .pending_permissions
+                    .get(&request)
+                    .is_some_and(|req| req.options.is_none()),
+                "unknown permission request"
+            );
             remove_pending_permission(&mut mutable.pending_permissions, request)
         }
         .context("unknown permission request")?;
@@ -4023,7 +4041,7 @@ mod imp {
                         drop(session);
                         // Keyed by turn: the assistant message index shifts while the
                         // turn runs, and a shifting key split the log in two.
-                        let key = format!("turn-{turn}");
+                        let key = format!("turn-{}", user_index + 1);
                         let first = !activity.groups.contains_key(&key);
                         let row = match attach_thinking_record(
                             &server,
@@ -4128,7 +4146,7 @@ mod imp {
                         turn,
                         assistant_index,
                         reasoning_segment,
-                        format!("turn-{turn}"),
+                        format!("turn-{}", user_index + 1),
                         &reasoning_buf,
                     )
                     .await;
@@ -4530,7 +4548,7 @@ mod imp {
                         turn,
                         assistant_index,
                         reasoning_segment,
-                        format!("turn-{turn}"),
+                        format!("turn-{}", user_index + 1),
                         &reasoning_buf,
                     )
                     .await;
@@ -4975,25 +4993,90 @@ mod imp {
         )
     }
 
+    fn ask_event(id: u64, req: &AskRequest) -> (&'static str, String) {
+        if let Some(options) = &req.options {
+            let choices = options
+                .iter()
+                .map(|s| sexp_quote(s))
+                .collect::<Vec<_>>()
+                .join(" ");
+            (
+                "question-request",
+                format!(
+                    " :request {id} :question {} :options ({choices})",
+                    sexp_quote(&req.input)
+                ),
+            )
+        } else {
+            (
+                "permission-request",
+                permission_request_fields(id, &req.tool, &req.input),
+            )
+        }
+    }
+
+    async fn handle_question_answer(
+        server: &Arc<Server>,
+        cmd: &Command,
+        out: &mpsc::Sender<String>,
+    ) -> anyhow::Result<()> {
+        let id = u64_arg(cmd, "request").context("missing question id")?;
+        let decision = match atom_arg(cmd, "decision").as_deref() {
+            Some("cancel") => UserDecision::Deny,
+            Some("answer") => UserDecision::Answer(
+                string_arg(cmd, "text")
+                    .filter(|s| !s.trim().is_empty())
+                    .context("empty answer")?,
+            ),
+            _ => anyhow::bail!("expected answer or cancel"),
+        };
+        let (req, last) = {
+            let mut state = server.mutable.lock().await;
+            anyhow::ensure!(
+                state
+                    .pending_permissions
+                    .get(&id)
+                    .is_some_and(|r| r.options.is_some()),
+                "unknown question"
+            );
+            remove_pending_permission(&mut state.pending_permissions, id)
+                .context("unknown question")?
+        };
+        let sent = req.reply.send(decision).is_ok();
+        if last {
+            dismiss_attention_marker(server).await;
+        }
+        server
+            .broadcast_event("question-answered", format!(" :request {id}"))
+            .await;
+        anyhow::ensure!(sent, "question expired");
+        send_ok(out, request_arg(cmd), String::new()).await;
+        Ok(())
+    }
+
     async fn permission_pump(server: Arc<Server>, mut ask_rx: AskReceiver) {
         while let Some(req) = ask_rx.recv().await {
-            let tool = req.tool.to_string();
-            let input = req.input.clone();
-
-            let request_id = {
+            let (event, fields) = {
                 let mut mutable = server.mutable.lock().await;
+                mutable
+                    .pending_permissions
+                    .retain(|_, r| !r.reply.is_closed());
                 let id = mutable.next_permission_id;
                 mutable.next_permission_id = mutable.next_permission_id.saturating_add(1);
+                let event = ask_event(id, &req);
                 mutable.pending_permissions.insert(id, req);
-                id
+                event
             };
-            mark_attention(&server, "for permission request").await;
-            server
-                .broadcast_event(
-                    "permission-request",
-                    permission_request_fields(request_id, &tool, &input),
-                )
-                .await;
+            mark_attention(
+                &server,
+                if event == "question-request" {
+                    "for user input"
+                } else {
+                    "for permission request"
+                },
+            )
+            .await;
+            server.broadcast_event(event, fields).await;
         }
     }
 
@@ -5163,7 +5246,7 @@ mod imp {
                 if !log.results.contains(result.id.as_str()) {
                     let rendered = render_tool_result_message(msg, server, 0).await;
                     log.add_result(result, &rendered.lines).await?;
-                    let exceptions = tool_exception_lines(msg, rendered.artifact);
+                    let exceptions = tool_exception_lines(session, msg, rendered.artifact);
                     if !exceptions.is_empty() {
                         log.exceptions.insert(result.id.to_string(), exceptions);
                     }
@@ -5274,13 +5357,14 @@ mod imp {
             .as_deref_mut()
             .unwrap_or(&mut offline_activity);
         activity.sync_session(session);
-        let mut turn = 1usize;
+        // The daemon counter restarts on resume. Use the same user index as live turns.
+        let mut turn = 0usize;
         for (message_index, msg) in session.messages.iter().enumerate() {
             if grouped_results.contains(&message_index) {
                 continue;
             }
             if msg.role == MessageRole::User {
-                turn += 1;
+                turn = message_index + 1;
             }
             if msg.role == MessageRole::Assistant {
                 let reasoning = msg
@@ -5304,7 +5388,15 @@ mod imp {
                     )
                     .await
                     {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            let key = format!("turn-{turn}");
+                            let log = &activity.groups[&key];
+                            let position = *activity_positions.entry(key).or_insert_with(|| {
+                                out.push(log.row());
+                                out.len() - 1
+                            });
+                            out[position] = log.row();
+                        }
                         Err(error) => {
                             tracing::warn!("failed to restore reasoning activity: {error}");
                         }
@@ -5330,15 +5422,7 @@ mod imp {
                 .await
                 {
                     Ok(true) => continue,
-                    Ok(false) => {
-                        // No call to render a row for, but this message may still
-                        // carry reasoning: its activity log needs a way in.
-                        if let Some(key) = activity.group_for_message(message_index)
-                            && let Some(row) = activity.groups.get(&key).map(ActivityLog::row)
-                        {
-                            out.push(row);
-                        }
-                    }
+                    Ok(false) => {}
                     Err(error) => {
                         tracing::warn!("failed to render compact activity: {error}");
                         out.push(WireLine::new(
@@ -5547,10 +5631,15 @@ mod imp {
         let session = server.session.lock().await;
         let mut activity = server.activity.lock().await;
         activity.sync_session(&session);
+        let prompt = session
+            .messages
+            .iter()
+            .rposition(|msg| msg.role == MessageRole::User)
+            .map_or(turn as usize, |index| index + 1);
         drop(session);
         // One log per turn: its calls and its reasoning belong in the same list,
         // and the row the user opens is the turn's, not a segment's.
-        let key = format!("turn-{turn}");
+        let key = format!("turn-{prompt}");
         let first = !activity.groups.contains_key(&key);
         if first {
             activity.groups.insert(
@@ -5701,7 +5790,7 @@ mod imp {
                 },
             );
         }
-        let id = format!("thinking-{turn}-{segment}");
+        let id = format!("thinking-{message_index}-{segment}");
         let log = activity.groups.get_mut(&key).expect("group just ensured");
         match log.thinking.iter_mut().find(|entry| entry.id == id) {
             Some(entry) => {
@@ -5853,18 +5942,21 @@ mod imp {
         let rendered = render_tool_result_message(msg, Some(server), turn).await;
         let _render_guard = server.tool_render_lock.lock().await;
         let mut compact = false;
+        let mut exceptions = Vec::new();
         if let Some(result) = msg.tool_result.as_ref() {
             let session = server.session.lock().await;
             let mut activity = server.activity.lock().await;
             activity.sync_session(&session);
+            exceptions = tool_exception_lines(&session, msg, rendered.artifact.clone());
             drop(session);
             if let Some(key) = activity.calls.get(result.id.as_str()).cloned()
                 && let Some(log) = activity.groups.get_mut(&key)
             {
                 log.add_result(result, &rendered.lines).await?;
-                let exceptions = tool_exception_lines(msg, rendered.artifact.clone());
+
                 if !exceptions.is_empty() {
-                    log.exceptions.insert(result.id.to_string(), exceptions);
+                    log.exceptions
+                        .insert(result.id.to_string(), exceptions.clone());
                 }
                 if log.pending.is_empty() {
                     activity.pending_groups.remove(&key);
@@ -5895,7 +5987,7 @@ mod imp {
             false
         };
         let lines = if compact {
-            tool_exception_lines(msg, rendered.artifact.clone())
+            exceptions
         } else if grouped {
             rendered
                 .lines
@@ -5931,12 +6023,51 @@ mod imp {
     }
 
     fn tool_exception_lines(
+        session: &Session,
         msg: &crate::session::SessionMessage,
         artifact: Option<ArtifactInfo>,
     ) -> Vec<WireLine> {
         let Some(result) = msg.tool_result.as_ref() else {
             return Vec::new();
         };
+        if result.name == "request_user_input"
+            && let Some(question) = session
+                .messages
+                .iter()
+                .rev()
+                .filter_map(|m| m.tool_call.as_ref())
+                .find(|c| c.id == result.id)
+                .and_then(|c| c.arguments.get("question")?.as_str())
+        {
+            let answer = match result.status {
+                Some(crate::session::ToolResultStatus::Interrupted) => "Interrupted",
+                Some(crate::session::ToolResultStatus::Failed)
+                    if msg.content.contains("cancelled") =>
+                {
+                    "Cancelled"
+                }
+                Some(crate::session::ToolResultStatus::Failed) => {
+                    return vec![WireLine::new(
+                        format!("✗ {}", sanitize_output(&msg.content)),
+                        "zs-error",
+                    )];
+                }
+                _ => msg
+                    .content
+                    .strip_prefix("request_user_input:\n")
+                    .unwrap_or(&msg.content),
+            };
+            let mut rows = vec![WireLine::new(
+                format!("?  {}", sanitize_output(question)),
+                "zs-tool",
+            )];
+            rows.extend(
+                answer
+                    .lines()
+                    .map(|line| WireLine::new(format!("↳  {}", sanitize_output(line)), "zs-muted")),
+            );
+            return rows;
+        }
         let label = match result.status {
             Some(crate::session::ToolResultStatus::Failed) => "failed",
             Some(crate::session::ToolResultStatus::Interrupted) => "interrupted",
@@ -8437,7 +8568,7 @@ mod imp {
                 .await
                 .add_message_with_reasoning_and_usage(
                     MessageRole::Assistant,
-                    "answer",
+                    "",
                     vec![crate::session::ProviderReasoning {
                         id: String::new(),
                         content: vec![crate::session::ProviderReasoningContent::Summary(
@@ -9539,6 +9670,7 @@ mod imp {
                 pending.insert(
                     request,
                     AskRequest {
+                        options: None,
                         tool: CompactString::new("bash"),
                         input: "pwd".to_string(),
                         reply,
@@ -10229,6 +10361,50 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn question_replay_and_answer_are_not_permission_decisions() {
+            let (server, registration, _listener) = test_server(Arc::default());
+            let (out, mut rx) = mpsc::channel(16);
+            for id in 1..=2 {
+                let (reply, received) = tokio::sync::oneshot::channel();
+                server.mutable.lock().await.pending_permissions.insert(
+                    id,
+                    AskRequest {
+                        options: Some(vec!["a | b".into()]),
+                        tool: "request_user_input".into(),
+                        input: "Which?".into(),
+                        reply,
+                    },
+                );
+                let (_, fields) =
+                    ask_event(id, &server.mutable.lock().await.pending_permissions[&id]);
+                assert!(fields.contains(":options (\"a | b\")"));
+                let bad = parse_command(&format!(
+                    "(permission-answer :request {id} :decision allow-always)"
+                ))
+                .unwrap();
+                assert!(handle_permission_answer(&server, &bad, &out).await.is_err());
+                let decision = if id == 1 {
+                    "answer :text \"custom\""
+                } else {
+                    "cancel"
+                };
+                let cmd = parse_command(&format!(
+                    "(question-answer :request {id} :decision {decision})"
+                ))
+                .unwrap();
+                handle_question_answer(&server, &cmd, &out).await.unwrap();
+                assert!(rx.recv().await.is_some());
+                assert!(handle_question_answer(&server, &cmd, &out).await.is_err());
+                match received.await.unwrap() {
+                    UserDecision::Answer(text) => assert_eq!((id, text.as_str()), (1, "custom")),
+                    UserDecision::Deny => assert_eq!(id, 2),
+                    _ => panic!("permission decision"),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
         async fn attaching_replays_pending_permissions_only_to_attaching_client() {
             let (server, registration, listener) = test_server(Arc::default());
             drop(listener);
@@ -10240,6 +10416,7 @@ mod imp {
                 server.mutable.lock().await.pending_permissions.insert(
                     id,
                     AskRequest {
+                        options: None,
                         tool: "bash".into(),
                         input: "echo \"permission\"".into(),
                         reply,
@@ -10477,6 +10654,7 @@ mod imp {
             server.mutable.lock().await.pending_permissions.insert(
                 1,
                 AskRequest {
+                    options: None,
                     tool: "bash".into(),
                     input: "command".into(),
                     reply,

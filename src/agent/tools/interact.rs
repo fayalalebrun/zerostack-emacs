@@ -179,22 +179,18 @@ impl Tool for RequestUserInputTool {
                 "no interactive user is available to answer".to_string(),
             ));
         };
-        let mut prompt = args.question.trim().to_string();
+        let prompt = args.question.trim().to_string();
         let options: Vec<String> = args
             .options
             .iter()
             .map(|option| option.trim().to_string())
             .filter(|option| !option.is_empty())
             .collect();
-        if !options.is_empty() {
-            prompt.push_str(" [options: ");
-            prompt.push_str(&options.join(" | "));
-            prompt.push(']');
-        }
         let (reply, answer) = tokio::sync::oneshot::channel();
         tx.send(AskRequest {
             tool: CompactString::from("request_user_input"),
             input: prompt,
+            options: Some(options),
             reply,
         })
         .await
