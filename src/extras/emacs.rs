@@ -38,8 +38,9 @@ mod imp {
     const DEFAULT_COLS: usize = 100;
     const EVENT_BUFFER: usize = 512;
     const ARTIFACT_PREVIEW_CHARS: usize = 240;
-    /// Thinking rows live outside the message sequence, so their synthetic index
-    /// starts above any real message index a session will reach.
+    /// How often a streaming reasoning segment refreshes its activity entry.
+    const THINKING_RECORD_INTERVAL: Duration = Duration::from_millis(400);
+
     const THINKING_ROW_INDEX_BASE: usize = 1_000_000;
     const STREAM_RENDER_INTERVAL: Duration = Duration::from_millis(33);
     const SUBAGENT_FINALIZE_PROMPT: &str = "The soft deadline has been reached. Stop all new work now. Use this one tool-free final turn only to summarize the work already completed, what was verified, and what remains. Do not start additional tasks or broad investigations.";
@@ -3926,6 +3927,10 @@ mod imp {
         let mut stream_render = StreamRenderState::new(Instant::now());
         let mut reasoning_buf = String::new();
         let mut reasoning_segment = 0usize;
+        /// When the current segment last wrote its entry to the activity log.
+        /// Reasoning can stream for a long time, so the log gets an entry at once
+        /// and then at this cadence instead of only when the segment ends.
+        let mut thinking_recorded_at: Option<Instant> = None;
         let mut awaiting_compaction_relief = false;
         let mut continued_after_auto_compact = false;
 
@@ -3997,8 +4002,17 @@ mod imp {
                             None
                         }
                     };
-                    // Streaming touches memory only: the row's size comes from the
-                    // group, and the log gets one record when the segment ends.
+                    // The log gets its entry as soon as the model starts thinking,
+                    // so the activity view is not empty while reasoning streams. It
+                    // then stays current on a cadence instead of writing one record
+                    // per chunk.
+                    let record_now = match thinking_recorded_at {
+                        None => true,
+                        Some(at) => at.elapsed() >= THINKING_RECORD_INTERVAL,
+                    };
+                    if record_now {
+                        thinking_recorded_at = Some(Instant::now());
+                    }
                     {
                         // Sync first: a group created before the session identity is
                         // recorded is wiped by the next sync, as if it belonged to
@@ -4019,7 +4033,7 @@ mod imp {
                             assistant_index,
                             reasoning_segment,
                             reasoning_buf.len(),
-                            None,
+                            if record_now { artifact.clone() } else { None },
                         )
                         .await
                         {
@@ -4121,7 +4135,11 @@ mod imp {
                     // A later model call may emit a new reasoning stream after this
                     // tool result. Keep its text and artifact separate so the new
                     // trace neither repeats nor overwrites the previous trace.
-                    advance_reasoning_render_segment(&mut reasoning_buf, &mut reasoning_segment);
+                    advance_reasoning_render_segment(
+                        &mut reasoning_buf,
+                        &mut reasoning_segment,
+                        &mut thinking_recorded_at,
+                    );
                     let _render_guard = server.tool_render_lock.lock().await;
                     let summary = format_tool_call_summary(&name, &args);
                     let message_index;
@@ -4323,6 +4341,7 @@ mod imp {
                         advance_reasoning_render_segment(
                             &mut reasoning_buf,
                             &mut reasoning_segment,
+                            &mut thinking_recorded_at,
                         );
                         server
                             .append_lines(
@@ -4466,6 +4485,7 @@ mod imp {
                                 advance_reasoning_render_segment(
                                     &mut reasoning_buf,
                                     &mut reasoning_segment,
+                                    &mut thinking_recorded_at,
                                 );
                                 let history = {
                                     let session = server.session.lock().await;
@@ -4645,6 +4665,7 @@ mod imp {
                         advance_reasoning_render_segment(
                             &mut reasoning_buf,
                             &mut reasoning_segment,
+                            &mut thinking_recorded_at,
                         );
                         let history = {
                             let session = server.session.lock().await;
@@ -4703,6 +4724,7 @@ mod imp {
                                 advance_reasoning_render_segment(
                                     &mut reasoning_buf,
                                     &mut reasoning_segment,
+                                    &mut thinking_recorded_at,
                                 );
                                 let history = {
                                     let session = server.session.lock().await;
@@ -5639,39 +5661,11 @@ mod imp {
             .await;
     }
 
-    /// One row per reasoning segment, so a later model call after a tool result
-    /// gets its own row instead of rewriting the earlier trace.
-    fn thinking_row_index(turn: u64, segment: usize) -> usize {
-        THINKING_ROW_INDEX_BASE + (turn as usize) * 1_000 + segment
-    }
-
-    fn thinking_row(artifact: &ArtifactInfo, buf: &str, index: usize) -> WireLine {
-        let preview = preview_text(buf.trim());
-        let preview = preview.trim();
-        let text = format!(
-            "\u{25c7} thinking \u{b7} {} \u{b7} {}",
-            format_bytes(artifact.bytes),
-            preview
-        );
-        let mut row = WireLine::with_artifact(text, "zs-muted", artifact.clone());
-        // Both fields are needed: the protocol carries the index only for lines
-        // that also name a role, and the receiver keys activity rows by index.
-        row.message_index = Some(index);
-        row.role = Some(MessageRole::ToolCall);
-        row
-    }
-
-    /// Record one reasoning segment inside the activity log of a message.
-    ///
-    /// The record carries the path of the reasoning text, so the activity buffer
-    /// can render a `thinking (N KB)` entry that opens it. Appending with the same
-    /// id replaces the entry in place, which keeps a streaming segment to one row.
     /// Track one reasoning segment in the activity log of a turn or message.
     ///
-    /// Streaming updates only touch memory: the row reads its size from here, so
-    /// it grows without writing a record per chunk. `artifact` is `Some` when the
-    /// segment ended and the reasoning text is final, which is the moment the log
-    /// gets its `thinking (N KB)` entry.
+    /// `artifact` is `Some` when the log should (re)write this segment's entry,
+    /// which happens when thinking starts, on a cadence while it streams, and once
+    /// more when the segment ends. `None` only updates the row's size in memory.
     async fn attach_thinking_record(
         server: &Arc<Server>,
         activity: &mut ActivityState,
@@ -7417,8 +7411,13 @@ mod imp {
         format!("thinking-{segment}.txt")
     }
 
-    fn advance_reasoning_render_segment(reasoning_buf: &mut String, reasoning_segment: &mut usize) {
+    fn advance_reasoning_render_segment(
+        reasoning_buf: &mut String,
+        reasoning_segment: &mut usize,
+        thinking_recorded_at: &mut Option<Instant>,
+    ) {
         reasoning_buf.clear();
+        *thinking_recorded_at = None;
         *reasoning_segment = reasoning_segment.saturating_add(1);
     }
 
@@ -9125,9 +9124,17 @@ mod imp {
         fn tool_calls_start_a_fresh_reasoning_segment() {
             let mut reasoning_buf = "prior trace".to_string();
             let mut reasoning_segment = 0;
-            advance_reasoning_render_segment(&mut reasoning_buf, &mut reasoning_segment);
+            let mut recorded_at = Some(Instant::now());
+            advance_reasoning_render_segment(
+                &mut reasoning_buf,
+                &mut reasoning_segment,
+                &mut recorded_at,
+            );
             assert!(reasoning_buf.is_empty());
             assert_eq!(reasoning_segment, 1);
+            // The next segment records its entry at once instead of waiting for
+            // the cadence to elapse.
+            assert!(recorded_at.is_none());
             // The new segment writes its own text file, so the previous trace is
             // neither repeated nor overwritten.
             assert_ne!(
