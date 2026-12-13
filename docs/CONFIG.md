@@ -1119,3 +1119,32 @@ The `/advisor` slash command provides runtime control:
 /advisor max-uses <n>       Set max advisor calls per request (0 = unlimited)
 /advisor context-limit <n>  Set max kilobytes of conversation context
 ```
+
+## Persistent mode
+
+Persistent mode gives the agent a time budget for long, self-directed work. It is
+opt-in, and it only takes effect on a model that advertises the `persistent`
+reasoning effort in the model catalog. On any other model zerostack refuses to
+install it and prints the reason, so the prompt never promises a budget the
+backend ignores. Check with `--print-config`: `gpt-6.3-astra` advertises the
+effort; the models served to most accounts today do not.
+
+```toml
+persistent-mode = true
+
+[persistent]
+budget-seconds = 1800    # default
+refresh-seconds = 300    # default, clamped to 30..=budget
+```
+
+| Key | Meaning |
+|---|---|
+| `persistent-mode` | Turn the mode on. Default `false` |
+| `persistent.budget-seconds` | Total time for the session's work. Minimum `60` |
+| `persistent.refresh-seconds` | How often the model re-states plan and progress. Clamped to `30..=budget-seconds` |
+
+When the mode is active the system prompt gains a `<persistent_mode>` section
+with the total budget, the remaining seconds, the deadline as Unix seconds, the
+refresh cadence, the instruction to keep the todo list current so a dropped turn
+can resume, the `sleep` tool, and the instruction to stop starting new work near
+the deadline.

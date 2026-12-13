@@ -48,6 +48,12 @@ pub struct Config {
         rename = "use-live-model-catalog"
     )]
     pub use_live_model_catalog: Option<bool>,
+    /// Persistent mode: a time budget for long, self-directed work. Only takes
+    /// effect when the model advertises the `persistent` reasoning effort.
+    #[serde(skip_serializing_if = "Option::is_none", rename = "persistent-mode")]
+    pub persistent_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent: Option<crate::agent::persistent::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reserve_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

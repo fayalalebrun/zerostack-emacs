@@ -392,6 +392,15 @@ async fn main() -> anyhow::Result<()> {
     // Model-declared limits: bound tool output the way the provider's catalog
     // says this model is billed, and remember its media capability.
     crate::agent::model_caps::install_model_policy(&model);
+    // Persistent mode is opt-in and refuses to install on a model that does not
+    // advertise the effort, so the prompt never promises a budget the backend
+    // ignores.
+    if cfg.persistent_mode.unwrap_or(false) {
+        let settings = cfg.persistent.clone().unwrap_or_default();
+        if let Err(reason) = crate::agent::persistent::install(&model, true, &settings) {
+            eprintln!("persistent mode: {reason}");
+        }
+    }
     // Resolve input/output token costs from quick models or defaults
     let qm_map = config::quick_models_map(&cfg);
     if let Some(qm) = cli.resolve_quick_model(&cfg) {
