@@ -1,8 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use compact_str::CompactString;
-use uuid::Uuid;
-
 use crate::session::SessionAttachment;
 
 /// Maximum file size for media attachments: 20 MB.
@@ -112,8 +109,18 @@ pub fn persist_bytes(
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or("media");
-    let stored_name = format!("{}.{}", Uuid::new_v4(), extension);
-    std::fs::write(dir.join(&stored_name), data)?;
+    // Name the file after its contents: the same bytes attached twice cost one
+    // stored copy, and a duplicate stays visible as a duplicate.
+    let stored_name = format!(
+        "{}-{:x}.{}",
+        crate::agent::tools::crc::crc32_hex(data),
+        data.len(),
+        extension
+    );
+    let stored_path = dir.join(&stored_name);
+    if !stored_path.exists() {
+        std::fs::write(&stored_path, data)?;
+    }
     Ok(SessionAttachment::new(
         filename,
         stored_name,
@@ -234,4 +241,69 @@ pub fn load_attachment(path: &Path) -> std::io::Result<MediaAttachment> {
     } else {
         MediaAttachment::Document { path, data, mime }
     })
+}
+
+/// Whether the active model accepts this attachment's modality.
+///
+/// A model the catalog does not describe accepts everything: the catalog is
+/// optional, and an unknown model is not a text-only model.
+pub fn model_accepts(model: &str, attachment: &SessionAttachment) -> bool {
+    use crate::session::AttachmentKind;
+    match attachment.kind {
+        AttachmentKind::Audio => crate::agent::model_caps::audio_support(model).unwrap_or(true),
+        AttachmentKind::Image => crate::agent::model_caps::image_support(model).unwrap_or(true),
+        AttachmentKind::Document | AttachmentKind::Other => true,
+    }
+}
+
+/// Split freshly loaded media into what the model can accept and what it cannot.
+///
+/// Returns the accepted media and one warning per refused item. The warnings are
+/// for the user: silent dropping would look like a model that ignored them.
+pub fn filter_for_model(
+    model: &str,
+    media: Vec<MediaAttachment>,
+) -> (Vec<MediaAttachment>, Vec<String>) {
+    let mut accepted = Vec::with_capacity(media.len());
+    let mut warnings = Vec::new();
+    for attachment in media {
+        let kind = match &attachment {
+            MediaAttachment::Image { .. } => crate::session::AttachmentKind::Image,
+            MediaAttachment::Audio { .. } => crate::session::AttachmentKind::Audio,
+            MediaAttachment::Document { .. } => crate::session::AttachmentKind::Document,
+        };
+        let supported = match kind {
+            crate::session::AttachmentKind::Audio => {
+                crate::agent::model_caps::audio_support(model).unwrap_or(true)
+            }
+            crate::session::AttachmentKind::Image => {
+                crate::agent::model_caps::image_support(model).unwrap_or(true)
+            }
+            crate::session::AttachmentKind::Document | crate::session::AttachmentKind::Other => {
+                true
+            }
+        };
+        if supported {
+            accepted.push(attachment);
+        } else {
+            let name = match &attachment {
+                MediaAttachment::Image { path, .. }
+                | MediaAttachment::Audio { path, .. }
+                | MediaAttachment::Document { path, .. } => path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("attachment")
+                    .to_string(),
+            };
+            let modality = match kind {
+                crate::session::AttachmentKind::Audio => "audio",
+                _ => "images",
+            };
+            warnings.push(format!(
+                "{} does not accept {modality} input; dropped {name}",
+                model
+            ));
+        }
+    }
+    (accepted, warnings)
 }

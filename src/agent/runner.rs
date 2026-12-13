@@ -467,6 +467,15 @@ fn convert_history_inner(session: &Session) -> Vec<Message> {
             MessageRole::User => {
                 #[cfg(feature = "multimodal")]
                 for attachment in &msg.attachments {
+                    // Gated per turn, not at attach time: the model may have
+                    // changed since the media was added to the session.
+                    if !crate::extras::multimodal::model_accepts(&session.model, attachment) {
+                        messages.push(Message::user(format!(
+                            "[{} omitted: {} does not accept this input]",
+                            attachment.filename, session.model
+                        )));
+                        continue;
+                    }
                     match crate::extras::multimodal::load_persisted_attachment(
                         &session.id,
                         attachment,
@@ -548,8 +557,13 @@ fn convert_history_inner(session: &Session) -> Vec<Message> {
                 if let Some(result) = msg.tool_result.as_ref()
                     && let Some((replayed_id, call_id)) =
                         replayed_tool_call_ids.remove(result.id.as_str())
-                    && let Some(replayed) =
-                        tool_result_messages(msg, &session.id, &replayed_id, call_id.as_deref())
+                    && let Some(replayed) = tool_result_messages(
+                        msg,
+                        &session.id,
+                        &session.model,
+                        &replayed_id,
+                        call_id.as_deref(),
+                    )
                 {
                     messages.extend(replayed);
                 }
@@ -603,6 +617,7 @@ fn tool_call_message(
 fn tool_result_messages(
     msg: &SessionMessage,
     session_id: &str,
+    model: &str,
     id: &str,
     call_id: Option<&str>,
 ) -> Option<Vec<Message>> {
@@ -613,6 +628,15 @@ fn tool_result_messages(
     let mut images = Vec::new();
     #[cfg(feature = "multimodal")]
     for attachment in &result.attachments {
+        // A tool result can carry media the active model does not accept, for
+        // example when the model was switched after the call.
+        if !crate::extras::multimodal::model_accepts(model, attachment) {
+            output.push_str(&format!(
+                "\n[{} omitted: {} does not accept this input]",
+                attachment.filename, model
+            ));
+            continue;
+        }
         match crate::extras::multimodal::load_persisted_attachment(session_id, attachment) {
             Ok(crate::extras::multimodal::MediaAttachment::Image { data, mime, .. }) => {
                 let UserContent::Image(image) = UserContent::image_base64(

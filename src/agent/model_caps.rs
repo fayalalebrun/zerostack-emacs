@@ -191,6 +191,21 @@ pub fn accepts_image(slug: &str) -> bool {
     lookup(slug).is_some_and(ModelCapabilities::accepts_image)
 }
 
+/// Three-state modality answer: `None` when the catalog says nothing about the
+/// model.
+///
+/// Callers that gate user data must use this instead of [`accepts_audio`]: a
+/// model absent from an optional catalog is unknown, not text-only, so dropping
+/// the user's attachment on that guess would lose work.
+pub fn audio_support(slug: &str) -> Option<bool> {
+    lookup(slug).map(ModelCapabilities::accepts_audio)
+}
+
+/// Three-state image answer. See [`audio_support`].
+pub fn image_support(slug: &str) -> Option<bool> {
+    lookup(slug).map(ModelCapabilities::accepts_image)
+}
+
 /// Whether `slug` advertises the `persistent` reasoning effort.
 pub fn supports_persistent(slug: &str) -> bool {
     lookup(slug).is_some_and(ModelCapabilities::supports_persistent)

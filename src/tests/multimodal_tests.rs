@@ -335,3 +335,82 @@ fn persisted_attachment_rejects_path_traversal() {
     let error = load_persisted_attachment("session-1", &attachment).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[cfg(feature = "multimodal")]
+mod modality_gate {
+    use crate::extras::multimodal::{MediaAttachment, filter_for_model, model_accepts};
+    use crate::session::{AttachmentKind, SessionAttachment};
+
+    fn audio_attachment() -> SessionAttachment {
+        SessionAttachment::new("note.wav", "note.wav", "audio/wav", &[0u8; 128], None)
+    }
+
+    fn image_attachment() -> SessionAttachment {
+        SessionAttachment::new(
+            "shot.png",
+            "shot.png",
+            "image/png",
+            &[1u8; 64],
+            Some((8, 8)),
+        )
+    }
+
+    fn media(name: &str) -> MediaAttachment {
+        MediaAttachment::Audio {
+            path: std::path::PathBuf::from(name),
+            data: vec![0, 1, 2],
+            mime: "audio/wav".to_string(),
+        }
+    }
+
+    #[test]
+    fn audio_kind_and_estimates_are_recorded() {
+        let attachment = audio_attachment();
+        assert_eq!(attachment.kind, AttachmentKind::Audio);
+        assert!(attachment.token_estimate > 0);
+        assert_eq!(image_attachment().kind, AttachmentKind::Image);
+    }
+
+    #[test]
+    fn a_model_without_audio_refuses_audio_but_keeps_images() {
+        // The catalog is authoritative when it knows the model.
+        let audio = audio_attachment();
+        let image = image_attachment();
+        let accepts_audio = model_accepts("gpt-6.2-astra", &audio);
+        let accepts_image = model_accepts("gpt-6.2-astra", &image);
+        assert!(accepts_image, "the astra models accept images");
+        assert!(!accepts_audio, "the astra models are text and image only");
+    }
+
+    #[test]
+    fn an_unknown_model_is_not_treated_as_text_only() {
+        // An absent catalog entry is ignorance, not a refusal: dropping user
+        // media on a guess would lose work.
+        assert!(model_accepts(
+            "some-model-not-in-any-catalog",
+            &audio_attachment()
+        ));
+        assert!(model_accepts(
+            "some-model-not-in-any-catalog",
+            &image_attachment()
+        ));
+    }
+
+    #[test]
+    fn filtering_reports_every_refused_item_and_keeps_the_rest() {
+        let refused = vec![media("a.wav"), media("b.wav")];
+        let (kept, warnings) = filter_for_model("gpt-6.2-astra", refused);
+        assert!(kept.is_empty());
+        assert_eq!(warnings.len(), 2);
+        assert!(
+            warnings[0].contains("does not accept audio input"),
+            "{warnings:?}"
+        );
+        assert!(warnings[0].contains("a.wav"), "{warnings:?}");
+
+        let (kept, warnings) =
+            filter_for_model("some-model-not-in-any-catalog", vec![media("c.wav")]);
+        assert_eq!(kept.len(), 1);
+        assert!(warnings.is_empty());
+    }
+}

@@ -439,13 +439,30 @@ async fn start_main_run(
     )
     .await;
     let history = crate::agent::runner::convert_history(session);
+    // Media the model cannot accept is refused before it is sent; the notices
+    // become transcript entries, because a silent drop reads as the model
+    // ignoring the attachment.
+    #[cfg(feature = "multimodal")]
+    let mut attachments_refused: Vec<String> = Vec::new();
     #[cfg(feature = "multimodal")]
     let (history, media) = {
-        let media = session.drain_media();
+        // Refuse media the model cannot accept before it is sent, and say so:
+        // a silent drop reads as the model ignoring the attachment.
+        let drained = session.drain_media();
+        let (media, mut refused) =
+            crate::extras::multimodal::filter_for_model(&session.model, drained);
+        for warning in refused.drain(..) {
+            tracing::warn!("{warning}");
+            attachments_refused.push(warning);
+        }
         let mut history = history;
         history.extend(crate::agent::runner::media_to_messages(&media));
         (history, media)
     };
+    #[cfg(feature = "multimodal")]
+    for warning in attachments_refused {
+        session.add_message(crate::session::MessageRole::System, &warning);
+    }
     let runner = agent
         .as_ref()
         .unwrap()

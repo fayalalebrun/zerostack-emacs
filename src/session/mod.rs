@@ -1418,7 +1418,49 @@ impl Session {
         block.trim_end().to_string()
     }
 
+    /// State in the summary which media the compaction removed.
+    ///
+    /// Audio and images cannot be summarized: the text around them survives in
+    /// the summary, the bytes do not. Saying so stops the model from assuming it
+    /// still has, or never had, the recording.
+    fn with_dropped_media_note(&self, mut summary: String, first_kept_index: usize) -> String {
+        let mut audio = 0usize;
+        let mut images = 0usize;
+        let mut audio_ms = 0u64;
+        for message in self.messages.iter().take(first_kept_index) {
+            for attachment in &message.attachments {
+                match attachment.kind {
+                    AttachmentKind::Audio => {
+                        audio += 1;
+                        audio_ms = audio_ms.saturating_add(attachment.duration_ms.unwrap_or(0));
+                    }
+                    AttachmentKind::Image => images += 1,
+                    AttachmentKind::Document | AttachmentKind::Other => {}
+                }
+            }
+        }
+        if audio == 0 && images == 0 {
+            return summary;
+        }
+        summary.push_str("\n\n## Media removed by compaction\n");
+        if audio > 0 {
+            let seconds = audio_ms / 1000;
+            summary.push_str(&format!("{audio} audio attachment(s) removed"));
+            if seconds > 0 {
+                summary.push_str(&format!(", {seconds} s of audio in total"));
+            }
+            summary.push_str(
+                ". The recording is gone; ask the user to attach it again if it is needed.\n",
+            );
+        }
+        if images > 0 {
+            summary.push_str(&format!("{images} image attachment(s) removed.\n"));
+        }
+        summary
+    }
+
     pub fn compress(&mut self, summary: String, first_kept_index: usize, token_savings: u64) {
+        let summary = self.with_dropped_media_note(summary, first_kept_index);
         let summarized_count = first_kept_index;
         let summary_tokens = Self::estimate_tokens(&summary);
 
