@@ -414,3 +414,151 @@ mod modality_gate {
         assert!(warnings.is_empty());
     }
 }
+
+#[cfg(feature = "multimodal")]
+#[cfg(feature = "multimodal")]
+mod audio_delivery {
+    use crate::extras::multimodal::{
+        audio_mime_from_magic, clear_pending_media, remember_pending_media, take_pending_media_for,
+    };
+    use crate::session::{AttachmentKind, MessageRole, Session};
+
+    /// The pending-media list is process-wide, so these tests serialize.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        clear_pending_media();
+        guard
+    }
+
+    fn wav_bytes(seconds: u32) -> Vec<u8> {
+        // 44-byte canonical WAV header, mono 8 kHz 16-bit.
+        let data_len = 8_000 * 2 * seconds;
+        let mut header = Vec::new();
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&(36 + data_len).to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&8_000u32.to_le_bytes());
+        header.extend_from_slice(&16_000u32.to_le_bytes());
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&16u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&data_len.to_le_bytes());
+        header.extend(std::iter::repeat_n(0u8, data_len as usize));
+        header
+    }
+
+    /// A unique WAV path per test, so parallel tests never share a file.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("zerostack-audio-{name}-{}.wav", std::process::id()));
+        std::fs::write(&path, wav_bytes(1)).expect("write wav");
+        path
+    }
+
+    #[test]
+    fn audio_is_detected_by_signature_not_only_by_name() {
+        assert_eq!(
+            audio_mime_from_magic(b"RIFF\x00\x00\x00\x00WAVEfmt "),
+            Some("audio/wav")
+        );
+        assert_eq!(audio_mime_from_magic(b"ID3\x04\x00"), Some("audio/mpeg"));
+        assert_eq!(audio_mime_from_magic(b"OggS\x00\x02"), Some("audio/ogg"));
+        assert_eq!(
+            audio_mime_from_magic(b"fLaC\x00\x00\x00\x22"),
+            Some("audio/flac")
+        );
+        assert_eq!(
+            audio_mime_from_magic(b"\x00\x00\x00\x20ftypM4A "),
+            Some("audio/mp4")
+        );
+        // Arbitrary binary must stay binary, so the reader still reports a
+        // UTF-8 error instead of inventing an audio attachment.
+        assert_eq!(audio_mime_from_magic(&[0xff, 0xfe, 0xfd]), None);
+        assert_eq!(audio_mime_from_magic(b"hello world\n"), None);
+    }
+
+    #[test]
+    fn pending_media_is_taken_once_and_only_when_the_output_names_it() {
+        let _guard = lock();
+        let path = scratch("pending");
+        remember_pending_media(&path, "audio/wav");
+        assert!(
+            take_pending_media_for("Read audio: /nonexistent/other.wav (audio/wav, 10 bytes)")
+                .is_empty(),
+            "an unrelated result must not take the entry"
+        );
+
+        let described = format!("Read audio: {} (audio/wav, 16044 bytes)", path.display());
+        let taken = take_pending_media_for(&described);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].mime, "audio/wav");
+        assert!(
+            take_pending_media_for(&described).is_empty(),
+            "an entry is consumed once, so a repeated read cannot attach twice"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_read_recording_becomes_an_audio_attachment_on_the_tool_result() {
+        let _guard = lock();
+        let path = scratch("attach");
+        remember_pending_media(&path, "audio/wav");
+        let mut session = Session::new("openai", "gpt-6.3-astra", 128_000);
+        let described = format!("Read audio: {} (audio/wav, 16044 bytes)", path.display());
+        session.add_tool_result_structured("read", &described, "call-1", None);
+
+        let record = session
+            .messages
+            .last()
+            .and_then(|message| message.tool_result.as_ref())
+            .expect("tool result was recorded");
+        assert_eq!(record.attachments.len(), 1, "the recording is attached");
+        let attachment = &record.attachments[0];
+        assert_eq!(attachment.kind, AttachmentKind::Audio);
+        assert!(
+            attachment.token_estimate > 0,
+            "audio is billed by duration, so the cost must be recorded"
+        );
+        assert_eq!(attachment.duration_ms, Some(1_000));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_text_read_attaches_nothing() {
+        let _guard = lock();
+        let mut session = Session::new("openai", "gpt-6.3-astra", 128_000);
+        session.add_tool_result_structured("read", "File: a.rs\n\nfn main() {}", "call-2", None);
+        let record = session
+            .messages
+            .last()
+            .and_then(|message| message.tool_result.as_ref())
+            .expect("tool result was recorded");
+        assert!(record.attachments.is_empty());
+    }
+
+    #[test]
+    fn compaction_says_the_recording_is_gone() {
+        let _guard = lock();
+        let path = scratch("compact");
+        remember_pending_media(&path, "audio/wav");
+        let mut session = Session::new("openai", "gpt-6.3-astra", 128_000);
+        let described = format!("Read audio: {} (audio/wav, 16044 bytes)", path.display());
+        session.add_tool_result_structured("read", &described, "call-3", None);
+        // Media is dropped with the messages that carried it, so the note must
+        // appear in the summary the next turn reads.
+        session.compress("summary".to_string(), 1, 100);
+        let (summary, _) = session.compacted_context();
+        let summary = summary.expect("summary");
+        assert!(
+            summary.contains("audio attachment"),
+            "the model must be told the recording is gone: {summary}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+}

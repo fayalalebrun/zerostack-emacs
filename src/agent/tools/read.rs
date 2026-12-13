@@ -135,8 +135,35 @@ impl Tool for ReadTool {
                 || (signature.len() >= 12
                     && &signature[..4] == b"RIFF"
                     && &signature[8..12] == b"WEBP");
-            let image_path = crate::extras::multimodal::detect_media(std::path::Path::new(&path))
-                .is_some_and(|mime| mime.starts_with("image/"));
+            let detected_mime =
+                crate::extras::multimodal::detect_media(std::path::Path::new(&path));
+            let image_path = detected_mime.is_some_and(|mime| mime.starts_with("image/"));
+            // Audio is detected by extension or by signature: it cannot ride the
+            // tool result, so it is registered for the session to attach and the
+            // tool returns a description instead of binary garbage.
+            let audio_mime = crate::extras::multimodal::audio_mime_from_magic(&signature)
+                .or_else(|| detected_mime.filter(|mime| mime.starts_with("audio/")));
+            if let Some(mime) = audio_mime {
+                if file_size > crate::extras::multimodal::MAX_MEDIA_BYTES {
+                    return Err(ToolError::Msg(format!(
+                        "Audio file too large ({file_size} bytes). Maximum is {} bytes.",
+                        crate::extras::multimodal::MAX_MEDIA_BYTES
+                    )));
+                }
+                crate::extras::multimodal::remember_pending_media(
+                    std::path::Path::new(&path),
+                    mime,
+                );
+                let description = format!(
+                    "Read audio: {} ({mime}, {file_size} bytes). The recording is attached; the transcript is not available.",
+                    path
+                );
+                let description = match coaching {
+                    Some(msg) => format!("{msg}\n\n{description}"),
+                    None => description,
+                };
+                return Ok(rig::tool::ToolOutput::text(description));
+            }
             if (image_magic || image_path) && file_size > crate::extras::multimodal::MAX_MEDIA_BYTES
             {
                 return Err(ToolError::Msg(format!(
