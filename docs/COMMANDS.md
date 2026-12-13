@@ -429,34 +429,41 @@ assistant turns render persisted `thinking:12k` markers, and persisted tool
 results include elapsed execution time on the output line, e.g.
 `◈ result (12 chars) [1.2s]:`.
 
-Reasoning appears as a live activity row, not as a transcript line. The first
-reasoning chunk of a segment sends `thinking-row` with a synthetic
-`:message-index` above every real message index, an `activity-log`-style
-artifact holding the full text, and a row that reads
-`◇ thinking · 1.6 KB · <preview>`. Later chunks reuse the same index, so the
-receiver replaces the row in place instead of appending. A tool call starts a
-new segment and therefore a new row. The server counts the row as one rendered
-line, so the assistant reply renders below it instead of overwriting it.
+Reasoning is part of the turn's activity log, not a transcript line. A turn has
+one activity log, and it receives the turn's tool calls and its reasoning in the
+order they happened. The transcript shows one row for the turn, for example:
 
-```lisp
-(event :type thinking-row
-       :turn 1
-       :message-index 1001000
-       :lines ((:text "◇ thinking · 218 B · We need answer math."
-                :face zs-muted
-                :message-index 1001000
-                :role tool-call
-                :artifact (:kind thinking
-                           :path ".../artifacts/turn-1/thinking-0.txt"
-                           :mime "text/plain; charset=utf-8"
-                           :bytes 218
-                           :preview "We need answer math."
-                           :ephemeral t)))
+```
+◈ 2 calls · complete · thinking 23 B  [activity]
+◇ thinking (23 B)  [activity]        (a turn with no tool call)
 ```
 
-The row is live activity, not history: it holds the trace while the turn runs
-and the full text stays in the artifact. Receivers must treat both
-`:kind activity-log` and `:kind thinking` as activity rows.
+When the activity log is opened, each entry is a row of its own, and the
+reasoning entry opens the text it holds:
+
+```
+✓ shell "echo one" [5ms] [output] [details]
+✓ thinking (23 B)
+✓ shell "echo two" [output] [details]
+```
+
+The server writes one record per reasoning segment, when the segment ends. The
+record carries the reasoning file, so the entry is a link:
+
+```lisp
+(:id "thinking-1-1"
+ :summary "thinking (23 B)"
+ :status complete
+ :artifact (:kind thinking
+            :path ".../artifacts/turn-1/thinking-1.txt"
+            :mime "text/plain; charset=utf-8"
+            :bytes 23
+            :preview "First done. Now second."
+            :ephemeral t))
+```
+
+A `thinking` artifact is plain text and opens as a file. Only `activity-log`
+artifacts hold records, so only they take the activity viewer.
 Reasoning chunks and short tool outputs are written to files inside the live
 session runtime directory instead of being sent inline. Long tool outputs and
 display patches are stored under the persistent session data directory, with

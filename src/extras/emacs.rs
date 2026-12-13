@@ -286,6 +286,14 @@ mod imp {
     }
 
     impl ActivityState {
+        /// One group per assistant message, so its calls and its thinking share
+        /// one activity log instead of splitting into separate entries.
+        fn group_for_message(&self, message_index: usize) -> Option<String> {
+            self.groups
+                .iter()
+                .find_map(|(key, log)| (log.message_index == message_index).then(|| key.clone()))
+        }
+
         fn mark_dirty(&mut self, key: String) {
             self.dirty.insert(key);
             self.next_flush
@@ -307,6 +315,14 @@ mod imp {
         }
     }
 
+    /// One reasoning segment recorded inside an activity log.
+    struct ThinkingEntry {
+        id: String,
+        bytes: usize,
+        /// Present once the segment ended and its text was written.
+        artifact: Option<ArtifactInfo>,
+    }
+
     struct ActivityLog {
         artifact: ArtifactInfo,
         message_index: usize,
@@ -317,10 +333,31 @@ mod imp {
         unknown: usize,
         interrupted: std::collections::HashSet<String>,
         exceptions: HashMap<String, Vec<WireLine>>,
+        /// Reasoning that belongs to this message, kept here so the activity log
+        /// holds calls and thinking in one file, in the order they happened.
+        thinking: Vec<ThinkingEntry>,
     }
 
     impl ActivityLog {
+        fn thinking_bytes(&self) -> usize {
+            self.thinking.iter().map(|entry| entry.bytes).sum()
+        }
+
         fn row(&self) -> WireLine {
+            if self.calls == 0 && !self.thinking.is_empty() {
+                let bytes = self.thinking_bytes();
+                return WireLine::with_artifact(
+                    format!("◇ thinking ({})  [activity]", format_bytes(bytes)),
+                    "zs-muted",
+                    self.artifact.clone(),
+                )
+                .with_source(self.message_index, MessageRole::ToolCall);
+            }
+            let thinking = if self.thinking.is_empty() {
+                String::new()
+            } else {
+                format!(" · thinking {}", format_bytes(self.thinking_bytes()))
+            };
             let text = if self.pending.len() == 1 {
                 format!(
                     "⟳ {} · {} completed",
@@ -350,7 +387,7 @@ mod imp {
                 String::new()
             };
             WireLine::with_artifact(
-                format!("{text}{failures}{interrupted}  [activity]"),
+                format!("{text}{thinking}{failures}{interrupted}  [activity]"),
                 if self.failed > 0 || !self.interrupted.is_empty() {
                     "zs-error"
                 } else {
@@ -3888,7 +3925,6 @@ mod imp {
         let mut response_start_line: Option<usize> = None;
         let mut stream_render = StreamRenderState::new(Instant::now());
         let mut reasoning_buf = String::new();
-        let mut reasoning_start_line: Option<usize> = None;
         let mut reasoning_segment = 0usize;
         let mut awaiting_compaction_relief = false;
         let mut continued_after_auto_compact = false;
@@ -3961,26 +3997,47 @@ mod imp {
                             None
                         }
                     };
-                    if response_start_line.is_none() {
-                        if let Some(artifact) = artifact.as_ref() {
-                            let index = thinking_row_index(turn, reasoning_segment);
-                            let row = thinking_row(artifact, &reasoning_buf, index);
-                            if reasoning_start_line.is_none() {
-                                // The row occupies a line, so the reply that follows must
-                                // render below it instead of replacing it.
-                                let mut mutable = server.mutable.lock().await;
-                                reasoning_start_line = Some(mutable.line_count);
-                                mutable.line_count = mutable.line_count.saturating_add(1);
+                    // Streaming touches memory only: the row's size comes from the
+                    // group, and the log gets one record when the segment ends.
+                    {
+                        // Sync first: a group created before the session identity is
+                        // recorded is wiped by the next sync, as if it belonged to
+                        // another session, which split reasoning from its calls.
+                        let session = server.session.lock().await;
+                        let mut activity = server.activity.lock().await;
+                        activity.sync_session(&session);
+                        drop(session);
+                        // Keyed by turn: the assistant message index shifts while the
+                        // turn runs, and a shifting key split the log in two.
+                        let key = format!("turn-{turn}");
+                        let first = !activity.groups.contains_key(&key);
+                        let row = match attach_thinking_record(
+                            &server,
+                            &mut activity,
+                            turn,
+                            key,
+                            assistant_index,
+                            reasoning_segment,
+                            reasoning_buf.len(),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(key) => {
+                                let row = activity.groups.get(&key).map(ActivityLog::row);
+                                // The first reasoning of a turn creates its activity
+                                // row; later segments and tool calls update that row.
+                                if first { row } else { None }
                             }
-                            server
-                                .broadcast_event(
-                                    "thinking-row",
-                                    format!(
-                                        " :turn {turn} :message-index {index} :lines {}",
-                                        lines_to_sexp(&[row])
-                                    ),
-                                )
-                                .await;
+                            Err(error) => {
+                                tracing::warn!(
+                                    "failed to record Emacs reasoning activity: {error}"
+                                );
+                                None
+                            }
+                        };
+                        if let Some(row) = row {
+                            server.append_lines("tool-render", turn, vec![row]).await;
                         }
                     }
                     let preview = preview_text(&safe);
@@ -4051,14 +4108,20 @@ mod imp {
                             active_response.clear();
                         }
                     }
+                    // The segment ends here, so its log entry gets its final size.
+                    finalize_thinking_segment(
+                        &server,
+                        turn,
+                        assistant_index,
+                        reasoning_segment,
+                        format!("turn-{turn}"),
+                        &reasoning_buf,
+                    )
+                    .await;
                     // A later model call may emit a new reasoning stream after this
                     // tool result. Keep its text and artifact separate so the new
                     // trace neither repeats nor overwrites the previous trace.
-                    advance_reasoning_render_segment(
-                        &mut reasoning_buf,
-                        &mut reasoning_start_line,
-                        &mut reasoning_segment,
-                    );
+                    advance_reasoning_render_segment(&mut reasoning_buf, &mut reasoning_segment);
                     let _render_guard = server.tool_render_lock.lock().await;
                     let summary = format_tool_call_summary(&name, &args);
                     let message_index;
@@ -4259,7 +4322,6 @@ mod imp {
                         stream_render.reset(Instant::now());
                         advance_reasoning_render_segment(
                             &mut reasoning_buf,
-                            &mut reasoning_start_line,
                             &mut reasoning_segment,
                         );
                         server
@@ -4403,7 +4465,6 @@ mod imp {
                                 stream_render.reset(Instant::now());
                                 advance_reasoning_render_segment(
                                     &mut reasoning_buf,
-                                    &mut reasoning_start_line,
                                     &mut reasoning_segment,
                                 );
                                 let history = {
@@ -4442,6 +4503,17 @@ mod imp {
                     context_usage,
                     reasoning,
                 } => {
+                    // The turn ends here, so any reasoning still streaming gets its
+                    // final size in the activity log.
+                    finalize_thinking_segment(
+                        &server,
+                        turn,
+                        assistant_index,
+                        reasoning_segment,
+                        format!("turn-{turn}"),
+                        &reasoning_buf,
+                    )
+                    .await;
                     let cols = {
                         let mut mutable = server.mutable.lock().await;
                         if mutable
@@ -4572,7 +4644,6 @@ mod imp {
                         stream_render.reset(Instant::now());
                         advance_reasoning_render_segment(
                             &mut reasoning_buf,
-                            &mut reasoning_start_line,
                             &mut reasoning_segment,
                         );
                         let history = {
@@ -4631,7 +4702,6 @@ mod imp {
                                 stream_render.reset(Instant::now());
                                 advance_reasoning_render_segment(
                                     &mut reasoning_buf,
-                                    &mut reasoning_start_line,
                                     &mut reasoning_segment,
                                 );
                                 let history = {
@@ -5003,6 +5073,7 @@ mod imp {
         running: bool,
         session: &Session,
         index: usize,
+        turn: usize,
         results: &HashMap<&str, usize>,
         current: &mut Option<String>,
         positions: &mut HashMap<String, usize>,
@@ -5012,12 +5083,11 @@ mod imp {
         if let Some(call) = msg.tool_call.as_ref()
             && compact_activity_tool(&call.name)
         {
-            let key = if let Some(key) = activity.calls.get(call.id.as_str()).cloned() {
-                *current = Some(key.clone());
-                key
-            } else {
-                current.get_or_insert_with(|| call.id.to_string()).clone()
-            };
+            // The same key the live turn used, so reopening a session shows the
+            // turn's calls and reasoning in one list.
+            let key = format!("turn-{turn}");
+            activity.calls.insert(call.id.to_string(), key.clone());
+            *current = Some(key.clone());
             let live = running
                 && activity
                     .groups
@@ -5037,6 +5107,7 @@ mod imp {
                         unknown: 0,
                         interrupted: Default::default(),
                         exceptions: Default::default(),
+                        thinking: Vec::new(),
                     },
                 );
             }
@@ -5181,9 +5252,13 @@ mod imp {
             .as_deref_mut()
             .unwrap_or(&mut offline_activity);
         activity.sync_session(session);
+        let mut turn = 1usize;
         for (message_index, msg) in session.messages.iter().enumerate() {
             if grouped_results.contains(&message_index) {
                 continue;
+            }
+            if msg.role == MessageRole::User {
+                turn += 1;
             }
             if msg.role == MessageRole::Assistant {
                 let reasoning = msg
@@ -5193,14 +5268,27 @@ mod imp {
                     .filter(|text| !text.is_empty())
                     .collect::<Vec<_>>()
                     .join("\n");
-                if !reasoning.is_empty() {
-                    out.push(
-                        render_persisted_reasoning(server, message_index, &reasoning)
-                            .await
-                            .with_source(message_index, msg.role),
-                    );
+                if !reasoning.is_empty()
+                    && let Some(server) = server
+                {
+                    // Restored reasoning belongs in the message's activity log with
+                    // its calls, not in a line of its own.
+                    match persist_reasoning_record(
+                        server,
+                        activity,
+                        message_index,
+                        turn,
+                        &reasoning,
+                    )
+                    .await
+                    {
+                        Ok(()) => {}
+                        Err(error) => {
+                            tracing::warn!("failed to restore reasoning activity: {error}");
+                        }
+                    }
                 }
-                if msg.content.is_empty() {
+                if msg.content.is_empty() && msg.tool_call.is_none() {
                     continue;
                 }
             }
@@ -5211,6 +5299,7 @@ mod imp {
                     running,
                     session,
                     message_index,
+                    turn,
                     &results,
                     &mut activity_group,
                     &mut activity_positions,
@@ -5219,7 +5308,15 @@ mod imp {
                 .await
                 {
                     Ok(true) => continue,
-                    Ok(false) => {}
+                    Ok(false) => {
+                        // No call to render a row for, but this message may still
+                        // carry reasoning: its activity log needs a way in.
+                        if let Some(key) = activity.group_for_message(message_index)
+                            && let Some(row) = activity.groups.get(&key).map(ActivityLog::row)
+                        {
+                            out.push(row);
+                        }
+                    }
                     Err(error) => {
                         tracing::warn!("failed to render compact activity: {error}");
                         out.push(WireLine::new(
@@ -5361,33 +5458,33 @@ mod imp {
         out
     }
 
-    async fn render_persisted_reasoning(
-        server: Option<&Arc<Server>>,
+    /// Write restored reasoning into the message's activity log, so reopening a
+    /// session shows the same `thinking (N KB)` entry as the live turn produced.
+    async fn persist_reasoning_record(
+        server: &Arc<Server>,
+        activity: &mut ActivityState,
         message_index: usize,
+        turn: usize,
         reasoning: &str,
-    ) -> WireLine {
-        if let Some(server) = server {
-            let filename = format!("restored-thinking-{message_index}.txt");
-            match server
-                .write_artifact_file(message_index as u64, "thinking", &filename, reasoning)
-                .await
-            {
-                Ok(artifact) => {
-                    return WireLine::with_artifact(
-                        format!("thinking: {}", format_bytes(artifact.bytes)),
-                        "zs-reasoning",
-                        artifact,
-                    );
-                }
-                Err(error) => tracing::warn!(
-                    "failed to restore reasoning artifact for message {message_index}: {error}"
-                ),
-            }
-        }
-        WireLine::new(
-            format!("thinking: {}", format_bytes(reasoning.len())),
-            "zs-reasoning",
+    ) -> anyhow::Result<()> {
+        let filename = format!("restored-thinking-{message_index}.txt");
+        let artifact = server
+            .write_artifact_file(message_index as u64, "thinking", &filename, reasoning)
+            .await?;
+        // Keyed by turn, and with one id per message, so a re-render replaces the
+        // entry instead of adding another to the same list.
+        attach_thinking_record(
+            server,
+            activity,
+            turn as u64,
+            format!("turn-{turn}"),
+            message_index,
+            0,
+            artifact.bytes,
+            Some(artifact),
         )
+        .await?;
+        Ok(())
     }
 
     fn render_message_lines(
@@ -5429,7 +5526,9 @@ mod imp {
         let mut activity = server.activity.lock().await;
         activity.sync_session(&session);
         drop(session);
-        let key = activity.current.clone().unwrap_or_else(|| id.to_string());
+        // One log per turn: its calls and its reasoning belong in the same list,
+        // and the row the user opens is the turn's, not a segment's.
+        let key = format!("turn-{turn}");
         let first = !activity.groups.contains_key(&key);
         if first {
             activity.groups.insert(
@@ -5451,6 +5550,7 @@ mod imp {
                     unknown: 0,
                     interrupted: Default::default(),
                     exceptions: Default::default(),
+                    thinking: Vec::new(),
                 },
             );
         }
@@ -5559,6 +5659,121 @@ mod imp {
         row.message_index = Some(index);
         row.role = Some(MessageRole::ToolCall);
         row
+    }
+
+    /// Record one reasoning segment inside the activity log of a message.
+    ///
+    /// The record carries the path of the reasoning text, so the activity buffer
+    /// can render a `thinking (N KB)` entry that opens it. Appending with the same
+    /// id replaces the entry in place, which keeps a streaming segment to one row.
+    /// Track one reasoning segment in the activity log of a turn or message.
+    ///
+    /// Streaming updates only touch memory: the row reads its size from here, so
+    /// it grows without writing a record per chunk. `artifact` is `Some` when the
+    /// segment ended and the reasoning text is final, which is the moment the log
+    /// gets its `thinking (N KB)` entry.
+    async fn attach_thinking_record(
+        server: &Arc<Server>,
+        activity: &mut ActivityState,
+        turn: u64,
+        key: String,
+        message_index: usize,
+        segment: usize,
+        bytes: usize,
+        artifact: Option<ArtifactInfo>,
+    ) -> anyhow::Result<String> {
+        if !activity.groups.contains_key(&key) {
+            let log_artifact = server
+                .create_artifact(
+                    turn,
+                    "activity-log",
+                    &format!("activity-{}", uuid::Uuid::new_v4()),
+                    "",
+                )
+                .await?;
+            activity.groups.insert(
+                key.clone(),
+                ActivityLog {
+                    artifact: log_artifact,
+                    message_index,
+                    calls: 0,
+                    pending: Default::default(),
+                    results: Default::default(),
+                    failed: 0,
+                    unknown: 0,
+                    interrupted: Default::default(),
+                    exceptions: Default::default(),
+                    thinking: Vec::new(),
+                },
+            );
+        }
+        let id = format!("thinking-{turn}-{segment}");
+        let log = activity.groups.get_mut(&key).expect("group just ensured");
+        match log.thinking.iter_mut().find(|entry| entry.id == id) {
+            Some(entry) => {
+                entry.bytes = bytes;
+                if artifact.is_some() {
+                    entry.artifact = artifact.clone();
+                }
+            }
+            None => log.thinking.push(ThinkingEntry {
+                id: id.clone(),
+                bytes,
+                artifact: artifact.clone(),
+            }),
+        }
+        if let Some(artifact) = artifact {
+            log.append_record(format!(
+                "(:id {} :summary {} :status complete :artifact {})",
+                sexp_quote(&id),
+                sexp_quote(&format!("thinking ({})", format_bytes(bytes))),
+                artifact_to_sexp(&artifact),
+            ))
+            .await?;
+        }
+        activity.mark_dirty(key.clone());
+        Ok(key)
+    }
+
+    /// Close a reasoning segment: write its text and give the log its entry.
+    async fn finalize_thinking_segment(
+        server: &Arc<Server>,
+        turn: u64,
+        message_index: usize,
+        segment: usize,
+        key: String,
+        reasoning: &str,
+    ) {
+        if reasoning.is_empty() {
+            return;
+        }
+        let filename = reasoning_artifact_filename(segment);
+        let artifact = match server
+            .write_artifact_file(turn, "thinking", &filename, reasoning)
+            .await
+        {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                tracing::warn!("failed to write Emacs reasoning artifact: {error}");
+                return;
+            }
+        };
+        let bytes = artifact.bytes;
+        let mut activity = server.activity.lock().await;
+        if let Err(error) = attach_thinking_record(
+            server,
+            &mut activity,
+            turn,
+            key,
+            message_index,
+            segment,
+            bytes,
+            Some(artifact),
+        )
+        .await
+        {
+            tracing::warn!("failed to record Emacs reasoning activity: {error}");
+        }
     }
 
     fn tool_call_row(summary: &str, artifact: Option<ArtifactInfo>, label: &str) -> WireLine {
@@ -7202,13 +7417,8 @@ mod imp {
         format!("thinking-{segment}.txt")
     }
 
-    fn advance_reasoning_render_segment(
-        reasoning_buf: &mut String,
-        reasoning_start_line: &mut Option<usize>,
-        reasoning_segment: &mut usize,
-    ) {
+    fn advance_reasoning_render_segment(reasoning_buf: &mut String, reasoning_segment: &mut usize) {
         reasoning_buf.clear();
-        *reasoning_start_line = None;
         *reasoning_segment = reasoning_segment.saturating_add(1);
     }
 
@@ -8138,9 +8348,86 @@ mod imp {
 
             assert!(lines.iter().any(|line| line.text.contains("Euler:")));
             assert!(lines.iter().all(|line| line.latex.is_empty()));
-            let _ = std::fs::remove_dir_all(&registration.dir);
         }
 
+        #[tokio::test]
+        async fn a_tool_call_joins_the_log_that_holds_the_reasoning() {
+            let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (server, registration, _listener) = test_server(prompts);
+            {
+                let mut session = server.session.lock().await;
+                session.add_message(MessageRole::User, "go");
+            }
+
+            // Reasoning streams in, creating the turn's activity log.
+            let artifact = server
+                .write_artifact_file(1, "thinking", "thinking-0.txt", "thinking text")
+                .await
+                .unwrap();
+            let bytes = artifact.bytes;
+            let key = {
+                // Production syncs first; a group created before the session
+                // identity is recorded is wiped by the next sync.
+                let session = server.session.lock().await;
+                let mut activity = server.activity.lock().await;
+                activity.sync_session(&session);
+                drop(session);
+                attach_thinking_record(
+                    &server,
+                    &mut activity,
+                    1,
+                    "turn-1".to_string(),
+                    1,
+                    0,
+                    bytes,
+                    Some(artifact),
+                )
+                .await
+                .unwrap()
+            };
+            assert_eq!(key, "turn-1");
+            // The sync that follows must keep the log, not treat it as another
+            // session's state.
+            {
+                let session = server.session.lock().await;
+                let mut activity = server.activity.lock().await;
+                activity.sync_session(&session);
+                assert!(activity.groups.contains_key("turn-1"));
+            }
+
+            // The call that follows must land in the same log.
+            start_activity_call(
+                &server,
+                1,
+                1,
+                "call-1",
+                "bash \"echo hi\"",
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+
+            let (groups, calls, thinking, log_path) = {
+                let activity = server.activity.lock().await;
+                let log = activity.groups.get("turn-1").expect("turn log");
+                (
+                    activity.groups.len(),
+                    log.calls,
+                    log.thinking.len(),
+                    log.artifact.path.clone(),
+                )
+            };
+            assert_eq!(groups, 1, "one log for reasoning and the call");
+            assert_eq!(calls, 1);
+            assert_eq!(thinking, 1);
+
+            let log_text = std::fs::read_to_string(&log_path).unwrap();
+            assert!(log_text.contains("thinking (13 B)"), "{log_text}");
+            assert!(
+                log_text.contains(":summary \"bash \"echo hi\"\"") || log_text.contains("call-1")
+            );
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
         #[tokio::test]
         async fn resumed_session_render_restores_reasoning_trace_artifact() {
             let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -8162,17 +8449,27 @@ mod imp {
                 );
 
             let lines = render_session_lines(&server, 100).await;
-            let reasoning = lines
+            let activity_row = lines
                 .iter()
-                .find(|line| line.face == "zs-reasoning" && line.artifact.is_some())
-                .expect("restored reasoning row");
-            let artifact = reasoning.artifact.as_ref().unwrap();
-            assert_eq!(
-                std::fs::read_to_string(&artifact.path).unwrap(),
-                "persisted trace"
-            );
-            assert_eq!(reasoning.message_index, Some(0));
-            assert_eq!(reasoning.role, Some(MessageRole::Assistant));
+                .find(|line| line.text.contains("[activity]"))
+                .expect("activity row for the restored reasoning");
+            assert_eq!(activity_row.text, "◇ thinking (15 B)  [activity]");
+            assert_eq!(activity_row.face, "zs-muted");
+            assert_eq!(activity_row.message_index, Some(0));
+            assert_eq!(activity_row.role, Some(MessageRole::ToolCall));
+
+            // Opening the row must reach the activity log, and that log must name a
+            // thinking entry that opens the reasoning text itself.
+            let log =
+                std::fs::read_to_string(&activity_row.artifact.as_ref().unwrap().path).unwrap();
+            assert!(log.contains(":summary \"thinking (15 B)\""), "{log}");
+            let record = log.trim();
+            let path = record
+                .split(":path \"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .expect("thinking artifact path in the record");
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "persisted trace");
             let _ = std::fs::remove_dir_all(&registration.dir);
         }
 
@@ -8825,55 +9122,97 @@ mod imp {
         }
 
         #[test]
-        fn tool_calls_start_a_fresh_reasoning_render_segment() {
+        fn tool_calls_start_a_fresh_reasoning_segment() {
             let mut reasoning_buf = "prior trace".to_string();
-            let mut reasoning_start_line = Some(4);
             let mut reasoning_segment = 0;
-            advance_reasoning_render_segment(
-                &mut reasoning_buf,
-                &mut reasoning_start_line,
-                &mut reasoning_segment,
-            );
+            advance_reasoning_render_segment(&mut reasoning_buf, &mut reasoning_segment);
             assert!(reasoning_buf.is_empty());
-            assert_eq!(reasoning_start_line, None);
             assert_eq!(reasoning_segment, 1);
+            // The new segment writes its own text file, so the previous trace is
+            // neither repeated nor overwritten.
             assert_ne!(
                 reasoning_artifact_filename(0),
                 reasoning_artifact_filename(reasoning_segment)
             );
         }
+        fn thinking_group(calls: usize, thinking: Vec<ThinkingEntry>) -> ActivityLog {
+            ActivityLog {
+                artifact: ArtifactInfo {
+                    kind: "activity-log",
+                    path: std::path::PathBuf::from("/tmp/activity.txt"),
+                    mime: "text/plain",
+                    bytes: 0,
+                    preview: String::new(),
+                    ephemeral: false,
+                },
+                message_index: 7,
+                calls,
+                pending: Default::default(),
+                results: Default::default(),
+                failed: 0,
+                unknown: 0,
+                interrupted: Default::default(),
+                exceptions: Default::default(),
+                thinking,
+            }
+        }
+
+        fn thinking_entry(bytes: usize) -> ThinkingEntry {
+            ThinkingEntry {
+                id: "thinking-3-0".to_string(),
+                bytes,
+                artifact: Some(ArtifactInfo {
+                    kind: "thinking",
+                    path: std::path::PathBuf::from("/tmp/thinking-0.txt"),
+                    mime: "text/plain",
+                    bytes,
+                    preview: String::new(),
+                    ephemeral: false,
+                }),
+            }
+        }
+
         #[test]
-        fn a_thinking_row_reports_its_size_and_preview() {
-            let artifact = ArtifactInfo {
-                kind: "thinking",
-                path: std::path::PathBuf::from("/tmp/thinking.txt"),
-                mime: "text/plain",
-                bytes: 1600,
-                preview: String::new(),
-                ephemeral: false,
-            };
-            let row = thinking_row(&artifact, "checking the arithmetic first", 1_000_001);
+        fn a_thinking_only_row_names_the_thinking_and_opens_its_log() {
+            let log = thinking_group(0, vec![thinking_entry(1600)]);
+            let row = log.row();
+            assert_eq!(row.text, "◇ thinking (1.6 KB)  [activity]");
             assert_eq!(row.face, "zs-muted");
-            assert_eq!(
-                row.text,
-                "◇ thinking · 1.6 KB · checking the arithmetic first"
-            );
-            // The index is what lets a later update find this row again, and it
-            // must not collide with a real message index.
-            assert_eq!(row.message_index, Some(1_000_001));
-            assert_eq!(row.artifact.as_ref().map(|a| a.kind), Some("thinking"));
+            // The row must open the activity log, not the reasoning text: the log
+            // holds the thinking entry that opens the text.
+            assert_eq!(row.artifact.as_ref().map(|a| a.kind), Some("activity-log"));
+            assert_eq!(row.message_index, Some(7));
+            assert_eq!(row.role, Some(MessageRole::ToolCall));
         }
 
         #[test]
-        fn thinking_rows_do_not_collide_between_turns_or_segments() {
-            assert_ne!(thinking_row_index(1, 0), thinking_row_index(2, 0));
-            assert_ne!(thinking_row_index(1, 0), thinking_row_index(1, 1));
-            assert!(thinking_row_index(1, 0) >= THINKING_ROW_INDEX_BASE);
-            // A long session can reach a few thousand messages; the base leaves
-            // room for a thousand segments per turn.
-            assert!(thinking_row_index(9_999, 0) > 9_999);
+        fn a_row_with_calls_and_thinking_reports_both() {
+            let log = thinking_group(3, vec![thinking_entry(2048)]);
+            let row = log.row();
+            assert!(row.text.starts_with("◈ 3 calls · complete"));
+            assert!(row.text.contains("· thinking 2.0 KB"), "{}", row.text);
+            assert_eq!(log.thinking_bytes(), 2048);
         }
 
+        #[test]
+        fn thinking_bytes_add_up_over_segments() {
+            let log = thinking_group(1, vec![thinking_entry(1000), thinking_entry(24)]);
+            assert_eq!(log.thinking_bytes(), 1024);
+            assert!(log.row().text.contains("· thinking 1.0 KB"));
+        }
+
+        #[test]
+        fn parallel_calls_share_one_group_per_message() {
+            // Reasoning creates the group for a message; the calls that follow must
+            // land in that same log rather than creating a second activity row.
+            let mut state = ActivityState::default();
+            state.groups.insert(
+                "message-7".to_string(),
+                thinking_group(0, vec![thinking_entry(10)]),
+            );
+            assert_eq!(state.group_for_message(7), Some("message-7".to_string()));
+            assert_eq!(state.group_for_message(8), None);
+        }
         #[test]
         fn latex_spans_detect_inline_and_display_math() {
             let lines = vec![
@@ -9320,7 +9659,7 @@ mod imp {
             assert!(event.contains("2 calls · 2 running"));
             assert_eq!(server.mutable.lock().await.line_count, 1);
             let mut activity = server.activity.lock().await;
-            let log = activity.groups.get_mut("a").unwrap();
+            let log = activity.groups.get_mut("turn-1").unwrap();
             log.append_record(lines_to_sexp(&[WireLine::new("finished b", "zs-muted")]))
                 .await
                 .unwrap();
@@ -9404,15 +9743,17 @@ mod imp {
                         .is_some_and(|artifact| artifact.kind == "activity-log")
                 })
                 .collect();
-            assert_eq!(rows.len(), 2);
-            assert!(rows[0].1.text.contains("complete"));
-            assert!(rows[1].1.text.contains("stopped"));
-            assert!(rows[1].1.text.contains("1 interrupted"));
-            let prose = lines
-                .iter()
-                .position(|line| line.text.contains("Between phases"))
-                .unwrap();
-            assert!(rows[0].0 < prose && prose < rows[1].0);
+            // One row per turn: the completed phase and the interrupted one share
+            // the turn's log, which is the list the user opens.
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].1.text.contains("stopped"));
+            assert!(rows[0].1.text.contains("1 interrupted"));
+            assert!(rows[0].1.text.contains("2 calls"));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.text.contains("Between phases"))
+            );
             let path = &rows[0].1.artifact.as_ref().unwrap().path;
             let original = tokio::fs::read_to_string(path).await.unwrap();
             assert!(original.contains("full edit arguments"));
@@ -9469,7 +9810,8 @@ mod imp {
             );
             assert!(events.iter().any(|event| event.contains("✗ bash · failed")));
             assert!(!events.iter().any(|event| event.contains("(:text \"◈ read")));
-            let path = server.activity.lock().await.groups["read-a"]
+            // One log per turn now holds both calls, so it is keyed by the turn.
+            let path = server.activity.lock().await.groups["turn-1"]
                 .artifact
                 .path
                 .clone();

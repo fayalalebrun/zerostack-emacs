@@ -3353,20 +3353,6 @@ _F_ fork
                               (eq (get-text-property marker 'zerostack-message-role) 'tool-call)))
                        zerostack--line-markers)))
        (zerostack--replace-lines index (plist-get plist :lines) 1)))
-    ('thinking-row
-     (zerostack--flush-backfill)
-     (zerostack--set-thinking t)
-     (let* ((index (or (plist-get plist :message-index) 0))
-            (lines (or (plist-get plist :lines) nil))
-            (markers (and zerostack--activity-rows
-                          (gethash index zerostack--activity-rows)))
-            (live (and markers (marker-position (car markers)))))
-       ;; A thinking row is not part of the message sequence, so the first event
-       ;; creates it at the end of the transcript and later events replace it in
-       ;; place through the activity-row cache.
-       (if live
-           (zerostack--update-activity-row plist)
-         (zerostack--replace-lines most-positive-fixnum lines))))
     ('loop-started
      (zerostack--update-loop-state plist)
      (zerostack--set-thinking t))
@@ -3727,7 +3713,7 @@ _F_ fork
            (end (and markers (marker-position (cadr markers)))))
       (if (and start end (< start end)
                (equal (get-text-property start 'zerostack-message-index) index)
-               (memq (plist-get (get-text-property start 'zerostack-activity-artifact) :kind) '(activity-log thinking)))
+               (eq (plist-get (get-text-property start 'zerostack-activity-artifact) :kind) 'activity-log))
           (zerostack--without-undo
             (let ((saved-point (copy-marker (point) nil))
                   (row-offset (and (>= (point) start) (< (point) end) (- (point) start)))
@@ -3754,7 +3740,7 @@ _F_ fork
 (defun zerostack--insert-wire-line (line &optional skip-artifact-cache)
   "Insert LINE at point; SKIP-ARTIFACT-CACHE avoids repeated cache lookup."
   (when (and zerostack--pending-activity-rows
-             (memq (plist-get (plist-get line :artifact) :kind) '(activity-log thinking)))
+             (eq (plist-get (plist-get line :artifact) :kind) 'activity-log))
     (when-let* ((index (plist-get line :message-index))
                 (pending (gethash index zerostack--pending-activity-rows)))
       (setq line pending)
@@ -3778,7 +3764,7 @@ _F_ fork
     (when artifact
       (unless skip-artifact-cache (zerostack--remember-artifact artifact))
       (zerostack--make-artifact-region
-       (if (and (memq (plist-get artifact :kind) '(activity-log thinking))
+       (if (and (eq (plist-get artifact :kind) 'activity-log)
                 (string-match "\\[activity\\]" text))
            (+ start (match-beginning 0))
          start)
@@ -3787,7 +3773,7 @@ _F_ fork
       (dolist (item latex)
         (zerostack--remember-latex item)))
     (insert (propertize "\n" 'read-only t 'rear-nonsticky t))
-    (when (memq (plist-get artifact :kind) '(activity-log thinking))
+    (when (eq (plist-get artifact :kind) 'activity-log)
       (add-text-properties start (point) `(zerostack-activity-artifact ,artifact))
       (unless zerostack--activity-rows
         (setq zerostack--activity-rows (make-hash-table :test 'eql)))
@@ -4136,6 +4122,7 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
   (let* ((markers (plist-get entry :markers))
          (end (and markers (cadr markers)))
          (status (plist-get entry :status))
+         (artifact (plist-get entry :artifact))
          (style (pcase status
                   ('complete '("✓" . success))
                   ('failed '("✗ failed" . zerostack-error-face))
@@ -4147,8 +4134,14 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
     (save-excursion
       (goto-char (if markers (car markers) (point-max)))
       (let ((start (point)))
-        (insert (propertize (concat (car style) " ") 'face (cdr style))
-                (propertize (plist-get entry :summary) 'face 'zerostack-tool-face))
+        (insert (propertize (concat (car style) " ") 'face (cdr style)))
+        (if artifact
+            ;; A thinking entry points at its reasoning text, so the name itself
+            ;; opens the buffer that holds it.
+            (let ((label-start (point)))
+              (insert (propertize (plist-get entry :summary) 'face 'zerostack-tool-face))
+              (zerostack--make-artifact-region label-start (point) artifact))
+          (insert (propertize (plist-get entry :summary) 'face 'zerostack-tool-face)))
         (when (and duration (> duration 0))
           (insert (propertize (if (< duration 1000) (format " [%dms]" duration)
                                (format " [%.1fs]" (/ duration 1000.0)))
@@ -4163,14 +4156,14 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
                         ('display-artifact "[diff]")
                         (_ "[file]")))
               (zerostack--make-artifact-region link-start (point) artifact))))
-        (insert " ")
-        (insert-text-button "[details]" 'action #'zerostack--activity-details
-                            'zerostack-activity-entry entry 'follow-link t)
+        (when (plist-get entry :lines)
+          (insert " ")
+          (insert-text-button "[details]" 'action #'zerostack--activity-details
+                              'zerostack-activity-entry entry 'follow-link t))
         (insert "\n")
         (when end (delete-region (point) end))
         (when markers (mapc (lambda (marker) (set-marker marker nil)) markers))
         (plist-put entry :markers (list (copy-marker start nil) (copy-marker (point) nil)))))))
-
 (define-derived-mode zerostack-activity-mode special-mode "ZS Activity"
   "On-demand tool activity.  Press g to append newly available records."
   (setq-local truncate-lines t)
@@ -4234,7 +4227,10 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
                           (or (not (plist-member record :duration-ms))
                               (natnump (plist-get record :duration-ms)))
                           (proper-list-p (plist-get record :interrupted))
-                          (cl-every #'stringp (plist-get record :interrupted)))))
+                          (cl-every #'stringp (plist-get record :interrupted))
+                          (or (not (plist-member record :artifact))
+                              (and (listp (plist-get record :artifact))
+                                   (stringp (plist-get (plist-get record :artifact) :path)))))))
       (user-error "Invalid activity record"))
     (setq entry-record (if structured record (zerostack--activity-legacy-record lines)))
     (cond
@@ -4258,11 +4254,13 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
     (setq zerostack--activity-calls (make-hash-table :test 'equal)
           zerostack--activity-offset 0)
     (let ((inhibit-read-only t)) (erase-buffer)))
+  ;; `read-circle' is a constant on Emacs 31, so it cannot be let-bound. The
+  ;; records never use reader labels, and a rendered entry points back at the
+  ;; buffer that holds it, so printing must keep its circle notation available.
   (let ((target (current-buffer))
         (path zerostack--activity-path)
         (offset zerostack--activity-offset)
-        (coding-system-for-read 'utf-8-unix)
-        (read-circle nil))
+        (coding-system-for-read 'utf-8-unix))
     (with-temp-buffer
       (insert-file-contents path nil offset)
       (goto-char (point-min))
@@ -4282,7 +4280,6 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
                     (setq zerostack--activity-offset next)
                     (set-buffer-modified-p nil)))
               (end-of-file (setq done t)))))))))
-
 (defun zerostack--append-local-line (text face)
   "Record local TEXT as single-line prompt status.
 
