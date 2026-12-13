@@ -4102,8 +4102,11 @@ _F_ fork
       (zerostack--append-local-line "no LaTeX artifacts yet" 'zs-error))))
 
 (defun zerostack--open-artifact (artifact)
-  "Open ARTIFACT, enabling live reload only for live tool output."
-  (if (memq (plist-get artifact :kind) '(activity-log thinking))
+  "Open ARTIFACT, enabling live reload only for live tool output.
+
+A thinking artifact is plain reasoning text, so it opens as a file. Only
+activity logs hold the sexp records `zerostack--open-activity' parses."
+  (if (eq (plist-get artifact :kind) 'activity-log)
       (zerostack--open-activity (plist-get artifact :path))
     (find-file (plist-get artifact :path))
     (when (eq (plist-get artifact :kind) 'live-tool-output)
