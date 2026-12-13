@@ -35,9 +35,9 @@ pub fn build_static_preamble() -> String {
     preamble.push_str(crate::agent::prompt::CODE_SEARCH_PROMPT);
     #[cfg(feature = "memory")]
     preamble.push_str(crate::agent::prompt::MEMORY_TOOLS_PROMPT);
-    // Persistent mode adds a time budget to the static part: it holds for the
-    // whole session, so it belongs with the prompt and not in a section.
-    if let Some(section) = crate::agent::persistent::section(std::time::SystemTime::now()) {
+    // The `persistent` effort adds a time budget to the static part: it holds for
+    // the whole agent, so it belongs with the prompt and not in a section.
+    if let Some(section) = crate::agent::persistent::section() {
         preamble.push_str(&section);
     }
     preamble

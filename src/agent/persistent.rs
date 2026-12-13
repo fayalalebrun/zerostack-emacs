@@ -1,16 +1,17 @@
-//! Persistent mode: a turn budget, a deadline, and a refresh cadence.
+//! The budget half of the `persistent` reasoning effort.
 //!
-//! The catalog describes this as a reasoning effort (`persistent`) on a model
-//! that supports long, self-directed work. The harness has to hold up its half:
-//! tell the model how much time it has, when the deadline is, and how often to
-//! re-state its plan.
+//! `persistent` is one value in a model's `supported_reasoning_levels`. Selecting
+//! it is the whole switch: there is no separate mode, no enable flag, and no
+//! refusal message of its own. A model that does not list the effort fails
+//! effort validation exactly as `xhigh` fails on a model without it.
 //!
-//! Installation is deliberately strict. If the model does not advertise the
-//! `persistent` effort, the mode stays off and the caller is told why. Half a
-//! persistent mode, on a model that will not accept the effort, is worse than
-//! none: the prompt would promise a budget the backend ignores.
+//! What the harness adds is arithmetic and a prompt section: how long the work
+//! may take, when it must stop, and how often to re-state the plan. The budget
+//! starts when the effort is first resolved for an agent and is cleared when the
+//! effort changes, so switching effort mid-session works and nothing has to be
+//! uninstalled.
 
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
@@ -19,7 +20,7 @@ use serde::Deserialize;
 pub const DEFAULT_BUDGET_SECONDS: u64 = 1800;
 pub const DEFAULT_REFRESH_SECONDS: u64 = 300;
 
-/// One session's persistent-mode budget.
+/// One agent's budget for the effort.
 #[derive(Debug, Clone)]
 pub struct Budget {
     pub started_at: SystemTime,
@@ -44,6 +45,8 @@ impl Budget {
     }
 }
 
+/// Optional tuning. The effort alone activates the budget; these keys only
+/// change its size.
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct Settings {
     #[serde(default = "default_budget")]
@@ -83,46 +86,59 @@ impl Settings {
     }
 }
 
-static ACTIVE: OnceLock<Budget> = OnceLock::new();
+static ACTIVE: Mutex<Option<Budget>> = Mutex::new(None);
 
-/// Turn persistent mode on for this process.
+/// Bring the budget in line with the resolved effort.
 ///
-/// Returns `Ok(())` when the budget was installed, and `Err(reason)` when it was
-/// not. The caller reports the reason instead of silently pretending.
-pub fn install(model: &str, enabled: bool, settings: &Settings) -> Result<(), String> {
-    if !enabled {
-        return Err("persistent mode is disabled in configuration".to_string());
+/// Returns whether the effort is now active. Called from effort resolution, which
+/// runs immediately before every agent build, so:
+///
+/// - a persistent effort with no budget running starts one,
+/// - a persistent effort with a budget running keeps it, because resolution runs
+///   many times per session and must not restart the clock,
+/// - any other effort clears it.
+pub fn activate(effort: Option<&str>, settings: &Settings) -> bool {
+    let mut guard = ACTIVE.lock().unwrap_or_else(|error| error.into_inner());
+    if effort != Some("persistent") {
+        *guard = None;
+        return false;
     }
-    if !crate::agent::model_caps::supports_persistent(model) {
-        return Err(format!(
-            "{model} does not advertise the persistent reasoning effort"
-        ));
+    if guard.is_none() {
+        *guard = Some(settings.budget());
     }
-    ACTIVE
-        .set(settings.budget())
-        .map_err(|_| "persistent mode was already installed".to_string())
+    true
 }
 
-pub fn active() -> Option<&'static Budget> {
-    ACTIVE.get()
+/// Forget the budget, as an effort change away from persistent does.
+pub fn deactivate() {
+    *ACTIVE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+pub fn active() -> Option<Budget> {
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
 }
 
 pub fn is_active() -> bool {
-    ACTIVE.get().is_some()
+    ACTIVE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some()
 }
 
 /// The developer section that describes the budget to the model.
 ///
-/// `None` when persistent mode is off, so a session that is not in the mode
-/// carries no trace of it in the prompt.
-pub fn section(now: SystemTime) -> Option<String> {
-    let budget = ACTIVE.get()?;
-    let remaining = budget.remaining(now).as_secs();
-    let deadline = budget.deadline_epoch_seconds();
+/// The deadline is absolute on purpose. A "remaining" figure would be a snapshot
+/// taken when the prompt was built, and a stale countdown is worse than an
+/// absolute time the model can compare against the clock in its tool output.
+pub fn section() -> Option<String> {
+    let budget = active()?;
     Some(format!(
         "<persistent_mode>\n\
          You are working to a time budget, not to a single reply.\n\
-         Budget: {total} s. Remaining: {remaining} s. Deadline: {deadline} (Unix seconds).\n\
+         Budget: {total} s. Deadline: {deadline} (Unix seconds).\n\
          Re-state your plan and progress every {refresh} s of work, and keep the todo list current so a \
          dropped turn can be resumed from it.\n\
          Use `sleep` to wait for builds and long commands instead of polling in a loop.\n\
@@ -130,5 +146,6 @@ pub fn section(now: SystemTime) -> Option<String> {
          </persistent_mode>\n",
         total = budget.budget.as_secs(),
         refresh = budget.refresh.as_secs(),
+        deadline = budget.deadline_epoch_seconds(),
     ))
 }

@@ -1122,16 +1122,24 @@ The `/advisor` slash command provides runtime control:
 
 ## Persistent mode
 
-Persistent mode gives the agent a time budget for long, self-directed work. It is
-opt-in, and it only takes effect on a model that advertises the `persistent`
-reasoning effort in the model catalog. On any other model zerostack refuses to
-install it and prints the reason, so the prompt never promises a budget the
-backend ignores. Check with `--print-config`: `gpt-6.3-astra` advertises the
-effort; the models served to most accounts today do not.
+`persistent` is a reasoning effort, not a separate mode. Select it like any other
+effort:
+
+```sh
+zerostack --reasoning-effort persistent
+# or, for every session
+[reasoning-effort]
+persistent = true
+```
+
+Which models accept it is decided by the model catalog's
+`supported_reasoning_levels`, not by zerostack. On a model that does not list it,
+validation rejects the value exactly as it rejects `xhigh` on a model without
+that effort, so there is no separate refusal path and no flag to turn on.
+`gpt-6.3-astra` lists it; the models served to most accounts today do not, so
+selecting it there is rejected.
 
 ```toml
-persistent-mode = true
-
 [persistent]
 budget-seconds = 1800    # default
 refresh-seconds = 300    # default, clamped to 30..=budget
@@ -1139,12 +1147,18 @@ refresh-seconds = 300    # default, clamped to 30..=budget
 
 | Key | Meaning |
 |---|---|
-| `persistent-mode` | Turn the mode on. Default `false` |
 | `persistent.budget-seconds` | Total time for the session's work. Minimum `60` |
 | `persistent.refresh-seconds` | How often the model re-states plan and progress. Clamped to `30..=budget-seconds` |
 
-When the mode is active the system prompt gains a `<persistent_mode>` section
-with the total budget, the remaining seconds, the deadline as Unix seconds, the
-refresh cadence, the instruction to keep the todo list current so a dropped turn
-can resume, the `sleep` tool, and the instruction to stop starting new work near
-the deadline.
+When the effort is selected the system prompt gains a `<persistent_mode>` section
+with the total budget, the deadline as Unix seconds, the refresh cadence, the
+instruction to keep the todo list current so a dropped turn can resume, the
+`sleep` tool, and the instruction to stop starting new work near the deadline.
+The deadline is absolute, not a countdown: a figure computed when the prompt was
+built would go stale, and a stale countdown is worse than a time the model can
+compare against a clock it reads from a tool.
+
+The budget starts when the effort is first resolved for an agent and is kept
+while the effort is unchanged, so resolution can run many times per session
+without restarting the clock. Changing the effort away from `persistent` clears
+it, which is why the effort can be switched mid-session.

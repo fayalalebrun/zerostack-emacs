@@ -221,6 +221,14 @@ pub fn auto_compact_token_limit(slug: &str) -> Option<u64> {
     lookup(slug).and_then(|m| m.auto_compact_token_limit.filter(|limit| *limit > 0))
 }
 
+/// The reasoning efforts the catalog advertises for `slug`.
+///
+/// `None` means the catalog does not describe the model, so the caller must
+/// fall back to its baked table rather than assuming the model takes nothing.
+pub fn reasoning_efforts(slug: &str) -> Option<&'static [ReasoningLevel]> {
+    lookup(slug).map(|model| model.supported_reasoning_levels.as_slice())
+}
+
 /// Whether the catalog advertises a reasoning effort named `effort`.
 pub fn supports_reasoning_effort(slug: &str, effort: &str) -> bool {
     lookup(slug).is_some_and(|m| {

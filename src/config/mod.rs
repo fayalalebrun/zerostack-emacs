@@ -48,10 +48,8 @@ pub struct Config {
         rename = "use-live-model-catalog"
     )]
     pub use_live_model_catalog: Option<bool>,
-    /// Persistent mode: a time budget for long, self-directed work. Only takes
-    /// effect when the model advertises the `persistent` reasoning effort.
-    #[serde(skip_serializing_if = "Option::is_none", rename = "persistent-mode")]
-    pub persistent_mode: Option<bool>,
+    /// Tuning for the `persistent` reasoning effort. The effort itself is the
+    /// switch; this only changes the size of the budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent: Option<crate::agent::persistent::Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,6 +362,7 @@ impl Config {
         qm: &HashMap<String, types::QuickModelConfig>,
     ) -> Option<CompactString> {
         if !crate::provider::supports_reasoning_effort(provider, model_id) {
+            crate::agent::persistent::deactivate();
             return None;
         }
         let quick_effort = qm.values().find_map(|qmc| {
@@ -371,13 +370,23 @@ impl Config {
                 .then(|| qmc.reasoning_effort.as_deref())
                 .flatten()
         });
-        let effort = cli
+        let configured = cli
             .reasoning_effort
             .as_deref()
             .or(quick_effort)
-            .or(self.reasoning_effort.as_deref())?;
-        crate::provider::normalize_reasoning_effort_value(provider, model_id, effort)
-            .map(CompactString::new)
+            .or(self.reasoning_effort.as_deref());
+        // Resolve without an early return: the budget must be cleared when the
+        // effort is unset, not only when it changes to another value.
+        let resolved = configured.and_then(|effort| {
+            crate::provider::normalize_reasoning_effort_value(provider, model_id, effort)
+        });
+        // Every caller resolves the effort as an argument to the agent build, so this
+        // is the one place that knows which effort the next turn will use. The
+        // persistent budget follows it: started here, kept while unchanged, and
+        // cleared when the effort moves away from it.
+        let settings = self.persistent.clone().unwrap_or_default();
+        crate::agent::persistent::activate(resolved, &settings);
+        resolved.map(CompactString::new)
     }
 
     pub fn resolve_compact_enabled(&self) -> bool {

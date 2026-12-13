@@ -118,8 +118,8 @@ pub struct Cli {
 
     #[arg(
         long = "reasoning-effort",
-        value_parser = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max"],
-        help = "OpenAI reasoning effort for supported models (off/none, low, medium, high, xhigh, max)"
+        value_parser = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"],
+        help = "Reasoning effort for supported models (off/none, low, medium, high, xhigh, max, persistent)"
     )]
     pub reasoning_effort: Option<String>,
 

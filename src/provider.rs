@@ -1017,13 +1017,16 @@ fn opencode_go_reasoning_params(
 }
 
 pub fn supports_reasoning_effort(provider: &str, model: &str) -> bool {
-    !supported_reasoning_efforts(provider, model).is_empty()
+    match crate::agent::model_caps::reasoning_efforts(model) {
+        Some(levels) => !levels.is_empty(),
+        None => !supported_reasoning_efforts(provider, model).is_empty(),
+    }
 }
 
 pub(crate) fn valid_reasoning_effort(effort: &str) -> bool {
     matches!(
         effort,
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
     )
 }
 
@@ -1031,6 +1034,11 @@ pub(crate) fn supports_reasoning_effort_value(provider: &str, model: &str, effor
     let Some(effort) = canonical_reasoning_effort(effort) else {
         return false;
     };
+    // The catalog is the authority when it describes the model: it is the
+    // provider's own statement of which efforts it accepts.
+    if let Some(levels) = crate::agent::model_caps::reasoning_efforts(model) {
+        return levels.iter().any(|level| level.effort == effort);
+    }
     if !supports_reasoning_effort(provider, model) {
         return false;
     }
@@ -1055,6 +1063,8 @@ fn canonical_reasoning_effort(effort: &str) -> Option<&'static str> {
         "high" => Some("high"),
         "xhigh" => Some("xhigh"),
         "max" => Some("max"),
+        // A capability, not a mode: the catalog lists it for models that take it.
+        "persistent" => Some("persistent"),
         _ => None,
     }
 }
@@ -2542,13 +2552,27 @@ mod opencode_go_tests;
 #[cfg(test)]
 mod tests {
     use super::{
-        OpenCodeGoApi, OpenCodeGoHttpClient, ensure_codex_instructions,
-        normalize_reasoning_effort_value, opencode_go_api, opencode_go_reasoning_params,
-        openrouter_anthropic_routing, parse_opencode_go_models, supported_reasoning_efforts,
-        supports_reasoning_effort_value,
+        OpenCodeGoApi, OpenCodeGoHttpClient, canonical_reasoning_effort, ensure_codex_instructions,
+        normalize_reasoning_effort_value, openai_reasoning_params, opencode_go_api,
+        opencode_go_reasoning_params, openrouter_anthropic_routing, parse_opencode_go_models,
+        supported_reasoning_efforts, supports_reasoning_effort_value, valid_reasoning_effort,
     };
     use bytes::Bytes;
     use serde_json::json;
+
+    #[test]
+    fn persistent_is_an_effort_and_travels_in_the_request() {
+        // `persistent` is a capability of the model, not a harness mode: it must
+        // be accepted, canonicalized, and forwarded like any other effort. Which
+        // models accept it is decided by the catalog, not by this list.
+        assert!(valid_reasoning_effort("persistent"));
+        assert_eq!(canonical_reasoning_effort("persistent"), Some("persistent"));
+        assert_eq!(
+            openai_reasoning_params(Some("persistent")),
+            Some(json!({ "reasoning": { "effort": "persistent" } }))
+        );
+        assert_eq!(openai_reasoning_params(Some("not-an-effort")), None);
+    }
 
     #[test]
     fn codex_service_tier_config_is_typed_and_optional() {
