@@ -1016,6 +1016,18 @@ fn opencode_go_reasoning_params(
     }
 }
 
+/// Whether this provider route can carry an audio part at all.
+///
+/// The model is only half the answer. The wire is the other half: rig encodes
+/// audio as `input_audio` on OpenAI chat completions, and the Responses API used
+/// by the codex route has no audio part, so rig substitutes a text placeholder
+/// ("(audio omitted: the provider cannot receive it in this form)") instead of
+/// the recording. A model that accepts audio on a route that cannot carry it
+/// hears nothing, and nothing fails, which is the worst combination.
+pub fn provider_carries_audio(provider: &str) -> bool {
+    matches!(provider, "openai" | "opencode-go")
+}
+
 pub fn supports_reasoning_effort(provider: &str, model: &str) -> bool {
     match crate::agent::model_caps::reasoning_efforts(model) {
         Some(levels) => !levels.is_empty(),

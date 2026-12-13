@@ -376,8 +376,8 @@ mod modality_gate {
         // The catalog is authoritative when it knows the model.
         let audio = audio_attachment();
         let image = image_attachment();
-        let accepts_audio = model_accepts("gpt-6.2-astra", &audio);
-        let accepts_image = model_accepts("gpt-6.2-astra", &image);
+        let accepts_audio = model_accepts("openai", "gpt-6.2-astra", &audio);
+        let accepts_image = model_accepts("openai", "gpt-6.2-astra", &image);
         assert!(accepts_image, "the astra models accept images");
         assert!(!accepts_audio, "the astra models are text and image only");
     }
@@ -387,10 +387,12 @@ mod modality_gate {
         // An absent catalog entry is ignorance, not a refusal: dropping user
         // media on a guess would lose work.
         assert!(model_accepts(
+            "openai",
             "some-model-not-in-any-catalog",
             &audio_attachment()
         ));
         assert!(model_accepts(
+            "openai",
             "some-model-not-in-any-catalog",
             &image_attachment()
         ));
@@ -399,7 +401,7 @@ mod modality_gate {
     #[test]
     fn filtering_reports_every_refused_item_and_keeps_the_rest() {
         let refused = vec![media("a.wav"), media("b.wav")];
-        let (kept, warnings) = filter_for_model("gpt-6.2-astra", refused);
+        let (kept, warnings) = filter_for_model("openai", "gpt-6.2-astra", refused);
         assert!(kept.is_empty());
         assert_eq!(warnings.len(), 2);
         assert!(
@@ -408,14 +410,16 @@ mod modality_gate {
         );
         assert!(warnings[0].contains("a.wav"), "{warnings:?}");
 
-        let (kept, warnings) =
-            filter_for_model("some-model-not-in-any-catalog", vec![media("c.wav")]);
+        let (kept, warnings) = filter_for_model(
+            "openai",
+            "some-model-not-in-any-catalog",
+            vec![media("c.wav")],
+        );
         assert_eq!(kept.len(), 1);
         assert!(warnings.is_empty());
     }
 }
 
-#[cfg(feature = "multimodal")]
 #[cfg(feature = "multimodal")]
 mod audio_delivery {
     use crate::extras::multimodal::{
@@ -560,5 +564,66 @@ mod audio_delivery {
             "the model must be told the recording is gone: {summary}"
         );
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(feature = "multimodal")]
+mod transport_gate {
+    use crate::extras::multimodal::{filter_for_model, media_refusal};
+    use crate::session::AttachmentKind;
+
+    #[test]
+    fn a_route_without_an_audio_part_refuses_audio_even_when_the_model_accepts_it() {
+        // This is the bug: gpt-6.3-astra accepts audio, the codex route cannot
+        // carry it, and rig replaces the part with a text placeholder. Nothing
+        // fails, so the model hears silence and reports exactly that.
+        let reason = media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Audio)
+            .expect("the codex route cannot carry audio");
+        assert!(reason.contains("route"), "{reason}");
+        assert!(reason.contains("cannot carry audio"), "{reason}");
+    }
+
+    #[test]
+    fn a_chat_completions_route_carries_audio_the_model_accepts() {
+        assert_eq!(
+            media_refusal("openai", "gpt-6.3-astra", AttachmentKind::Audio),
+            None,
+            "chat completions encodes input_audio"
+        );
+    }
+
+    #[test]
+    fn the_model_side_still_refuses_audio_where_the_catalog_says_no() {
+        let reason = media_refusal("openai", "gpt-6.2-astra", AttachmentKind::Audio)
+            .expect("gpt-6.2-astra is text and image only");
+        assert!(reason.contains("does not accept audio"), "{reason}");
+    }
+
+    #[test]
+    fn images_are_not_affected_by_the_audio_route_limit() {
+        assert_eq!(
+            media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Image),
+            None
+        );
+    }
+
+    #[test]
+    fn filtering_names_the_reason_it_dropped_media() {
+        let (kept, warnings) = filter_for_model(
+            "openai-codex",
+            "gpt-6.3-astra",
+            vec![crate::extras::multimodal::MediaAttachment::Audio {
+                path: std::path::PathBuf::from("mic-left.wav"),
+                data: vec![0, 1, 2],
+                mime: "audio/wav".to_string(),
+            }],
+        );
+        assert!(kept.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("mic-left.wav"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("cannot carry audio"),
+            "the warning must name the transport, not just the model: {warnings:?}"
+        );
     }
 }

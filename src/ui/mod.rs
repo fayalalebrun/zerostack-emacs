@@ -450,7 +450,7 @@ async fn start_main_run(
         // a silent drop reads as the model ignoring the attachment.
         let drained = session.drain_media();
         let (media, mut refused) =
-            crate::extras::multimodal::filter_for_model(&session.model, drained);
+            crate::extras::multimodal::filter_for_model(&session.provider, &session.model, drained);
         for warning in refused.drain(..) {
             tracing::warn!("{warning}");
             attachments_refused.push(warning);

@@ -243,17 +243,43 @@ pub fn load_attachment(path: &Path) -> std::io::Result<MediaAttachment> {
     })
 }
 
-/// Whether the active model accepts this attachment's modality.
+/// Why a piece of media cannot be delivered, or `None` when it can.
 ///
-/// A model the catalog does not describe accepts everything: the catalog is
-/// optional, and an unknown model is not a text-only model.
-pub fn model_accepts(model: &str, attachment: &SessionAttachment) -> bool {
+/// Both halves must agree. The model decides from the catalog, and the provider
+/// decides from its wire: rig encodes audio on chat completions and has no audio
+/// part on the Responses API, where it substitutes a text placeholder. Reporting
+/// only the model half is what made a recording look attached while the model
+/// heard silence.
+pub fn media_refusal(
+    provider: &str,
+    model: &str,
+    kind: crate::session::AttachmentKind,
+) -> Option<String> {
     use crate::session::AttachmentKind;
-    match attachment.kind {
-        AttachmentKind::Audio => crate::agent::model_caps::audio_support(model).unwrap_or(true),
-        AttachmentKind::Image => crate::agent::model_caps::image_support(model).unwrap_or(true),
-        AttachmentKind::Document | AttachmentKind::Other => true,
+    match kind {
+        AttachmentKind::Audio => {
+            let model_ok = crate::agent::model_caps::audio_support(model).unwrap_or(true);
+            if !model_ok {
+                return Some(format!("{model} does not accept audio input"));
+            }
+            if !crate::provider::provider_carries_audio(provider) {
+                return Some(format!(
+                    "the {provider} route cannot carry audio (no audio part on its wire)"
+                ));
+            }
+            None
+        }
+        AttachmentKind::Image => {
+            let model_ok = crate::agent::model_caps::image_support(model).unwrap_or(true);
+            (!model_ok).then(|| format!("{model} does not accept image input"))
+        }
+        AttachmentKind::Document | AttachmentKind::Other => None,
     }
+}
+
+/// Whether the route can deliver this attachment.
+pub fn model_accepts(provider: &str, model: &str, attachment: &SessionAttachment) -> bool {
+    media_refusal(provider, model, attachment.kind).is_none()
 }
 
 /// Split freshly loaded media into what the model can accept and what it cannot.
@@ -261,6 +287,7 @@ pub fn model_accepts(model: &str, attachment: &SessionAttachment) -> bool {
 /// Returns the accepted media and one warning per refused item. The warnings are
 /// for the user: silent dropping would look like a model that ignored them.
 pub fn filter_for_model(
+    provider: &str,
     model: &str,
     media: Vec<MediaAttachment>,
 ) -> (Vec<MediaAttachment>, Vec<String>) {
@@ -272,18 +299,8 @@ pub fn filter_for_model(
             MediaAttachment::Audio { .. } => crate::session::AttachmentKind::Audio,
             MediaAttachment::Document { .. } => crate::session::AttachmentKind::Document,
         };
-        let supported = match kind {
-            crate::session::AttachmentKind::Audio => {
-                crate::agent::model_caps::audio_support(model).unwrap_or(true)
-            }
-            crate::session::AttachmentKind::Image => {
-                crate::agent::model_caps::image_support(model).unwrap_or(true)
-            }
-            crate::session::AttachmentKind::Document | crate::session::AttachmentKind::Other => {
-                true
-            }
-        };
-        if supported {
+        let refusal = media_refusal(provider, model, kind);
+        if refusal.is_none() {
             accepted.push(attachment);
         } else {
             let name = match &attachment {
@@ -295,14 +312,11 @@ pub fn filter_for_model(
                     .unwrap_or("attachment")
                     .to_string(),
             };
-            let modality = match kind {
-                crate::session::AttachmentKind::Audio => "audio",
-                _ => "images",
-            };
-            warnings.push(format!(
-                "{} does not accept {modality} input; dropped {name}",
-                model
-            ));
+            let reason = refusal.unwrap_or_default();
+            // The warning names the reason, not the modality: "no audio part on
+            // its wire" and "does not accept audio input" are different problems
+            // with different fixes.
+            warnings.push(format!("dropped {name}: {reason}"));
         }
     }
     (accepted, warnings)
