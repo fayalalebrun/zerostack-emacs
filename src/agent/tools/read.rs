@@ -37,6 +37,16 @@ fn source_artifact(path: &str, contents: String, truncated: bool) -> crate::even
     }
 }
 
+/// Largest recording sent inline in one request.
+///
+/// A data URI is base64, so the request body is a third larger than the file,
+/// and a long uncompressed recording reaches that quickly: 10 minutes of 16 kHz
+/// mono WAV is 19 MB, or 25 MB inline. Refusing above this point with
+/// instructions is better than a request the provider rejects, which the model
+/// cannot diagnose from the error alone. Compressed formats are far smaller, so
+/// the usual fix is one ffmpeg line.
+const MAX_INLINE_AUDIO_BYTES: u64 = 8 * 1024 * 1024;
+
 pub struct ReadTool {
     pub permission: Option<PermCheck>,
     pub ask_tx: Option<AskSender>,
@@ -148,6 +158,22 @@ impl Tool for ReadTool {
                     return Err(ToolError::Msg(format!(
                         "Audio file too large ({file_size} bytes). Maximum is {} bytes.",
                         crate::extras::multimodal::MAX_MEDIA_BYTES
+                    )));
+                }
+                // The recording travels inline as base64, which inflates it by a
+                // third, and the provider is the one that decides how large a
+                // request it will take. Refusing here with instructions beats a
+                // rejected request the model cannot diagnose.
+                if file_size > MAX_INLINE_AUDIO_BYTES {
+                    let megabytes = file_size as f64 / (1024.0 * 1024.0);
+                    let advice = if mime == "audio/wav" || mime == "audio/aiff" {
+                        "This format is uncompressed: convert it to mono 16 kHz mp3 or ogg and read that."
+                    } else {
+                        "Trim it, or split it, and read the shorter file."
+                    };
+                    return Err(ToolError::Msg(format!(
+                        "Audio file is {megabytes:.1} MB, above the {limit} MB inline limit for a single recording. {advice} If ffmpeg is available you can convert it with the shell tool, for example: ffmpeg -i <file> -ac 1 -ar 16000 -b:a 32k out.mp3",
+                        limit = MAX_INLINE_AUDIO_BYTES / (1024 * 1024)
                     )));
                 }
                 crate::extras::multimodal::remember_pending_media(
@@ -479,5 +505,59 @@ mod tests {
 
         assert!(error.to_string().contains("UTF-8") || error.to_string().contains("utf-8"));
         std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(all(test, feature = "multimodal"))]
+mod audio_size_tests {
+    use super::*;
+
+    /// A sparse WAV of `bytes` length: the header is real, the rest is a hole.
+    fn sparse_wav(bytes: u64) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("zerostack-read-big-{}.wav", uuid::Uuid::new_v4()));
+        let mut header = Vec::new();
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(b"WAVEfmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&16000u32.to_le_bytes());
+        header.extend_from_slice(&32000u32.to_le_bytes());
+        header.extend_from_slice(&2u16.to_le_bytes());
+        header.extend_from_slice(&16u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&0u32.to_le_bytes());
+        // Write the header first, then extend to `bytes`: std::fs::write truncates,
+        // so the other order leaves a 24-byte file.
+        std::fs::write(&path, &header).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(bytes).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn an_oversized_recording_is_refused_with_advice() {
+        let path = sparse_wav(MAX_INLINE_AUDIO_BYTES + 1);
+        let tool = ReadTool::new(None, None, None, 2000);
+        let error = tool
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                ReadArgs {
+                    path: path.to_string_lossy().to_string(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await
+            .expect_err("a recording above the inline limit is refused");
+        let message = format!("{error:?}");
+        assert!(message.contains("inline limit"), "{message}");
+        assert!(
+            message.contains("ffmpeg"),
+            "the model needs an actionable instruction: {message}"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }
