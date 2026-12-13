@@ -573,12 +573,20 @@ mod transport_gate {
     use crate::session::AttachmentKind;
 
     #[test]
-    fn a_route_without_an_audio_part_refuses_audio_even_when_the_model_accepts_it() {
-        // This is the bug: gpt-6.3-astra accepts audio, the codex route cannot
-        // carry it, and rig replaces the part with a text placeholder. Nothing
-        // fails, so the model hears silence and reports exactly that.
-        let reason = media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Audio)
-            .expect("the codex route cannot carry audio");
+    fn the_patched_codex_route_carries_audio_the_model_accepts() {
+        // Before the vendored rig-core patch this returned a refusal: the
+        // Responses encoder had no audio part, so rig swapped in a placeholder
+        // and the model heard silence without any error.
+        assert_eq!(
+            media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Audio),
+            None
+        );
+    }
+
+    #[test]
+    fn a_route_without_an_audio_part_still_refuses_it() {
+        let reason = media_refusal("anthropic", "gpt-6.3-astra", AttachmentKind::Audio)
+            .expect("the anthropic wire cannot carry audio");
         assert!(reason.contains("route"), "{reason}");
         assert!(reason.contains("cannot carry audio"), "{reason}");
     }
@@ -610,7 +618,7 @@ mod transport_gate {
     #[test]
     fn filtering_names_the_reason_it_dropped_media() {
         let (kept, warnings) = filter_for_model(
-            "openai-codex",
+            "anthropic",
             "gpt-6.3-astra",
             vec![crate::extras::multimodal::MediaAttachment::Audio {
                 path: std::path::PathBuf::from("mic-left.wav"),

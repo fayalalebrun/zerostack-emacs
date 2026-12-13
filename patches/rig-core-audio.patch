@@ -1,0 +1,42 @@
+--- a/src/providers/openai/responses_api/mod.rs
++++ b/src/providers/openai/responses_api/mod.rs
+@@ -187,7 +187,24 @@
+                         UserContent::Document(document) => {
+                             document_part(document).ok_or_else(|| unsendable("document"))?
+                         }
+-                        UserContent::Audio(_) => return Err(unsendable("audio")),
++                        // ZeroStack patch: the Responses API accepts inline audio, so send it
++                        // instead of failing the request. Upstream rig rejects it here and the
++                        // history shaper then substitutes a text placeholder.
++                        UserContent::Audio(audio) => {
++                            let DocumentSourceKind::Base64(data) = &audio.data else {
++                                return Err(unsendable("audio"));
++                            };
++                            json!({
++                                "type": "input_audio",
++                                "input_audio": {
++                                    "data": data,
++                                    "format": match &audio.media_type {
++                                        Some(kind) => json!(kind),
++                                        None => json!("wav"),
++                                    },
++                                }
++                            })
++                        }
+                         UserContent::Video(_) => return Err(unsendable("video")),
+                     };
+                     items.push(object! {"type": "message", "role": "user", "content": vec![part]});
+--- a/src/providers/openai/responses_api/wire.rs
++++ b/src/providers/openai/responses_api/wire.rs
+@@ -284,7 +284,10 @@
+         let quirks = &self.provider.dialect.quirks;
+         let file_ids = quirks.accepts_file_ids;
+         match media {
+-            Media::Image(_, Place::Assistant) | Media::Audio(_) | Media::Video(_) => false,
++            // ZeroStack patch: inline base64 audio is encodable, so the history
++            // shaper must keep the part instead of replacing it with a placeholder.
++            Media::Image(_, Place::Assistant) | Media::Video(_) => false,
++            Media::Audio(audio) => matches!(audio.data, Source::Base64(_)),
+             Media::Image(image, _) => {
+                 super::image_part(image).is_some()
+                     && (!matches!(image.data, Source::FileId(_))

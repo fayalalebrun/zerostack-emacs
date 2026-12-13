@@ -1025,7 +1025,12 @@ fn opencode_go_reasoning_params(
 /// the recording. A model that accepts audio on a route that cannot carry it
 /// hears nothing, and nothing fails, which is the worst combination.
 pub fn provider_carries_audio(provider: &str) -> bool {
-    matches!(provider, "openai" | "opencode-go")
+    // The codex route is included because this tree patches its encoder: the
+    // vendored rig-core sends inline `input_audio` on the Responses API.
+    matches!(
+        provider,
+        "openai" | "opencode-go" | "openai-codex" | "codex"
+    )
 }
 
 pub fn supports_reasoning_effort(provider: &str, model: &str) -> bool {

@@ -1,0 +1,292 @@
+# Rig
+Rig is a Rust library for building LLM-powered applications that focuses on ergonomics and modularity.
+
+More information about this crate can be found in the [crate documentation](https://docs.rs/rig-core/latest/rig_core/).
+## Table of contents
+
+- [Rig](#rig)
+  - [Table of contents](#table-of-contents)
+  - [Features](#features)
+  - [Installation](#installation)
+  - [WASM target support](#wasm-target-support)
+  - [Simple example:](#simple-example)
+  - [Integrations](#integrations)
+  - [Who is using Rig?](#who-is-using-rig)
+
+## Features
+- Portable contracts for agent runtimes, including completions, messages, conversations, and tools
+- `conversation`: one conversation type with stable message ids, authors, asides, branches and a change log a store replays; `rig-memory` saves it
+- Provider facts a host acts on: calls a provider cut off, prefill support, foreign reasoning
+- `Model::check`: a dry run that lists the options a model would drop
+- Full [GenAI Semantic Convention](https://opentelemetry.io/docs/specs/semconv/gen-ai/) compatibility
+- 20+ model providers, all under one singular unified interface
+- Built-in providers selectable as data: `Catalog::connect("anthropic/claude-opus-5-5")` builds a model from a `vendor/model` reference with the key from the environment, in the protocol family the model catalog names, and the model encodes and prices with that catalog's facts. `providers::registry` references name a model or carry a whole typed configuration, and both round-trip through serde without a credential. Model references discard embedded credentials and reject empty identifiers; a configuration's `id()` returns a catalog selection only when its dialect name is registered. Providers outside this catalog can use a `Model` and `ModelAdapter` directly.
+- A model catalog an application can correct: lay a fetched copy of models.dev (`Catalog::from_models_dev`, which skips what it cannot read) and the user's override file (`Catalog::from_overrides`, which rejects a misspelt vendor, field or model id with a "did you mean" hint) over `Catalog::builtin()` with `with_models_dev` (which keeps rig's hand-reviewed facts) and `with_overrides`, and connect through the result.
+- `catalog::Connector`: reach a catalog's models by `vendor/model`, with keys or a sign-in
+- 10+ vector store integrations, all under one singular unified interface
+- Full support for LLM completion and embedding workflows
+- Support for transcription, audio generation and image generation model capabilities
+- Integrate LLMs in your app with minimal boilerplate
+- Builds for browser WASM (`wasm32-unknown-unknown`); WASI is not supported
+
+## Installation
+```bash
+cargo add rig-core --features reqwest
+```
+
+The `reqwest` feature gives provider clients a default HTTP transport, so
+`OpenAI::from_env()` needs no client of yours. Without it, pass a transport
+with `OpenAIConfig::from_env()?.connect(http)`.
+
+`rig-core` no longer forces serde_json's `preserve_order` or
+`float_roundtrip` features. Without them, JSON object keys sort by name,
+including schema properties and JSON text embedded in prompts, embeddings
+and tool results. Parsing floating-point numbers can change their low bits.
+To restore the previous configuration, add this to your application's
+`Cargo.toml` dependencies:
+
+```toml
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+```
+
+Cargo unifies features across dependencies. `rig-cassette` with `traffic`
+(and therefore `rig-traffic`) still enables both features.
+`rig-mcp-client` and `rig-mongodb` through BSON still enable `preserve_order`. These are
+application-level serde_json choices; Rig has no forwarding feature.
+
+Native calls with float arguments store a projection baseline beside their
+provider item. Its floats pass through the same JSON parser as the arguments
+on each load, so repeated float drift does not stale an unedited item. Integers
+are encoded as text, with distinct markers for integers and strings, so a store
+that rounds a large integer still invalidates the item. Saving preserves the
+baseline and records edits before parsing can make adjacent floats equal. Calls
+without floats need only the existing fingerprint. Older fingerprint-only
+records keep their previous validation and can become stale when float parsing
+changes their canonical values.
+
+## WASM target support
+
+`rig-core` supports the browser-oriented `wasm32-unknown-unknown` target. When
+the `pdf` feature is enabled, the host must provide the Web Crypto API's
+`Crypto.getRandomValues` implementation, as modern browsers, Web Workers, and
+Node.js 19 or later do. WASI targets are not supported.
+
+## Simple example
+```rust
+use rig_core::{
+    completion::CompletionRequest,
+    providers::openai::{self, OpenAI},
+};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The client reads `OPENAI_API_KEY` and sends through the bundled reqwest
+    // client (rig-core's `reqwest` feature). A config's `connect(http)` uses another.
+    let model = OpenAI::from_env()?.completion(openai::GPT_5_2);
+
+    let response = model
+        .call(CompletionRequest::new("Who are you?").temperature(0.2))
+        .await?;
+    println!("{}", response.text());
+
+    Ok(())
+}
+```
+Note using `#[tokio::main]` requires you enable tokio's `macros` and `rt-multi-thread` features
+or just `full` to enable all features (`cargo add tokio --features macros,rt-multi-thread`).
+
+You can find more examples in the repository-level `examples/` directory.
+Provider suites live under `crates/rig-cassette/tests/providers`, with live-only
+suites under `tests/providers`. Many provider-specific examples are ignored
+live integration tests in those suites. Run them with provider-specific targets
+such as `cargo test -p rig-cassette --features http,agent --test integration openai:: -- --ignored --test-threads=1`
+to avoid rate-limiting. More detailed walkthroughs are regularly published on
+our Dev.to blog and added to Rig's official documentation at [rig.rs/docs](https://rig.rs/docs).
+
+## Integrations
+Rig supports the following LLM providers out of the box:
+
+- Anthropic
+- Azure OpenAI
+- ChatGPT and GitHub Copilot auth-backed clients
+- Cohere
+- DeepSeek
+- Doubleword
+- Gemini
+- Groq
+- Hugging Face
+- Hyperbolic
+- llama.cpp (`llama-server`, and llamafile)
+- MiniMax
+- Mira
+- Mistral
+- Moonshot
+- Ollama (native, OpenAI-compatible and Anthropic-compatible)
+- OpenAI
+- OpenCode Zen and Go
+- OpenRouter
+- Perplexity
+- Together
+- Venice
+- Voyage AI
+- xAI
+- Xiaomi MiMo
+- Z.ai
+
+The built-in `rig_core::vector_store::in_memory_store::InMemoryVectorStore`
+stores serializable documents without requiring `Eq` or `Default`. Its custom
+ID callbacks accept closures that capture and mutate application state.
+
+Vector stores are available as separate companion-crates and as feature-gated modules on the root `rig` facade:
+
+```toml
+rig = { version = "0.47.0", features = ["lancedb", "fastembed"] }
+```
+
+- MongoDB: [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb)
+- LanceDB: [`rig-lancedb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-lancedb)
+- Neo4j: [`rig-neo4j`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-neo4j)
+- Qdrant: [`rig-qdrant`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-qdrant)
+- SQLite: [`rig-sqlite`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-sqlite)
+- SurrealDB: [`rig-surrealdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-surrealdb)
+- Milvus: [`rig-milvus`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-milvus)
+- ScyllaDB: [`rig-scylladb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-scylladb)
+- AWS S3Vectors: [`rig-s3vectors`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-s3vectors)
+- HelixDB: [`rig-helixdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-helixdb)
+- Cloudflare Vectorize: [`rig-vectorize`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vectorize)
+
+The following providers are available as separate companion-crates:
+
+- AWS Bedrock: [`rig-bedrock`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-bedrock)
+- Fastembed: [`rig-fastembed`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-fastembed)
+- Google Gemini gRPC: [`rig-gemini-grpc`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-gemini-grpc)
+- Google Vertex: [`rig-vertexai`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vertexai)
+
+## Who is using Rig?
+Companies, applications, libraries and articles built on Rig are listed in [awesome-rig](https://github.com/0xPlaygrounds/awesome-rig), a community-maintained list. Using Rig? Open a pull request there to add your project.
+
+## Provider selection persistence
+
+Registry references distinguish registered presets from explicit configurations.
+Qualified `vendor/format:model` strings remain unambiguous when a vendor gains
+another protocol family, but do not freeze preset defaults, endpoint availability,
+or model names. Explicit configurations retain host, route, and typed options and
+serialize as objects rather than lossy labels. References remove credentials;
+standalone configurations may hold them at runtime. Deserialization requires a
+self-describing format such as JSON.
+
+Copilot presets accept already-exchanged session tokens and derive their endpoint
+from those tokens. Explicit configurations keep their host and instruction
+placement. Token exchange and asynchronous SDK setup belong to the host. The
+catalog is not exhaustive: other models can use `ModelAdapter` directly.
+Registry-qualified names do not replace the provider names used in telemetry.
+
+## Provider implementation
+
+A provider has a serializable configuration (`OpenAIConfig`) and a client
+(`OpenAI`), the configuration on a transport. The client builds one `Model`
+per capability: the capability's wire, which says what to send and how to
+read the reply, on the client's transport. One driver runs every model.
+Chat-compatible dialects use the shared `Chat` wire and decoder with
+`Dialect` data and `BodyRewrite` hooks rather than duplicating request conversion.
+This keeps normalization, retry classification, and telemetry consistent.
+
+An operation (`wire::Operation`) names its request, event and response types,
+which event ends a reply, and the fold one reply's events pass through; it is
+written once, and every provider of it is interchangeable behind a `DynModel`.
+A crate outside Rig adds an operation and serves it with its own wire and
+decoder over HTTP, or with `driver::Local` and a transport of its own for an
+in-process runtime.
+
+Each wire encodes requests without transport access and creates a fresh decoder
+for each reply. Buffered and streaming replies use the same classifier and event
+mapping. A buffered response with a distinct shape is another classified event,
+not a separate normalization path. The driver owns framing and asynchronous I/O;
+decoders can be exercised directly with frames without opening a connection.
+Credentials stored in configuration use `Secret`, whose serialized redaction
+must be replaced with a credential when the host reloads the configuration.
+
+Construct normalized completion responses through their builders so finish
+reasons reconcile with tool output. Preserve unknown terminal reasons in `Other`,
+use the selected descriptor's provider name, and retain the decoded provider
+payload in `raw` for typed inspection without a second request. Preserve error
+bodies through `ProviderError::from_http_response` for failed HTTP responses and
+`ProviderError::from_provider_body` for error envelopes on successful HTTP
+responses.
+Credentials require redacted debug output. Provider changes need coverage for
+supported streaming, usage, tool and multimodal content, with examples and facade
+exposure matching the configured capabilities.
+
+Request serialization must use stable map ordering. Randomized `HashMap`
+iteration can change request bytes and serialized schemas embedded in prompts,
+reducing prefix-cache reuse. Compare raw serialized bytes when testing this;
+canonicalized cassette JSON can hide ordering differences. The JSON helpers sort
+map keys and recursively sort rendered values regardless of serde_json's
+`preserve_order` feature.
+
+## Anthropic prompt caching
+
+Manual caching marks the system prompt, final tool definition, and final message
+block. Automatic caching delegates the moving conversation breakpoint to the
+provider. Combined mode retains static-prefix markers within the four-marker
+budget, including any markers already supplied on provider-specific tools.
+The final request is validated after raw parameter overrides are merged, so
+custom system, message, and tool markers cannot bypass the budget or TTL checks.
+
+A longer TTL can keep shared tools and instructions cached across conversations
+without paying the longer storage lifetime for every conversation tail. Set
+`with_static_prefix_cache_ttl(CacheTtl::OneHour)` with automatic five-minute
+caching for this arrangement. One-hour markers must precede five-minute markers;
+request encoding rejects the inverse ordering. Cache-write prices differ by TTL,
+so choose a lifetime based on actual reuse.
+
+Native Anthropic Messages response estimates use the reported five-minute and
+one-hour creation-token breakdown. Five-minute writes use the catalog write
+rate; one-hour writes use twice the catalog input rate, following
+[Anthropic's standard API pricing](https://platform.claude.com/docs/en/about-claude/pricing).
+A missing or inconsistent breakdown for nonzero writes leaves the write-cost
+estimate incomplete. Provider-reported costs take precedence, and other
+providers keep their configured pricing behavior. These are API list-price
+estimates, not subscription charges or custom-endpoint invoices; service-tier,
+long-context and hosted-tool fees may differ. Previously recorded estimates
+are not retroactively recomputed.
+
+Caching is skipped when the prefix through a marker is below the model's minimum:
+
+| Model | Minimum tokens |
+| --- | ---: |
+| `claude-opus-4-7`, `claude-opus-4-6`, `claude-opus-4-5` | 4096 |
+| `claude-sonnet-4-6` | 2048 |
+| `claude-sonnet-4-5`, `claude-opus-4-1`, `claude-opus-4`, `claude-sonnet-4` | 1024 |
+| `claude-haiku-4-5` | 4096 |
+
+## Gemini explicit caching
+
+Explicit caching uploads reusable content and returns a `cachedContents` handle.
+Requests can reuse it immediately, including across conversations. Storage is
+billed per token-hour until deletion or expiry, in addition to cached-input
+charges. Implicit prefix caching is automatic and best-effort; it does not
+provide a handle or guarantee a warm first request.
+
+A request using an explicit cache cannot also send `systemInstruction`, `tools`,
+or `toolConfig`. Rig rejects these conflicts before sending. Agents therefore
+need no preamble, advertised tools, or configured tool choice on those turns.
+An empty `RequestPatch::active_tools` allow-list suppresses tool advertisements,
+but does not make cached function declarations executable by the agent. Agent
+advertisement and dispatch share a registry snapshot. To execute functions
+specified in a cache, drive `GenerateContent` directly and append matching
+function responses yourself. Provider-hosted tools such as `codeExecution`
+need no caller-side dispatch.
+
+Native structured output and context documents can accompany a cache because
+neither adds those conflicting fields. `OutputMode::Tool` adds a synthetic tool
+and extends the preamble; `OutputMode::Prompted` adds schema instructions to the
+preamble. Neither can accompany a cache. Extractors select tool output mode.
+
+Cache resource paths accept a bare id or a `cachedContents/` handle. Validation
+rejects path separators, query delimiters, fragments, and traversal segments
+rather than escaping them, so lookup, expiry updates, and deletion cannot be
+retargeted by an invalid handle. A 403 or 404 on an existing handle maps to
+`ProviderError::CacheExpired`, preserving the provider's reply because 403 can
+also indicate credential or quota problems. Cache creation does not apply this
+mapping, so authorization failures do not become recreation loops.

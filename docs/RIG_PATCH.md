@@ -1,0 +1,83 @@
+# Vendored rig-core
+
+`vendor/rig-core` is rig-core 0.47.2 with one patch. `Cargo.toml` selects it:
+
+```toml
+[patch.crates-io]
+rig-core = { path = "vendor/rig-core" }
+```
+
+## Why
+
+The Responses API — the wire the `openai-codex` provider uses — accepts inline
+audio, but upstream rig has no audio part for it. The encoder rejects the
+content (`unsendable("audio")`), and the history shaper that runs first replaces
+the part with a literal placeholder:
+
+```
+(audio omitted: the provider cannot receive it in this form)
+```
+
+Nothing fails, so a turn completes and the model reports an attachment it cannot
+hear. `gpt-6.3-astra` accepts audio; on the unpatched tree it received silence.
+
+Verified in the newest published rig (`0.48.0-rc.1`): the same rejection is still
+there, and its audio work is a separate live/realtime client, not request content.
+
+## The patch
+
+Two hunks in `patches/rig-core-audio.patch`, 42 lines total:
+
+1. `src/providers/openai/responses_api/wire.rs` — `encodes()` claims inline
+   base64 audio. Without this the shaper substitutes the placeholder before the
+   encoder runs.
+2. `src/providers/openai/responses_api/mod.rs` — the `UserContent::Audio` arm
+   emits `{"type": "input_audio", "input_audio": {"data": …, "format": …}}`
+   instead of failing. The shape mirrors `wire/chat.rs`, which the same API
+   family already uses for chat completions.
+
+Nothing in `rig-agent`, `rig-http`, or `rig-reqwest` needs to change: the encoder
+lives in rig-core.
+
+## Re-applying after a rig upgrade
+
+```sh
+# 1. Take the new crate into vendor/
+cargo vendor rig-core            # or copy from ~/.cargo/registry/src/.../rig-core-<ver>
+# 2. Apply the patch, fixing the hunks if they moved
+patch -p1 -d vendor/rig-core < patches/rig-core-audio.patch
+# 3. Confirm the two markers survived
+grep -n input_audio vendor/rig-core/src/providers/openai/responses_api/mod.rs
+grep -n 'Media::Audio' vendor/rig-core/src/providers/openai/responses_api/wire.rs
+```
+
+Then regenerate the patch so it matches what is on disk:
+
+```sh
+for f in src/providers/openai/responses_api/mod.rs src/providers/openai/responses_api/wire.rs; do
+  diff -u "$HOME/.cargo/registry/src/index.crates.io-*/rig-core-<ver>/$f" \
+          "vendor/rig-core/$f" --label "a/$f" --label "b/$f"
+done > patches/rig-core-audio.patch
+```
+
+## How it is guarded
+
+- `provider_carries_audio("openai-codex")` is true because of this patch. The
+  multimodal tests assert the codex route accepts audio the model accepts, and
+  that a route without an audio part (`anthropic`) still refuses it — so
+  reverting the vendor directory to pristine source fails those tests.
+- Live check, one turn:
+
+  ```sh
+  zerostack --provider openai-codex --model gpt-6.3-astra \
+    -p "Read the audio file /path/to/recording.wav and tell me what it says."
+  ```
+
+  Before the patch the model answers that it received an attachment with no
+  audio. After it, it reports the content.
+
+## Cost
+
+`vendor/rig-core` is 8.4 MB of source. The patch is two hunks, so an upgrade is a
+rebase of 42 lines against a file that moves slowly. If upstream ever adds audio
+to the Responses encoder, delete `vendor/` and the `[patch.crates-io]` section.

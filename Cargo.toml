@@ -101,3 +101,8 @@ lto = "thin"
 codegen-units = 1
 strip = true
 debug = false
+
+[patch.crates-io]
+# ZeroStack vendors rig-core to encode inline audio on the Responses API, which
+# upstream rig rejects. See docs/RIG_PATCH.md and patches/rig-core-audio.patch.
+rig-core = { path = "vendor/rig-core" }
