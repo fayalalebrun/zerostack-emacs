@@ -20,6 +20,25 @@ pub struct TruncationPolicySpec {
     pub limit: u64,
 }
 
+/// Only retain the model messages used by Zerostack, not the full provider prompt.
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
+pub struct ModelMessages {
+    pub persistent_instructions: Option<String>,
+    pub persistent_turn_budget: Option<crate::agent::persistent::TurnBudget>,
+    pub multi_agent: Option<MultiAgentMessages>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct MultiAgentMessages {
+    pub mode: Option<MultiAgentMode>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct MultiAgentMode {
+    pub hint_text: Option<String>,
+    pub proactive: Option<String>,
+}
+
 /// Capabilities for one model slug.
 #[derive(Debug, Clone, Default, Deserialize, serde::Serialize)]
 pub struct ModelCapabilities {
@@ -39,6 +58,8 @@ pub struct ModelCapabilities {
     pub supported_reasoning_levels: Option<Vec<ReasoningLevel>>,
     #[serde(default)]
     pub default_reasoning_level: Option<String>,
+    pub multi_agent_reasoning_effort: Option<String>,
+    pub model_messages: Option<ModelMessages>,
     #[serde(default)]
     pub auto_compact_token_limit: Option<u64>,
     #[serde(default)]
@@ -46,6 +67,44 @@ pub struct ModelCapabilities {
 }
 
 impl ModelCapabilities {
+    /// Match Codex ModelInfo::resolve_reasoning_effort for the ultra preset.
+    pub fn ultra_effort(&self) -> String {
+        let levels = self.efforts().unwrap_or_default();
+        self.multi_agent_reasoning_effort
+            .as_ref()
+            .filter(|level| level.as_str() != "ultra" && levels.contains(level))
+            .or_else(|| levels.iter().find(|level| *level == "max"))
+            .or_else(|| levels.iter().rev().find(|level| *level != "ultra"))
+            .cloned()
+            .unwrap_or_else(|| "medium".into())
+    }
+
+    pub fn persistent_section(&self) -> Option<String> {
+        match self
+            .model_messages
+            .as_ref()
+            .and_then(|m| m.persistent_instructions.as_deref())
+        {
+            Some("") => None,
+            Some(text) => Some(format!("<persistent_mode>\n{text}\n</persistent_mode>")),
+            None if self
+                .model_messages
+                .as_ref()
+                .is_some_and(|m| m.persistent_turn_budget.is_some()) =>
+            {
+                None
+            }
+            None => crate::agent::persistent::section(),
+        }
+    }
+
+    pub fn proactive_hint(&self) -> &str {
+        self.model_messages.as_ref().and_then(|m| m.multi_agent.as_ref())
+            .and_then(|m| m.mode.as_ref())
+            .and_then(|mode| mode.hint_text.as_deref().or(mode.proactive.as_deref()))
+            .unwrap_or("Use the task tool to delegate independent work when that improves results. Respect user limits on delegation. Verify each result before you use it.")
+    }
+
     /// Window the model may fill before compaction must act, after applying the
     /// provider's effective-window percentage and the hard maximum.
     pub fn effective_window(&self) -> Option<u64> {
@@ -127,6 +186,38 @@ mod tests {
             }
         ]
     }"#;
+
+    #[test]
+    fn ultra_uses_only_supported_preferences_then_codex_fallbacks() {
+        for (preferred, available, expected) in [
+            ("high", vec!["high", "max", "ultra"], "high"),
+            ("missing", vec!["max", "high", "ultra"], "max"),
+            ("ultra", vec!["low", "high", "ultra"], "high"),
+            ("missing", vec!["ultra"], "medium"),
+        ] {
+            let caps = ModelCapabilities {
+                multi_agent_reasoning_effort: Some(preferred.into()),
+                supported_reasoning_levels: Some(
+                    available
+                        .into_iter()
+                        .map(|name| ReasoningLevel {
+                            effort: name.into(),
+                            description: String::new(),
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            };
+            assert_eq!(caps.ultra_effort(), expected);
+        }
+    }
+
+    #[test]
+    fn empty_persistent_instructions_suppress_the_section() {
+        let caps: ModelCapabilities =
+            serde_json::from_str(r#"{"model_messages":{"persistent_instructions":""}}"#).unwrap();
+        assert_eq!(caps.persistent_section(), None);
+    }
 
     #[test]
     fn effective_window_applies_percentage_and_cap() {

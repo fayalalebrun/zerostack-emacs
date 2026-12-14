@@ -13,7 +13,7 @@ use crate::auth::{AuthResolver, ProviderKind, StoredCredential};
 use crate::config::Config;
 use crate::provider::{ModelEntry, is_agent_model};
 
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 4;
 const TTL: u64 = 6 * 60 * 60;
 const RETRY_DELAY: u64 = 60;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -474,7 +474,11 @@ mod tests;
 #[cfg(test)]
 pub(crate) fn seed_test_discovery() {
     let models = crate::provider::parse_codex_models(r#"{"models":[{
-        "slug":"test-discovered", "input_modalities":["text","image"],
+        "slug":"test-discovered",
+        "multi_agent_reasoning_effort":"high",
+        "model_messages":{"persistent_instructions":"Continue work.",
+        "persistent_turn_budget":{"budget_seconds":3600,"instructions":"Track time.","deadline_template":"Finish by {{ deadline }}."}, "multi_agent":{"mode":{"proactive":"Delegate independent work."}}},
+        "input_modalities":["text","image"],
         "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"persistent"}],
         "default_reasoning_level":"high", "context_window":200000,"effective_context_window_percent":95
     }]}"#).unwrap();

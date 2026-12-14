@@ -1,3 +1,4 @@
+use crate::agent::persistent;
 use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::{Arc, Mutex as StdMutex};
@@ -161,7 +162,7 @@ pub enum OpenAiAgent {
     Responses(Agent),
     Completions(Agent),
     OpenCodeGoCompletions(Agent),
-    Codex(Agent),
+    Codex(Agent, Option<persistent::Settings>),
 }
 
 #[derive(Clone)]
@@ -666,10 +667,69 @@ fn ensure_codex_instructions(
             }
         }
     }
+    resolve_codex_effort(object);
     normalize_codex_input_content(object.get_mut("input"));
     serde_json::to_vec(&value)
         .map(bytes::Bytes::from)
         .map_err(|e| http_client::Error::Permanent(Box::new(e)))
+}
+
+/// Resolve the local selection at the Codex transport boundary. At this point
+/// the request has the actual model ID and the final list of available tools.
+fn resolve_codex_effort(body: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(choice @ ("persistent" | "ultra")) = body
+        .get("reasoning")
+        .and_then(|r| r.get("effort"))
+        .and_then(|v| v.as_str())
+    else {
+        return;
+    };
+    let caps = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .and_then(|model| crate::model_discovery::capabilities("openai-codex", model))
+        .unwrap_or_default();
+    let budget = if choice == "persistent" {
+        persistent::Turn::current().and_then(|turn| {
+            let policy = caps
+                .model_messages
+                .as_ref()?
+                .persistent_turn_budget
+                .as_ref()?;
+            Some(turn.messages(policy, std::time::SystemTime::now()))
+        })
+    } else {
+        None
+    };
+    let (effort, instructions) = if choice == "persistent" {
+        ("disabled".to_owned(), caps.persistent_section())
+    } else {
+        let can_delegate = body
+            .get("tools")
+            .and_then(|tools| tools.as_array())
+            .is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|t| t["type"] == "function" && t["name"] == "task")
+            });
+        (
+            caps.ultra_effort(),
+            can_delegate.then(|| caps.proactive_hint().to_owned()),
+        )
+    };
+    body["reasoning"]["effort"] = effort.into();
+    if let Some(input) = body.get_mut("input").and_then(|v| v.as_array_mut()) {
+        let developer = |text: String| serde_json::json!({"role":"developer", "content":[{"type":"input_text", "text":text}]});
+        if let Some((initial, update)) = budget {
+            input.insert(0, developer(initial));
+            if let Some(update) = update {
+                input.push(developer(update));
+            }
+        }
+        if let Some(text) = instructions.filter(|text| !text.is_empty()) {
+            input.insert(0, developer(text));
+        }
+    }
 }
 
 fn remove_uri_format(schema: &mut serde_json::Value) {
@@ -1540,7 +1600,14 @@ impl AnyAgent {
                 OpenAiAgent::OpenCodeGoCompletions(a) => {
                     runner::run_print(a, prompt, max_turns, pure_stdout).await
                 }
-                OpenAiAgent::Codex(a) => runner::run_print(a, prompt, max_turns, pure_stdout).await,
+                OpenAiAgent::Codex(a, settings) => {
+                    persistent::TURN
+                        .scope(
+                            settings.as_ref().map(persistent::Turn::new),
+                            runner::run_print(a, prompt, max_turns, pure_stdout),
+                        )
+                        .await
+                }
             },
             AnyAgent::Anthropic(a) => runner::run_print(a, prompt, max_turns, pure_stdout).await,
             AnyAgent::Gemini(a) => runner::run_print(a, prompt, max_turns, pure_stdout).await,
@@ -1578,7 +1645,7 @@ impl AnyAgent {
                 OpenAiAgent::OpenCodeGoCompletions(a) => {
                     runner::run_subagent(a, prompt, max_turns, event_tx, limits).await
                 }
-                OpenAiAgent::Codex(a) => {
+                OpenAiAgent::Codex(a, _) => {
                     runner::run_subagent(a, prompt, max_turns, event_tx, limits).await
                 }
             },
@@ -1596,14 +1663,43 @@ impl AnyAgent {
         }
     }
 
+    pub fn new_turn(&self) -> Option<persistent::Turn> {
+        match self {
+            AnyAgent::OpenAI(OpenAiAgent::Codex(_, Some(settings))) => {
+                Some(persistent::Turn::new(settings))
+            }
+            _ => None,
+        }
+    }
+
     pub fn spawn_runner(self, prompt: String, history: Vec<Message>) -> AgentRunner {
+        let turn = self.new_turn();
+        self.spawn_in_turn(prompt, history, turn)
+    }
+
+    pub fn spawn_tui_turn(
+        self,
+        prompt: String,
+        history: Vec<Message>,
+        session: &mut crate::session::Session,
+    ) -> AgentRunner {
+        session.persistent_turn = self.new_turn();
+        self.spawn_in_turn(prompt, history, session.persistent_turn.clone())
+    }
+
+    pub fn spawn_in_turn(
+        self,
+        prompt: String,
+        history: Vec<Message>,
+        turn: Option<persistent::Turn>,
+    ) -> AgentRunner {
         match self {
             AnyAgent::OpenRouter(a) => runner::spawn_agent(a, prompt, history),
             AnyAgent::OpenAI(a) => match a {
                 OpenAiAgent::Responses(a) => runner::spawn_agent(a, prompt, history),
                 OpenAiAgent::Completions(a) => runner::spawn_agent(a, prompt, history),
                 OpenAiAgent::OpenCodeGoCompletions(a) => runner::spawn_agent(a, prompt, history),
-                OpenAiAgent::Codex(a) => runner::spawn_agent(a, prompt, history),
+                OpenAiAgent::Codex(a, _) => runner::spawn_agent_in_turn(a, prompt, history, turn),
             },
             AnyAgent::Anthropic(a) => runner::spawn_agent(a, prompt, history),
             AnyAgent::Gemini(a) => runner::spawn_agent(a, prompt, history),
@@ -1628,7 +1724,7 @@ impl AnyAgent {
                 OpenAiAgent::OpenCodeGoCompletions(a) => {
                     runner::spawn_btw(a, prompt, history, event_tx, id)
                 }
-                OpenAiAgent::Codex(a) => runner::spawn_btw(a, prompt, history, event_tx, id),
+                OpenAiAgent::Codex(a, _) => runner::spawn_btw(a, prompt, history, event_tx, id),
             },
             AnyAgent::Anthropic(a) => runner::spawn_btw(a, prompt, history, event_tx, id),
             AnyAgent::Gemini(a) => runner::spawn_btw(a, prompt, history, event_tx, id),
@@ -2034,15 +2130,7 @@ fn codex_request_params(
     reasoning_effort: Option<&str>,
     extra_body: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    // Discovery includes client behaviors that the Responses endpoint rejects
-    // as reasoning.effort. Keep the session choice for the local budget and
-    // prompt. Do not force a higher reasoning cost for long-running work.
-    let wire_effort = match reasoning_effort {
-        Some("persistent") => None,
-        Some("ultra") => Some("max"),
-        other => other,
-    };
-    let params = merge_extra_body(openai_reasoning_params(wire_effort), extra_body);
+    let params = merge_extra_body(openai_reasoning_params(reasoning_effort), extra_body);
     let Some(tier) = service_tier.or(cli.service_tier).or(cfg.service_tier) else {
         return params;
     };
@@ -2134,6 +2222,8 @@ async fn build_openai_agent(
                 mcp_manager,
             )
             .await,
+            (reasoning_effort == Some("persistent") && cli.subagent_parent_session.is_none())
+                .then(|| cfg.persistent.clone().unwrap_or_default()),
         ),
         OpenAiModel::OpenCodeGoResponses(m, model) => OpenAiAgent::Responses(
             builder::build_agent_inner(
@@ -2204,10 +2294,6 @@ pub async fn build_agent(
     service_tier: Option<crate::config::ServiceTier>,
     #[cfg(feature = "mcp")] mcp_manager: Option<&McpClientManager>,
 ) -> AnyAgent {
-    crate::agent::persistent::activate(
-        reasoning_effort,
-        &cfg.persistent.clone().unwrap_or_default(),
-    );
     match model {
         AnyModel::OpenRouter(m, routing) => AnyAgent::OpenRouter(
             builder::build_agent_inner(
@@ -2476,17 +2562,20 @@ pub fn build_btw_agent(
                     extra_body,
                 ))
             }
-            OpenAiModel::Codex(m) => OpenAiAgent::Codex(builder::build_btw_agent_inner(
-                m,
-                cli,
-                cfg,
-                context,
-                permission,
-                ask_tx,
-                reasoning_enabled,
-                temperature,
+            OpenAiModel::Codex(m) => OpenAiAgent::Codex(
+                builder::build_btw_agent_inner(
+                    m,
+                    cli,
+                    cfg,
+                    context,
+                    permission,
+                    ask_tx,
+                    reasoning_enabled,
+                    temperature,
+                    None,
+                ),
                 None,
-            )),
+            ),
             OpenAiModel::OpenCodeGoResponses(m, model) => {
                 OpenAiAgent::Responses(builder::build_btw_agent_inner(
                     m,
@@ -2657,11 +2746,67 @@ mod tests {
         assert!(toml::from_str::<Config>("service_tier = \"invalid\"").is_err());
     }
 
+    #[tokio::test]
+    async fn codex_turn_budget_is_separate_from_standing_instructions() {
+        use crate::agent::persistent::{Settings, TURN, Turn};
+        crate::model_discovery::seed_test_discovery();
+        let request = |effort: &str| {
+            let mut body = json!({"model":"test-discovered", "reasoning":{"effort":effort}, "input":[{"role":"user","content":"Ask"}]});
+            super::resolve_codex_effort(body.as_object_mut().unwrap());
+            body
+        };
+        let mut budget = Settings::default().budget();
+        budget.started_at = std::time::UNIX_EPOCH;
+        TURN.scope(Some(Turn::from_budget(budget)), async {
+            let body = request("persistent");
+            assert_eq!(body["reasoning"]["effort"], "disabled");
+            assert_eq!(body["input"][0]["role"],"developer");
+            assert_eq!(body["input"][1]["role"],"developer");
+            assert_eq!(super::input_item_text(&body["input"][1]).unwrap(), "<developer_instructions>Track time.</developer_instructions>\n\nFinish by 1970-01-01 01:00:00 UTC.");
+            assert_eq!(body["input"][2]["role"],"user");
+            assert_eq!(request("high")["input"].as_array().unwrap().len(),1);
+        }).await;
+        assert_eq!(request("persistent")["input"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn codex_request_uses_discovered_instructions_and_multi_agent_effort() {
+        crate::model_discovery::seed_test_discovery();
+        for (choice, task, expected, message) in [
+            (
+                "persistent",
+                false,
+                "disabled",
+                Some("<persistent_mode>\nContinue work.\n</persistent_mode>"),
+            ),
+            ("ultra", true, "high", Some("Delegate independent work.")),
+            ("ultra", false, "high", None),
+            ("high", true, "high", None),
+        ] {
+            let tools = if task {
+                json!([{"type":"function","name":"task"}])
+            } else {
+                json!([])
+            };
+            let params = json!({"model":"test-discovered", "reasoning":{"effort":choice}, "tools":tools, "input":[{"role":"user","content":"Ask"}]});
+            let patched = ensure_codex_instructions(Bytes::from(params.to_string()), None).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&patched).unwrap();
+            assert_eq!(body["reasoning"]["effort"], expected);
+            let items = body["input"].as_array().unwrap();
+            assert_eq!(items.len(), 1 + usize::from(message.is_some()));
+            if let Some(text) = message {
+                assert_eq!(items[0]["role"], "developer");
+                assert_eq!(super::input_item_text(&items[0]).as_deref(), Some(text));
+            }
+            assert_eq!(items.last().unwrap()["role"], "user");
+        }
+    }
+
     #[test]
     fn codex_request_keeps_client_behaviors_out_of_wire_effort() {
         for (choice, expected) in [
-            ("persistent", None),
-            ("ultra", Some("max")),
+            ("persistent", Some("disabled")),
+            ("ultra", Some("medium")),
             ("high", Some("high")),
         ] {
             let params = super::codex_request_params(

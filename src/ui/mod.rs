@@ -333,7 +333,7 @@ async fn spawn_merge_agent(
         .as_ref()
         .unwrap()
         .clone()
-        .spawn_runner(prompt, history);
+        .spawn_tui_turn(prompt, history, session);
     *agent_rx = Some(runner.event_rx);
     *main_abort = Some(runner.abort_handle);
     *is_running = true;
@@ -470,7 +470,7 @@ async fn start_main_run(
         .as_ref()
         .unwrap()
         .clone()
-        .spawn_runner(text.to_string(), history);
+        .spawn_tui_turn(text.to_string(), history, session);
     *agent_rx = Some(runner.event_rx);
     *main_abort = Some(runner.abort_handle);
     *is_running = true;
@@ -650,11 +650,11 @@ async fn mid_turn_compact_and_respawn(
     )
     .await;
     let history = crate::agent::runner::convert_history(session);
-    let runner = agent
-        .as_ref()
-        .unwrap()
-        .clone()
-        .spawn_runner(MID_TURN_CONTINUE_PROMPT.to_string(), history);
+    let runner = agent.as_ref().unwrap().clone().spawn_in_turn(
+        MID_TURN_CONTINUE_PROMPT.to_string(),
+        history,
+        session.persistent_turn.clone(),
+    );
     *agent_rx = Some(runner.event_rx);
     *main_abort = Some(runner.abort_handle);
     *is_running = true;
@@ -1078,11 +1078,11 @@ pub async fn run_interactive(
         )
         .await;
         let history = crate::agent::runner::convert_history(session);
-        let runner = agent
-            .as_ref()
-            .unwrap()
-            .clone()
-            .spawn_runner(trigger_msg.to_string(), history);
+        let runner = agent.as_ref().unwrap().clone().spawn_tui_turn(
+            trigger_msg.to_string(),
+            history,
+            session,
+        );
         agent_rx = Some(runner.event_rx);
         main_abort = Some(runner.abort_handle);
         is_running = true;
@@ -1768,7 +1768,7 @@ pub async fn run_interactive(
                                             #[cfg(feature = "mcp")] mcp_ref,
                                         ).await;
                                         let history = crate::agent::runner::convert_history(session);
-                                        let runner = agent.as_ref().unwrap().clone().spawn_runner(prompt, history);
+                                        let runner = agent.as_ref().unwrap().clone().spawn_tui_turn(prompt, history, session);
                                         agent_rx = Some(runner.event_rx);
                                         main_abort = Some(runner.abort_handle);
                                         is_running = true;
@@ -1792,7 +1792,7 @@ pub async fn run_interactive(
                                             #[cfg(feature = "mcp")] mcp_ref,
                                         ).await;
                                         let history = crate::agent::runner::convert_history(session);
-                                        let runner = agent.as_ref().unwrap().clone().spawn_runner(msg, history);
+                                        let runner = agent.as_ref().unwrap().clone().spawn_tui_turn(msg, history, session);
                                         agent_rx = Some(runner.event_rx);
                                         main_abort = Some(runner.abort_handle);
                                         is_running = true;
@@ -1851,7 +1851,7 @@ pub async fn run_interactive(
                                                 &permission, &ask_tx, &sandbox, reasoning_enabled,
                                                 #[cfg(feature = "mcp")] mcp_ref,
                                             ).await;
-                                            let runner = agent.as_ref().unwrap().clone().spawn_runner(prompt, Vec::new());
+                                            let runner = agent.as_ref().unwrap().clone().spawn_tui_turn(prompt, Vec::new(), session);
                                             agent_rx = Some(runner.event_rx);
                                             main_abort = Some(runner.abort_handle);
                                             is_running = true;
@@ -2098,7 +2098,7 @@ pub async fn run_interactive(
                     if !cli.no_session {crate::session::storage::save_session(session)?;}
                     renderer.write_line(&note,Color::DarkGrey)?;
                     let (prompt,history)=crate::agent::runner::audio_retry_input(session);
-                    let runner=active.clone().spawn_runner(prompt,history);
+                    let runner=active.clone().spawn_in_turn(prompt,history, session.persistent_turn.clone());
                     agent_rx=Some(runner.event_rx);
                     main_abort=Some(runner.abort_handle);
                     continue;

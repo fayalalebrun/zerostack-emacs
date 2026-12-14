@@ -722,7 +722,7 @@ async fn handle_agent_done(
             .as_ref()
             .unwrap()
             .clone()
-            .spawn_runner(prompt, history);
+            .spawn_tui_turn(prompt, history, session);
         *agent_rx = Some(runner.event_rx);
         *is_running = true;
         if let Some(ss) = status_signals.as_ref() {
@@ -821,11 +821,12 @@ async fn handle_agent_done(
                 )
                 .await
             });
-            let runner = agent
-                .as_ref()
-                .unwrap()
-                .clone()
-                .spawn_runner(prompt, Vec::new());
+            let runner =
+                agent
+                    .as_ref()
+                    .unwrap()
+                    .clone()
+                    .spawn_tui_turn(prompt, Vec::new(), session);
             *agent_rx = Some(runner.event_rx);
             *is_running = true;
             if let Some(ss) = status_signals.as_ref() {

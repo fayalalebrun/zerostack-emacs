@@ -150,20 +150,23 @@ pub(crate) async fn build_explore_agent(
                 #[cfg(feature = "archmd")]
                 arch_ref,
             )),
-            OpenAiModel::Codex(m) => OpenAiAgent::Codex(build_explore_agent_inner(
-                m,
-                max_turns,
+            OpenAiModel::Codex(m) => OpenAiAgent::Codex(
+                build_explore_agent_inner(
+                    m,
+                    max_turns,
+                    None,
+                    max_text_file_size,
+                    max_read_lines,
+                    max_grep_results,
+                    max_find_results,
+                    max_list_dir_entries,
+                    None,
+                    agents_ref,
+                    #[cfg(feature = "archmd")]
+                    arch_ref,
+                ),
                 None,
-                max_text_file_size,
-                max_read_lines,
-                max_grep_results,
-                max_find_results,
-                max_list_dir_entries,
-                None,
-                agents_ref,
-                #[cfg(feature = "archmd")]
-                arch_ref,
-            )),
+            ),
             OpenAiModel::OpenCodeGoResponses(m, model) => {
                 OpenAiAgent::Responses(build_explore_agent_inner(
                     m,

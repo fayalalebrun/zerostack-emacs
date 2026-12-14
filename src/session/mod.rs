@@ -499,6 +499,9 @@ pub struct Session {
     pub compactions: Vec<Compaction>,
     #[serde(skip)]
     pub rewind_undo: Option<RewindUndo>,
+    /// Retain the TUI turn clock across compaction and audio retries only.
+    #[serde(skip)]
+    pub persistent_turn: Option<crate::agent::persistent::Turn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalState>,
     pub created_at: CompactString,
@@ -707,6 +710,7 @@ impl Session {
             provider_calls: Vec::new(),
             compactions: Vec::new(),
             rewind_undo: None,
+            persistent_turn: None,
             goal: None,
             created_at: now.clone(),
             updated_at: now,

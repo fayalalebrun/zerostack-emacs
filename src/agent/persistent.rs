@@ -1,17 +1,7 @@
-//! The budget half of the `persistent` reasoning effort.
-//!
-//! `persistent` is one value in a model's `supported_reasoning_levels`. Selecting
-//! it is the whole switch: there is no separate mode, no enable flag, and no
-//! refusal message of its own. A model that does not list the effort fails
-//! effort validation exactly as `xhigh` fails on a model without it.
-//!
-//! What the harness adds is arithmetic and a prompt section: how long the work
-//! may take, when it must stop, and how often to re-state the plan. The budget
-//! starts when the effort is first resolved for an agent and is cleared when the
-//! effort changes, so switching effort mid-session works and nothing has to be
-//! uninstalled.
+//! The root runner owns the clock, not the session, agent build or config lookup.
+//! Clones used for compaction and transport retries share the same renewal.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
@@ -49,9 +39,9 @@ impl Budget {
 /// change its size.
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct Settings {
-    #[serde(default = "default_budget")]
+    #[serde(default = "default_budget", alias = "budget-seconds")]
     pub budget_seconds: u64,
-    #[serde(default = "default_refresh")]
+    #[serde(default = "default_refresh", alias = "refresh-seconds")]
     pub refresh_seconds: u64,
 }
 
@@ -86,55 +76,77 @@ impl Settings {
     }
 }
 
-static ACTIVE: Mutex<Option<Budget>> = Mutex::new(None);
+/// Provider policy. A missing or zero interval gives the turn a fixed deadline.
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+pub struct TurnBudget {
+    pub instructions: String,
+    pub deadline_template: String,
+    pub budget_seconds: u32,
+    pub refresh_interval_seconds: Option<u32>,
+}
 
-/// Bring the budget in line with the resolved effort.
-///
-/// Returns whether the effort is now active. Called from effort resolution, which
-/// runs immediately before every agent build, so:
-///
-/// - a persistent effort with no budget running starts one,
-/// - a persistent effort with a budget running keeps it, because resolution runs
-///   many times per session and must not restart the clock,
-/// - any other effort clears it.
-pub fn activate(effort: Option<&str>, settings: &Settings) -> bool {
-    let mut guard = ACTIVE.lock().unwrap_or_else(|error| error.into_inner());
-    if effort != Some("persistent") {
-        *guard = None;
-        return false;
+#[derive(Debug, Clone)]
+pub struct Turn {
+    fallback: Budget,
+    renewed: Arc<Mutex<Option<SystemTime>>>,
+}
+
+tokio::task_local! {
+    pub(crate) static TURN: Option<Turn>;
+}
+
+impl Turn {
+    pub fn new(settings: &Settings) -> Self {
+        Self::from_budget(settings.budget())
     }
-    if guard.is_none() {
-        *guard = Some(settings.budget());
+
+    pub(crate) fn from_budget(fallback: Budget) -> Self {
+        Self {
+            fallback,
+            renewed: Arc::default(),
+        }
     }
-    true
+
+    pub fn current() -> Option<Self> {
+        TURN.try_with(Clone::clone).ok().flatten()
+    }
+
+    /// Each Codex request sends full history. Restore the original budget and
+    /// at most one short renewal. No transient guidance enters saved history.
+    pub fn messages(&self, policy: &TurnBudget, now: SystemTime) -> (String, Option<String>) {
+        let start = self.fallback.started_at;
+        let deadline = |anchor: SystemTime| {
+            let time = chrono::DateTime::<chrono::Utc>::from(anchor)
+                + chrono::Duration::seconds(i64::from(policy.budget_seconds));
+            policy.deadline_template.replace(
+                "{{ deadline }}",
+                &time.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            )
+        };
+        let initial = format!(
+            "<developer_instructions>{}</developer_instructions>\n\n{}",
+            policy.instructions,
+            deadline(start)
+        );
+        let Some(interval) = policy.refresh_interval_seconds.filter(|n| *n > 0) else {
+            return (initial, None);
+        };
+        let mut renewal = self.renewed.lock().unwrap_or_else(|e| e.into_inner());
+        let elapsed = now
+            .duration_since(renewal.unwrap_or(start))
+            .unwrap_or_default();
+        if elapsed.as_secs() >= u64::from(interval) {
+            *renewal = Some(now);
+        }
+        let update = renewal.map(|at| format!("<developer_instructions>{} This replaces the previous task deadline.</developer_instructions>", deadline(at)));
+        (initial, update)
+    }
 }
 
-/// Forget the budget, as an effort change away from persistent does.
-pub fn deactivate() {
-    *ACTIVE.lock().unwrap_or_else(|error| error.into_inner()) = None;
-}
-
-pub fn active() -> Option<Budget> {
-    ACTIVE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
-}
-
-pub fn is_active() -> bool {
-    ACTIVE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .is_some()
-}
-
-/// The developer section that describes the budget to the model.
-///
-/// The deadline is absolute on purpose. A "remaining" figure would be a snapshot
-/// taken when the prompt was built, and a stale countdown is worse than an
-/// absolute time the model can compare against the clock in its tool output.
+/// The built-in fallback applies only if the provider supplies neither
+/// standing guidance nor a turn budget.
 pub fn section() -> Option<String> {
-    let budget = active()?;
+    let budget = Turn::current()?.fallback;
     Some(format!(
         "<persistent_mode>\n\
          You are working to a time budget, not to a single reply.\n\

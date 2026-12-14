@@ -3949,7 +3949,8 @@ mod imp {
         if let Some(note) = audio_note {
             audio_activity(&server, turn, assistant_index, &note).await?;
         }
-        let mut runner = agent.clone().spawn_runner(text, history);
+        let budget = agent.new_turn();
+        let mut runner = agent.clone().spawn_in_turn(text, history, budget.clone());
         {
             let mut mutable = server.mutable.lock().await;
             mutable.abort_handle = Some(runner.abort_handle.clone());
@@ -4528,9 +4529,11 @@ mod imp {
                                     assistant_index = session.messages.len();
                                     convert_history(&session)
                                 };
-                                runner = agent
-                                    .clone()
-                                    .spawn_runner(mid_turn_continue_prompt(), history);
+                                runner = agent.clone().spawn_in_turn(
+                                    mid_turn_continue_prompt(),
+                                    history,
+                                    budget.clone(),
+                                );
                                 {
                                     let mut mutable = server.mutable.lock().await;
                                     mutable.abort_handle = Some(runner.abort_handle.clone());
@@ -4708,9 +4711,11 @@ mod imp {
                             assistant_index = session.messages.len();
                             convert_history(&session)
                         };
-                        runner = agent
-                            .clone()
-                            .spawn_runner(mid_turn_continue_prompt(), history);
+                        runner = agent.clone().spawn_in_turn(
+                            mid_turn_continue_prompt(),
+                            history,
+                            budget.clone(),
+                        );
                         {
                             let mut mutable = server.mutable.lock().await;
                             mutable.abort_handle = Some(runner.abort_handle.clone());
@@ -4741,7 +4746,7 @@ mod imp {
                         };
                         if let Some((note, (prompt, history))) = retry {
                             audio_activity(&server, turn, assistant_index, &note).await?;
-                            runner = agent.clone().spawn_runner(prompt, history);
+                            runner = agent.clone().spawn_in_turn(prompt, history, budget.clone());
                             server.mutable.lock().await.abort_handle =
                                 Some(runner.abort_handle.clone());
                             continue;
@@ -4784,9 +4789,11 @@ mod imp {
                                     assistant_index = session.messages.len();
                                     convert_history(&session)
                                 };
-                                runner = agent
-                                    .clone()
-                                    .spawn_runner(mid_turn_continue_prompt(), history);
+                                runner = agent.clone().spawn_in_turn(
+                                    mid_turn_continue_prompt(),
+                                    history,
+                                    budget.clone(),
+                                );
                                 let mut mutable = server.mutable.lock().await;
                                 mutable.abort_handle = Some(runner.abort_handle.clone());
                                 mutable.active_response = Some((turn, String::new()));

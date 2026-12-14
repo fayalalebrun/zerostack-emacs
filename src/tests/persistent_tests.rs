@@ -1,23 +1,9 @@
-//! The `persistent` effort: budget arithmetic, activation, and the prompt
-//! section. The effort itself is validated by the provider layer, so these tests
-//! cover only what the harness adds.
-//!
-//! The budget is process-wide state, so these tests serialize.
-
-use std::time::{Duration, SystemTime};
-
+//! Persistent budgets use one clock per root turn.
 use crate::agent::persistent::{
-    Budget, DEFAULT_BUDGET_SECONDS, DEFAULT_REFRESH_SECONDS, Settings, activate, active,
-    deactivate, is_active, section,
+    Budget, DEFAULT_BUDGET_SECONDS, DEFAULT_REFRESH_SECONDS, Settings, TURN, Turn, TurnBudget,
+    section,
 };
-
-static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn lock() -> std::sync::MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    deactivate();
-    guard
-}
+use std::time::{Duration, SystemTime};
 
 #[test]
 fn the_remaining_budget_counts_down_and_never_goes_negative() {
@@ -79,66 +65,82 @@ fn settings_are_clamped_to_something_workable() {
     assert!(budget.refresh >= Duration::from_secs(30));
 }
 
-#[test]
-fn choosing_the_effort_activates_the_budget() {
-    let _guard = lock();
-    assert!(!is_active());
-    assert!(activate(Some("persistent"), &Settings::default()));
-    assert!(is_active());
-    let budget = active().expect("budget is installed");
-    assert_eq!(budget.budget, Duration::from_secs(DEFAULT_BUDGET_SECONDS));
+fn policy(interval: Option<u32>) -> TurnBudget {
+    TurnBudget {
+        instructions: "Check the clock.".into(),
+        deadline_template: "Finish by {{ deadline }}.".into(),
+        budget_seconds: 86400,
+        refresh_interval_seconds: interval,
+    }
 }
 
-#[test]
-fn resolving_the_effort_again_does_not_restart_the_clock() {
-    let _guard = lock();
-    activate(Some("persistent"), &Settings::default());
-    let first = active().expect("budget is installed");
-    std::thread::sleep(Duration::from_millis(20));
-    activate(Some("persistent"), &Settings::default());
-    let second = active().expect("budget is still installed");
-    assert_eq!(
-        first.started_at, second.started_at,
-        "resolution runs many times per session and must not reset the budget"
-    );
-}
-
-#[test]
-fn another_effort_clears_the_budget() {
-    let _guard = lock();
-    activate(Some("persistent"), &Settings::default());
-    assert!(is_active());
-    assert!(!activate(Some("high"), &Settings::default()));
-    assert!(!is_active());
-    assert!(!activate(None, &Settings::default()));
-    assert!(!is_active());
-}
-
-#[test]
-fn the_section_exists_only_while_the_budget_runs() {
-    let _guard = lock();
-    assert!(section().is_none(), "no effort, no section");
-    activate(Some("persistent"), &Settings::default());
-    let text = section().expect("the effort adds a section");
-    assert!(text.contains("<persistent_mode>"), "{text}");
-    assert!(text.contains("Deadline:"), "{text}");
-    assert!(text.contains("`sleep`"), "{text}");
-    assert!(
-        !text.contains("Remaining:"),
-        "a snapshot countdown would go stale: {text}"
-    );
-    deactivate();
+#[tokio::test]
+async fn only_the_root_task_has_the_fallback_section() {
+    let turn = Turn::new(&Settings::default());
+    TURN.scope(Some(turn), async {
+        let text = section().unwrap();
+        assert!(text.contains("Deadline:"));
+        assert!(text.contains("`sleep`"));
+        assert_eq!(section().unwrap(), text);
+        assert!(tokio::spawn(async { section() }).await.unwrap().is_none());
+    })
+    .await;
     assert!(section().is_none());
 }
 
+fn at(seconds: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)
+}
+fn turn() -> Turn {
+    Turn::from_budget(Budget {
+        started_at: at(0),
+        ..Settings::default().budget()
+    })
+}
+
 #[test]
-fn the_section_is_stable_between_reads() {
-    let _guard = lock();
-    activate(Some("persistent"), &Settings::default());
-    let first = section().expect("section");
-    let second = section().expect("section");
+fn renew_at_the_boundary_and_share_the_clock_across_retries() {
+    let first = turn();
+    let retry = first.clone();
+    let spec = policy(Some(43200));
+    let (initial, update) = first.messages(&spec, at(43199));
     assert_eq!(
-        first, second,
-        "an unchanging section must not look like a context change every turn"
+        initial,
+        "<developer_instructions>Check the clock.</developer_instructions>\n\nFinish by 1970-01-02 00:00:00 UTC."
     );
+    assert!(update.is_none());
+    let renewed = first.messages(&spec, at(43200));
+    assert_eq!(renewed.0, initial);
+    assert_eq!(
+        renewed.1.as_deref(),
+        Some(
+            "<developer_instructions>Finish by 1970-01-02 12:00:00 UTC. This replaces the previous task deadline.</developer_instructions>"
+        )
+    );
+    assert_eq!(retry.messages(&spec, at(86399)), renewed);
+    assert!(
+        retry
+            .messages(&spec, at(86400))
+            .1
+            .unwrap()
+            .contains("1970-01-03 00:00:00 UTC")
+    );
+    assert_eq!(turn().messages(&spec, at(0)), (initial, None));
+}
+
+#[test]
+fn renew_once_after_sleep_and_honor_fixed_deadlines() {
+    let root = turn();
+    let spec = policy(Some(3600));
+    let renewed = root.messages(&spec, at(36900));
+    assert!(renewed.1.as_ref().unwrap().contains("10:15:00 UTC"));
+    assert_eq!(root.messages(&spec, at(39600)), renewed);
+    assert_eq!(root.messages(&spec, at(10)), renewed);
+    for interval in [None, Some(0)] {
+        let fixed = policy(interval);
+        assert_eq!(
+            root.messages(&fixed, at(100_000)),
+            (renewed.0.clone(), None)
+        );
+    }
 }

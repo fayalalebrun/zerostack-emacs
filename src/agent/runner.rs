@@ -860,12 +860,21 @@ pub fn build_btw_snapshot(
 }
 
 pub fn spawn_agent(agent: Agent, prompt: String, history: Vec<Message>) -> AgentRunner {
+    spawn_agent_in_turn(agent, prompt, history, None)
+}
+
+pub fn spawn_agent_in_turn(
+    agent: Agent,
+    prompt: String,
+    history: Vec<Message>,
+    turn: Option<super::persistent::Turn>,
+) -> AgentRunner {
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>(32);
 
     #[cfg(feature = "subagents")]
     crate::extras::subagents::set_subagent_event_tx(event_tx.clone());
 
-    let join = tokio::spawn(async move {
+    let run = async move {
         let mut retry_prompt = prompt.clone();
         let mut retry_history: Vec<Message> = history.clone();
         let mut tool_interactions: Vec<Message> = Vec::new();
@@ -1115,7 +1124,8 @@ pub fn spawn_agent(agent: Agent, prompt: String, history: Vec<Message>) -> Agent
             )
             .await;
         }
-    });
+    };
+    let join = tokio::spawn(super::persistent::TURN.scope(turn, run));
 
     AgentRunner {
         event_rx,

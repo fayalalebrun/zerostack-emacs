@@ -362,7 +362,6 @@ impl Config {
         qm: &HashMap<String, types::QuickModelConfig>,
     ) -> Option<CompactString> {
         if !crate::provider::supports_reasoning_effort(provider, model_id) {
-            crate::agent::persistent::deactivate();
             return None;
         }
         let quick_effort = qm.values().find_map(|qmc| {
@@ -378,15 +377,9 @@ impl Config {
             .or(quick_effort)
             .or(self.reasoning_effort.as_deref())
             .or(default.as_deref());
-        // Resolve without an early return: the budget must be cleared when the
-        // effort is unset, not only when it changes to another value.
         let resolved = configured.and_then(|effort| {
             crate::provider::normalize_reasoning_effort_value(provider, model_id, effort)
         });
-        // Every caller resolves the effort as an argument to the agent build, so this
-        // is the one place that knows which effort the next turn will use. The
-        // persistent budget follows it: started here, kept while unchanged, and
-        // cleared when the effort moves away from it.
         if configured.is_some() && resolved.is_none() {
             // A typo or an effort the model does not list would otherwise vanish
             // silently, and the session would run at the default effort.
@@ -399,8 +392,6 @@ impl Config {
                 );
             }
         }
-        let settings = self.persistent.clone().unwrap_or_default();
-        crate::agent::persistent::activate(resolved.as_deref(), &settings);
         resolved.map(CompactString::new)
     }
 

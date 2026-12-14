@@ -1136,11 +1136,33 @@ To set the default in the top-level configuration:
 reasoning-effort = "persistent"
 ```
 
-The Codex model list controls which choices appear. The Responses API accepts
-fewer values in `reasoning.effort`. When you select `persistent`, Zerostack
-runs the local work budget and instructions. It leaves the API effort unset
-so the model uses its default. For `ultra`, Zerostack requests `max`.
-This mapping does not enable automatic task delegation.
+The Codex model list controls which choices appear. Zerostack keeps the choice
+in the session. It translates two choices when it sends a Responses request:
+
+- `persistent` sends `reasoning.effort = "disabled"`. Zerostack adds the
+  model's `model_messages.persistent_instructions` as a developer message in
+  `<persistent_mode>` tags. An empty string suppresses this message. If the
+  model supplies neither standing instructions nor a turn budget, Zerostack
+  uses the built-in budget instructions.
+- `ultra` uses `multi_agent_reasoning_effort` if the model supports that value
+  and it is not `ultra`. Otherwise, Zerostack selects `max` if available, then
+  the last advertised effort other than `ultra`, then `medium`. If the `task`
+  tool is available, Zerostack adds delegation guidance. It uses the model's
+  mode hint, proactive instructions, or built-in guidance in that order.
+
+If discovery returns `model_messages.persistent_turn_budget`, each root turn
+starts its own clock. Zerostack adds `budget_seconds` to the start time and
+replaces `{{ deadline }}` in `deadline_template` with the UTC deadline. It
+sends the budget instructions and the deadline in a separate developer message.
+Retries and compaction keep the same clock. Subagents get no new root budget.
+
+If `refresh_interval_seconds` is positive, the first model request at or after
+that interval renews the deadline from the current time. A long sleep causes
+one renewal. A missing, null, or zero interval keeps the deadline fixed.
+The deadline guides the model. It does not change run limits, start a timer
+in the background, or restart a finished turn.
+
+The following settings apply only to the built-in fallback:
 
 ```toml
 [persistent]
@@ -1150,18 +1172,15 @@ refresh-seconds = 300    # default, clamped to 30..=budget
 
 | Key | Meaning |
 |---|---|
-| `persistent.budget-seconds` | Total time for the session's work. Minimum `60` |
+| `persistent.budget-seconds` | Time for one root turn. Minimum `60` |
 | `persistent.refresh-seconds` | How often the model re-states plan and progress. Clamped to `30..=budget-seconds` |
 
-When the effort is selected the system prompt gains a `<persistent_mode>` section
-with the total budget, the deadline as Unix seconds, the refresh cadence, the
+The built-in instructions specify the total budget, the deadline as Unix seconds, the refresh cadence, the
 instruction to keep the todo list current so a dropped turn can resume, the
 `sleep` tool, and the instruction to stop starting new work near the deadline.
 The deadline is absolute, not a countdown: a figure computed when the prompt was
 built would go stale, and a stale countdown is worse than a time the model can
 compare against a clock it reads from a tool.
 
-The budget starts when the effort is first resolved for an agent and is kept
-while the effort is unchanged, so resolution can run many times per session
-without restarting the clock. Changing the effort away from `persistent` clears
-it, which is why the effort can be switched mid-session.
+Zerostack does not save these developer messages in the session. A new turn
+uses its own budget. Other reasoning efforts send no persistent instructions.
