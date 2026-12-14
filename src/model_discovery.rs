@@ -13,6 +13,7 @@ use crate::auth::{AuthResolver, ProviderKind, StoredCredential};
 use crate::config::Config;
 use crate::provider::{ModelEntry, is_agent_model};
 
+const CACHE_VERSION: u32 = 2;
 const TTL: u64 = 6 * 60 * 60;
 const RETRY_DELAY: u64 = 60;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -34,6 +35,7 @@ struct Slot {
 
 struct Cache {
     directory: PathBuf,
+    codex_scope: Mutex<Option<String>>,
     slots: Mutex<HashMap<String, Slot>>,
     gates: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     updates: watch::Sender<u64>,
@@ -230,6 +232,7 @@ impl Cache {
     fn new(directory: PathBuf) -> Self {
         Self {
             directory,
+            codex_scope: Mutex::default(),
             slots: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
             updates: watch::channel(0).0,
@@ -294,7 +297,7 @@ impl Cache {
         match result {
             Ok(models) => {
                 let record = Record {
-                    version: 1,
+                    version: CACHE_VERSION,
                     fetched_at: now(),
                     models,
                 };
@@ -323,7 +326,7 @@ fn read_record(path: &Path) -> Option<Record> {
         return None;
     }
     let record: Record = serde_json::from_reader(file).ok()?;
-    (record.version == 1
+    (record.version == CACHE_VERSION
         && record.fetched_at <= now().saturating_add(60)
         && record
             .models
@@ -394,6 +397,47 @@ pub fn cached_ids(provider: &str, cli_key: Option<&str>, cfg: &Config) -> Vec<St
         .unwrap_or_default()
 }
 
+/// Bind synchronous consumers to the same account-scoped slot as discovery.
+/// Only Codex listings currently provide the extended capability fields.
+pub async fn prepare_capabilities(provider: &str, cli_key: Option<&str>, cfg: &Config) {
+    if !matches!(
+        crate::provider::parse_provider(provider),
+        Some(ProviderKind::OpenAICodex)
+    ) {
+        return;
+    }
+    let query = Query::new(provider, cli_key, cfg);
+    *CACHE.codex_scope.lock().unwrap() = query.as_ref().ok().map(|q| q.key.clone());
+    if let Ok(query) = query
+        && let Err(error) = list_query(query, false).await
+    {
+        tracing::debug!("model capabilities unavailable: {error}");
+    }
+}
+
+pub fn capabilities(
+    provider: &str,
+    model: &str,
+) -> Option<crate::agent::model_caps::ModelCapabilities> {
+    if !matches!(
+        crate::provider::parse_provider(provider),
+        Some(ProviderKind::OpenAICodex)
+    ) {
+        return None;
+    }
+    let key = CACHE.codex_scope.lock().unwrap().clone()?;
+    let slots = CACHE.slots.lock().unwrap();
+    slots
+        .get(&key)?
+        .record
+        .as_ref()?
+        .models
+        .iter()
+        .find(|entry| entry.id == model)?
+        .capabilities
+        .clone()
+}
+
 /// CLI and explicit refresh: await discovery only when stale or explicitly requested.
 /// A failed automatic refresh preserves the last successful list, including an empty one.
 pub async fn list(
@@ -403,6 +447,10 @@ pub async fn list(
     force: bool,
 ) -> anyhow::Result<Arc<[ModelEntry]>> {
     let query = Query::new(provider, cli_key, cfg)?;
+    list_query(query, force).await
+}
+
+async fn list_query(query: Query, force: bool) -> anyhow::Result<Arc<[ModelEntry]>> {
     let previous = CACHE.snapshot(&query.key);
     if !force
         && let Some(record) = &previous
@@ -422,3 +470,26 @@ pub async fn list(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) fn seed_test_discovery() {
+    let models = crate::provider::parse_codex_models(r#"{"models":[{
+        "slug":"test-discovered", "input_modalities":["text","image"],
+        "supported_reasoning_levels":[{"effort":"low"},{"effort":"high"},{"effort":"persistent"}],
+        "default_reasoning_level":"high", "context_window":200000,"effective_context_window_percent":95
+    }]}"#).unwrap();
+    let record = Record {
+        version: CACHE_VERSION,
+        fetched_at: now(),
+        models,
+    };
+    let record = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
+    CACHE.slots.lock().unwrap().insert(
+        "fixture".into(),
+        Slot {
+            record: Some(record),
+            ..Default::default()
+        },
+    );
+    *CACHE.codex_scope.lock().unwrap() = Some("fixture".into());
+}

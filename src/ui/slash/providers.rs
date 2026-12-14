@@ -52,6 +52,13 @@ pub(crate) fn warm_model_cache(provider: &str, cli: &Cli, cfg: &Config) -> Vec<S
 }
 
 async fn apply_model(ctx: &mut SlashCtx<'_>, model_id: &str) {
+    crate::model_discovery::prepare_capabilities(
+        &ctx.session.provider,
+        ctx.cli.api_key.as_deref(),
+        ctx.cfg,
+    )
+    .await;
+    crate::agent::model_caps::install_model_policy(&ctx.session.provider, model_id);
     let new_model = compact_str::CompactString::new(model_id);
     let model = ctx.client.completion_model(new_model.to_string());
     let temperature = crate::config::resolve_temperature(ctx.cli, ctx.cfg, &new_model);
@@ -183,9 +190,12 @@ async fn handle_provider(parts: &[&str], ctx: &mut SlashCtx<'_>) -> anyhow::Resu
             ctx.session.output_token_cost = outc;
         }
     }
+    crate::model_discovery::prepare_capabilities(new_provider, ctx.cli.api_key.as_deref(), ctx.cfg)
+        .await;
     ctx.rebuild_agent_with_client(new_provider, *ctx.reasoning_enabled)
         .await?;
     ctx.session.provider = compact_str::CompactString::new(new_provider);
+    crate::agent::model_caps::install_model_policy(new_provider, &ctx.session.model);
     ctx.session.update_context_window(
         ctx.cfg
             .resolve_context_window(new_provider, &ctx.session.model),

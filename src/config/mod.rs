@@ -41,8 +41,7 @@ pub struct Config {
     pub no_context_files: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// Prefer the Codex model catalog cached on disk
-    /// (`~/.codex/models_cache.json`) over the baked table. Default: true.
+    /// Prefer provider discovery for the context window. Default: true.
     #[serde(
         skip_serializing_if = "Option::is_none",
         rename = "use-live-model-catalog"
@@ -243,20 +242,21 @@ impl Config {
     }
 
     pub fn resolve_context_window(&self, provider: &str, model_id: &str) -> u64 {
+        self.known_context_window(provider, model_id)
+            .unwrap_or(128_000)
+    }
+
+    pub fn known_context_window(&self, provider: &str, model_id: &str) -> Option<u64> {
         if let Some(cw) = self.context_window {
-            return cw;
+            return Some(cw);
         }
-        // The Codex backend publishes a live model catalog; prefer it over the
-        // baked table so a newly served model gets its real window and the
-        // provider's effective share. Set `use-live-model-catalog = false` to
-        // pin the baked table instead.
         if self.use_live_model_catalog.unwrap_or(true)
-            && matches!(provider, "openai-codex" | "codex")
-            && let Some(window) = crate::agent::model_caps::effective_context_window(model_id)
+            && let Some(window) = crate::model_discovery::capabilities(provider, model_id)
+                .and_then(|caps| caps.effective_window())
         {
-            return window;
+            return Some(window);
         }
-        Self::catalog_context_window(provider, model_id).unwrap_or(128_000)
+        Self::catalog_context_window(provider, model_id)
     }
 
     fn codex_effective_input_window(model_id: &str) -> Option<u64> {
@@ -370,11 +370,14 @@ impl Config {
                 .then(|| qmc.reasoning_effort.as_deref())
                 .flatten()
         });
+        let default = crate::model_discovery::capabilities(provider, model_id)
+            .and_then(|caps| caps.default_reasoning_level);
         let configured = cli
             .reasoning_effort
             .as_deref()
             .or(quick_effort)
-            .or(self.reasoning_effort.as_deref());
+            .or(self.reasoning_effort.as_deref())
+            .or(default.as_deref());
         // Resolve without an early return: the budget must be cleared when the
         // effort is unset, not only when it changes to another value.
         let resolved = configured.and_then(|effort| {

@@ -2051,7 +2051,7 @@ mod imp {
             " :reasoning-effort-supported {} :reasoning-effort {} :reasoning-efforts {}",
             if efforts.is_empty() { "nil" } else { "t" },
             effort.map(sexp_quote).unwrap_or_else(|| "nil".to_string()),
-            string_list_to_sexp(efforts),
+            string_list_to_sexp(&efforts),
         )
     }
 
@@ -2433,6 +2433,13 @@ mod imp {
         provider: &str,
         model: &str,
     ) -> anyhow::Result<()> {
+        crate::model_discovery::prepare_capabilities(
+            provider,
+            server.cli.api_key.as_deref(),
+            &server.cfg,
+        )
+        .await;
+        crate::agent::model_caps::install_model_policy(provider, model);
         {
             let mut session = server.session.lock().await;
             session.provider = CompactString::new(provider);
@@ -7701,10 +7708,7 @@ mod imp {
         mutable: &MutableState,
     ) {
         meta.reasoning_efforts =
-            crate::provider::supported_reasoning_efforts(&meta.provider, &meta.model)
-                .iter()
-                .map(|effort| (*effort).to_string())
-                .collect();
+            crate::provider::supported_reasoning_efforts(&meta.provider, &meta.model);
         meta.reasoning_effort_supported = !meta.reasoning_efforts.is_empty();
         meta.reasoning_effort = if meta.reasoning_effort_supported {
             mutable
@@ -8289,7 +8293,8 @@ mod imp {
                 reasoning_effort: Some("high".into()),
                 ..Cli::default()
             };
-            let mut session = Session::new("openai-codex", "gpt-5.6-sol", 1_000);
+            crate::model_discovery::seed_test_discovery();
+            let mut session = Session::new("openai-codex", "test-discovered", 1_000);
             assert_eq!(
                 initial_reasoning_effort(&session, &cli).as_deref(),
                 Some("high")
@@ -8308,12 +8313,12 @@ mod imp {
         }
         #[test]
         fn reasoning_effort_fields_advertise_model_specific_choices() {
-            let fields = reasoning_effort_fields("openai-codex", "gpt-5.6-sol", Some("max"));
+            crate::model_discovery::seed_test_discovery();
+            let fields =
+                reasoning_effort_fields("openai-codex", "test-discovered", Some("persistent"));
             assert!(fields.contains(":reasoning-effort-supported t"));
-            assert!(fields.contains(":reasoning-effort \"max\""));
-            assert!(fields.contains(
-                ":reasoning-efforts (\"none\" \"low\" \"medium\" \"high\" \"xhigh\" \"max\")"
-            ));
+            assert!(fields.contains(":reasoning-effort \"persistent\""));
+            assert!(fields.contains(":reasoning-efforts (\"low\" \"high\" \"persistent\")"));
         }
 
         #[test]

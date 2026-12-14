@@ -20,6 +20,7 @@ fn model(id: &str) -> ModelEntry {
         id: id.into(),
         display: id.into(),
         context_length: Some(12345),
+        capabilities: None,
         kind: None,
     }
 }
@@ -209,8 +210,9 @@ fn corrupt_future_and_unknown_version_cache_records_are_ignored() {
     assert!(read_record(&path).is_none());
     for (version, fetched_at, models) in [
         (999, now(), vec![model("m")]),
-        (1, now() + 3600, vec![model("m")]),
-        (1, now(), vec![model("")]),
+        (1, now(), vec![model("old")]),
+        (CACHE_VERSION, now() + 3600, vec![model("m")]),
+        (CACHE_VERSION, now(), vec![model("")]),
     ] {
         write_record(
             &directory.0,
@@ -341,4 +343,35 @@ fn codex_cache_separates_users_and_workspaces_but_survives_token_rotation() {
         codex_identity("workspace-a", "opaque-a").unwrap(),
         codex_identity("workspace-a", "opaque-b").unwrap()
     );
+}
+
+#[test]
+fn discovered_efforts_and_windows_are_provider_specific() {
+    seed_test_discovery();
+    let model = "test-discovered";
+    for provider in ["codex", "openai-codex"] {
+        assert_eq!(
+            Config::default().resolve_context_window(provider, model),
+            190000
+        );
+        assert!(crate::provider::supports_reasoning_effort_value(
+            provider,
+            model,
+            "persistent"
+        ));
+        assert!(!crate::provider::supports_reasoning_effort_value(
+            provider, model, "medium"
+        ));
+        assert_eq!(
+            crate::config::resolve_reasoning_effort(
+                &crate::cli::Cli::default(),
+                &Config::default(),
+                provider,
+                model
+            )
+            .as_deref(),
+            Some("high")
+        );
+    }
+    assert!(capabilities("openai", model).is_none());
 }

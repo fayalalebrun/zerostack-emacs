@@ -258,7 +258,9 @@ pub fn media_refusal(
     use crate::session::AttachmentKind;
     match kind {
         AttachmentKind::Audio => {
-            let model_ok = crate::agent::model_caps::audio_support(model).unwrap_or(true);
+            let model_ok = crate::model_discovery::capabilities(provider, model)
+                .and_then(|caps| caps.accepts("audio"))
+                .unwrap_or(true);
             if !model_ok {
                 return Some(format!("{model} does not accept audio input"));
             }
@@ -270,7 +272,9 @@ pub fn media_refusal(
             None
         }
         AttachmentKind::Image => {
-            let model_ok = crate::agent::model_caps::image_support(model).unwrap_or(true);
+            let model_ok = crate::model_discovery::capabilities(provider, model)
+                .and_then(|caps| caps.accepts("image"))
+                .unwrap_or(true);
             (!model_ok).then(|| format!("{model} does not accept image input"))
         }
         AttachmentKind::Document | AttachmentKind::Other => None,

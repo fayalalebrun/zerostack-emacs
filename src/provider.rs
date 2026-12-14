@@ -218,6 +218,7 @@ fn parse_opencode_go_models(body: &str) -> anyhow::Result<Vec<ModelEntry>> {
                 .and_then(|models| models.iter().find(|entry| entry.id == model.id))
                 .and_then(|entry| entry.context_length),
             id: model.id,
+            capabilities: None,
             kind: None,
         })
         .collect())
@@ -911,20 +912,25 @@ pub(crate) fn merge_extra_body(
     }
 }
 
-pub(crate) fn supported_reasoning_efforts(provider: &str, model: &str) -> &'static [&'static str] {
+pub(crate) fn supported_reasoning_efforts(provider: &str, model: &str) -> Vec<String> {
+    if let Some(levels) =
+        crate::model_discovery::capabilities(provider, model).and_then(|caps| caps.efforts())
+    {
+        return levels;
+    }
+    fallback_efforts(provider, model)
+        .iter()
+        .map(|level| level.to_string())
+        .collect()
+}
+
+fn fallback_efforts(provider: &str, model: &str) -> &'static [&'static str] {
     const STANDARD: &[&str] = &["minimal", "low", "medium", "high"];
     const GPT_5: &[&str] = &["none", "low", "medium", "high", "xhigh"];
     const GPT_56: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
 
     let provider = provider.trim().to_ascii_lowercase();
     let model = model.trim().to_ascii_lowercase();
-    if provider == "openai-codex" || provider == "codex" {
-        return if model.starts_with("gpt-5.6-") {
-            GPT_56
-        } else {
-            GPT_5
-        };
-    }
     if provider == "demo-openai" && model == "zerostack-demo-random" {
         return STANDARD;
     }
@@ -1034,10 +1040,7 @@ pub fn provider_carries_audio(provider: &str) -> bool {
 }
 
 pub fn supports_reasoning_effort(provider: &str, model: &str) -> bool {
-    match crate::agent::model_caps::reasoning_efforts(model) {
-        Some(levels) => !levels.is_empty(),
-        None => !supported_reasoning_efforts(provider, model).is_empty(),
-    }
+    !supported_reasoning_efforts(provider, model).is_empty()
 }
 
 /// Normalize an effort to the value to send, or `None` when it is not an
@@ -1064,17 +1067,7 @@ pub(crate) fn supports_reasoning_effort_value(provider: &str, model: &str, effor
     let Some(effort) = effort_for_request(effort) else {
         return false;
     };
-    // The catalog is the authority when it describes the model: it is the
-    // provider's own statement of which efforts it accepts.
-    if let Some(levels) = crate::agent::model_caps::reasoning_efforts(model) {
-        return levels.iter().any(|level| level.effort == effort);
-    }
-    if !supports_reasoning_effort(provider, model) {
-        return false;
-    }
-    supported_reasoning_efforts(provider, model)
-        .iter()
-        .any(|known| *known == effort)
+    supported_reasoning_efforts(provider, model).contains(&effort)
 }
 
 pub(crate) fn normalize_reasoning_effort_value(
@@ -1164,6 +1157,8 @@ pub struct ModelEntry {
     pub id: String,
     pub display: String,
     pub context_length: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::agent::model_caps::ModelCapabilities>,
     pub kind: Option<String>, // rig Model.r#type (often None)
 }
 
@@ -1173,6 +1168,7 @@ impl ModelEntry {
             id: m.id.clone(),
             display: m.display_name().to_string(),
             context_length: m.context_length,
+            capabilities: None,
             kind: m.r#type.clone(),
         }
     }
@@ -1286,7 +1282,8 @@ pub(crate) fn parse_codex_models(body: &str) -> anyhow::Result<Vec<ModelEntry>> 
     struct Model {
         slug: String,
         display_name: Option<String>,
-        context_window: Option<u32>,
+        #[serde(flatten)]
+        capabilities: crate::agent::model_caps::ModelCapabilities,
         visibility: Option<String>,
         supported_in_api: Option<bool>,
     }
@@ -1299,7 +1296,11 @@ pub(crate) fn parse_codex_models(body: &str) -> anyhow::Result<Vec<ModelEntry>> 
         .map(|model| ModelEntry {
             display: model.display_name.unwrap_or_else(|| model.slug.clone()),
             id: model.slug,
-            context_length: model.context_window,
+            context_length: model
+                .capabilities
+                .context_window
+                .and_then(|n| n.try_into().ok()),
+            capabilities: Some(model.capabilities),
             kind: None,
         })
         .collect())
@@ -1355,6 +1356,7 @@ pub async fn list_models_manual(
             display: i.name.unwrap_or_else(|| i.id.clone()),
             id: i.id,
             context_length: i.context_length,
+            capabilities: None,
             kind: i.kind,
         })
         .collect())
@@ -2032,7 +2034,15 @@ fn codex_request_params(
     reasoning_effort: Option<&str>,
     extra_body: Option<serde_json::Value>,
 ) -> Option<serde_json::Value> {
-    let params = merge_extra_body(openai_reasoning_params(reasoning_effort), extra_body);
+    // Discovery includes client behaviors that the Responses endpoint rejects
+    // as reasoning.effort. Keep the session choice for the local budget and
+    // prompt. Do not force a higher reasoning cost for long-running work.
+    let wire_effort = match reasoning_effort {
+        Some("persistent") => None,
+        Some("ultra") => Some("max"),
+        other => other,
+    };
+    let params = merge_extra_body(openai_reasoning_params(wire_effort), extra_body);
     let Some(tier) = service_tier.or(cli.service_tier).or(cfg.service_tier) else {
         return params;
     };
@@ -2194,6 +2204,10 @@ pub async fn build_agent(
     service_tier: Option<crate::config::ServiceTier>,
     #[cfg(feature = "mcp")] mcp_manager: Option<&McpClientManager>,
 ) -> AnyAgent {
+    crate::agent::persistent::activate(
+        reasoning_effort,
+        &cfg.persistent.clone().unwrap_or_default(),
+    );
     match model {
         AnyModel::OpenRouter(m, routing) => AnyAgent::OpenRouter(
             builder::build_agent_inner(
@@ -2587,7 +2601,7 @@ mod tests {
         OpenCodeGoApi, OpenCodeGoHttpClient, effort_for_request, ensure_codex_instructions,
         normalize_reasoning_effort_value, openai_reasoning_params, opencode_go_api,
         opencode_go_reasoning_params, openrouter_anthropic_routing, parse_opencode_go_models,
-        supported_reasoning_efforts, supports_reasoning_effort_value,
+        supported_reasoning_efforts,
     };
     use bytes::Bytes;
     use serde_json::json;
@@ -2641,6 +2655,31 @@ mod tests {
         }
         assert!(serde_json::from_value::<Config>(json!({"service_tier": "invalid"})).is_err());
         assert!(toml::from_str::<Config>("service_tier = \"invalid\"").is_err());
+    }
+
+    #[test]
+    fn codex_request_keeps_client_behaviors_out_of_wire_effort() {
+        for (choice, expected) in [
+            ("persistent", None),
+            ("ultra", Some("max")),
+            ("high", Some("high")),
+        ] {
+            let params = super::codex_request_params(
+                &Default::default(),
+                &Default::default(),
+                None,
+                Some(choice),
+                Some(json!({"text":{"verbosity":"low"}})),
+            )
+            .unwrap();
+            let patched = ensure_codex_instructions(Bytes::from(params.to_string()), None).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&patched).unwrap();
+            assert_eq!(
+                body.pointer("/reasoning/effort").and_then(|v| v.as_str()),
+                expected
+            );
+            assert_eq!(body["text"]["verbosity"], "low");
+        }
     }
 
     #[test]
@@ -3003,43 +3042,12 @@ mod tests {
     }
 
     #[test]
-    fn codex_reasoning_efforts_match_supported_api_values() {
-        for effort in ["none", "low", "medium", "high", "xhigh"] {
-            assert!(supports_reasoning_effort_value(
-                "openai-codex",
-                "gpt-5.5",
-                effort
-            ));
-        }
-        assert!(!supports_reasoning_effort_value(
-            "openai-codex",
-            "gpt-5.5",
-            "minimal"
-        ));
+    fn unknown_codex_models_do_not_inherit_openai_efforts() {
+        assert!(supported_reasoning_efforts("codex", "gpt-5.6-unknown").is_empty());
         assert_eq!(
-            normalize_reasoning_effort_value("openai-codex", "gpt-5.5", "off"),
-            Some("none".to_string())
+            normalize_reasoning_effort_value("openai", "gpt-5.6-unknown", "max").as_deref(),
+            Some("max")
         );
-        assert_eq!(
-            normalize_reasoning_effort_value("openai-codex", "gpt-5.5", "max"),
-            None
-        );
-        for model in ["gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra"] {
-            assert_eq!(
-                supported_reasoning_efforts("openai-codex", model),
-                &["none", "low", "medium", "high", "xhigh", "max"]
-            );
-            for effort in ["xhigh", "max"] {
-                assert_eq!(
-                    normalize_reasoning_effort_value("openai-codex", model, effort),
-                    Some(effort.to_string())
-                );
-                assert_eq!(
-                    normalize_reasoning_effort_value("openai", model, effort),
-                    Some(effort.to_string())
-                );
-            }
-        }
     }
 
     #[test]

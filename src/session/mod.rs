@@ -1394,7 +1394,11 @@ impl Session {
         if self.context_window == 0 {
             return false;
         }
-        self.effective_context_tokens() > self.context_window.saturating_sub(reserve_tokens)
+        let threshold = self.context_window.saturating_sub(reserve_tokens);
+        let limit = crate::model_discovery::capabilities(&self.provider, &self.model)
+            .and_then(|caps| caps.auto_compact_token_limit)
+            .filter(|limit| *limit > 0);
+        self.effective_context_tokens() > limit.map_or(threshold, |n| n.min(threshold))
     }
 
     pub fn update_context_window(&mut self, cw: u64) {

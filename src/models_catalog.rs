@@ -36,6 +36,7 @@ static CATALOG: LazyLock<HashMap<String, Vec<ModelEntry>>> = LazyLock::new(|| {
                     context_length: m
                         .context
                         .map(|context| m.input.map_or(context, |input| context.min(input))),
+                    capabilities: None,
                     kind: None,
                 })
                 .collect();

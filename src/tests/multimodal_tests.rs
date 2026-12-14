@@ -373,13 +373,14 @@ mod modality_gate {
 
     #[test]
     fn a_model_without_audio_refuses_audio_but_keeps_images() {
+        crate::model_discovery::seed_test_discovery();
         // The catalog is authoritative when it knows the model.
         let audio = audio_attachment();
         let image = image_attachment();
-        let accepts_audio = model_accepts("openai", "gpt-6.2-astra", &audio);
-        let accepts_image = model_accepts("openai", "gpt-6.2-astra", &image);
-        assert!(accepts_image, "the astra models accept images");
-        assert!(!accepts_audio, "the astra models are text and image only");
+        let accepts_audio = model_accepts("openai-codex", "test-discovered", &audio);
+        let accepts_image = model_accepts("openai-codex", "test-discovered", &image);
+        assert!(accepts_image, "the test model accepts images");
+        assert!(!accepts_audio, "the test model is text and image only");
     }
 
     #[test]
@@ -400,8 +401,9 @@ mod modality_gate {
 
     #[test]
     fn filtering_reports_every_refused_item_and_keeps_the_rest() {
+        crate::model_discovery::seed_test_discovery();
         let refused = vec![media("a.wav"), media("b.wav")];
-        let (kept, warnings) = filter_for_model("openai", "gpt-6.2-astra", refused);
+        let (kept, warnings) = filter_for_model("openai-codex", "test-discovered", refused);
         assert!(kept.is_empty());
         assert_eq!(warnings.len(), 2);
         assert!(
@@ -602,8 +604,9 @@ mod transport_gate {
 
     #[test]
     fn the_model_side_still_refuses_audio_where_the_catalog_says_no() {
-        let reason = media_refusal("openai", "gpt-6.2-astra", AttachmentKind::Audio)
-            .expect("gpt-6.2-astra is text and image only");
+        crate::model_discovery::seed_test_discovery();
+        let reason = media_refusal("openai-codex", "test-discovered", AttachmentKind::Audio)
+            .expect("test-discovered is text and image only");
         assert!(reason.contains("does not accept audio"), "{reason}");
     }
 

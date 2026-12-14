@@ -119,6 +119,7 @@ fn model(id: &str, kind: Option<&str>) -> ModelEntry {
         id: id.to_string(),
         display: id.to_string(),
         context_length: None,
+        capabilities: None,
         kind: kind.map(|s| s.to_string()),
     }
 }

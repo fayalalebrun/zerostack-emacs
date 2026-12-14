@@ -127,6 +127,12 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if cli.print_config {
+        model_discovery::prepare_capabilities(
+            &cli.resolve_provider(&cfg),
+            cli.api_key.as_deref(),
+            &cfg,
+        )
+        .await;
         print_config(&cli, &cfg);
         return Ok(());
     }
@@ -311,7 +317,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if cli.emacs_board {
-        extras::emacs_board::print_board()?;
+        extras::emacs_board::print_board().await?;
         return Ok(());
     }
 
@@ -389,9 +395,6 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| cfg.task_enabled.unwrap_or(true)),
         );
     }
-    // Model-declared limits: bound tool output the way the provider's catalog
-    // says this model is billed, and remember its media capability.
-    crate::agent::model_caps::install_model_policy(&model);
     // Resolve input/output token costs from quick models or defaults
     let qm_map = config::quick_models_map(&cfg);
     if let Some(qm) = cli.resolve_quick_model(&cfg) {
@@ -464,16 +467,13 @@ async fn main() -> anyhow::Result<()> {
 
     sync_runtime_target_from_session(&mut provider, &mut model, &session);
 
-    // A resumed session persisted its context_window when first saved, which can
-    // be stale if the model's catalog entry has changed since (e.g. a model that
-    // grew from 128k to 1M). Re-derive it from the catalog for the session's own
-    // model, unless the user pinned `context_window` in config (then that wins).
-    if cfg.context_window.is_none()
-        && let Some(cw) = config::Config::catalog_context_window(
-            session.provider.as_str(),
-            session.model.as_str(),
-        )
-    {
+    model_discovery::prepare_capabilities(&provider, cli.api_key.as_deref(), &cfg).await;
+    crate::agent::model_caps::install_model_policy(&provider, &model);
+    if let Some(effort) = session.reasoning_effort.as_deref() {
+        session.reasoning_effort =
+            provider::normalize_reasoning_effort_value(&provider, &model, effort).map(Into::into);
+    }
+    if let Some(cw) = cfg.known_context_window(&provider, &model) {
         session.update_context_window(cw);
     }
 

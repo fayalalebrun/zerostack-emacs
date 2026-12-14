@@ -100,7 +100,7 @@ struct BoardSnapshot {
     provider: String,
     model: String,
     reasoning_effort: Option<String>,
-    reasoning_efforts: &'static [&'static str],
+    reasoning_efforts: Vec<String>,
     subagent_provider: String,
     subagent_model: String,
     subagent_models: Vec<String>,
@@ -382,7 +382,10 @@ fn board_summary(snapshot: &BoardSnapshot) -> serde_json::Value {
     })
 }
 
-pub fn print_board() -> anyhow::Result<()> {
+pub async fn print_board() -> anyhow::Result<()> {
+    let (cfg, _) = config::load();
+    let (provider, ..) = board_defaults(&cfg);
+    crate::model_discovery::prepare_capabilities(&provider, None, &cfg).await;
     let snapshot = collect_board()?;
     println!("{}", board_to_sexp(&snapshot));
     Ok(())
@@ -1416,7 +1419,7 @@ mod tests {
             provider: "test".into(),
             model: "model".into(),
             reasoning_effort: None,
-            reasoning_efforts: &[],
+            reasoning_efforts: vec![],
             subagent_provider: "test".into(),
             subagent_model: "model".into(),
             subagent_models: vec!["model".into()],
@@ -1945,7 +1948,7 @@ mod tests {
             provider: "openai-codex".to_string(),
             model: "gpt-5.5".to_string(),
             reasoning_effort: Some("high".to_string()),
-            reasoning_efforts: &["low", "high"],
+            reasoning_efforts: vec!["low".into(), "high".into()],
             subagent_provider: "openrouter".to_string(),
             subagent_model: "deepseek/deepseek-chat-v3.1".to_string(),
             subagent_models: vec!["deepseek-v4-pro".to_string()],
