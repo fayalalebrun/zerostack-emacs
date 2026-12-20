@@ -10,15 +10,19 @@ use crate::agent::tools::{AskSender, BashArgs, PermCheck, ToolError, check_perm}
 use crate::extras::truncate::head_lines;
 use crate::sandbox::Sandbox;
 
-pub(crate) struct BashLiveOutputRequest {
+/// A client's request for a file to write a running command's output to.
+///
+/// `tool` is the tool that asked, so the client can label the row it shows.
+pub(crate) struct LiveToolOutputRequest {
+    pub tool: &'static str,
     pub call_id: String,
     pub command: String,
     pub reply: oneshot::Sender<Option<PathBuf>>,
 }
 
-pub(crate) type BashLiveOutputSender = mpsc::Sender<BashLiveOutputRequest>;
+pub(crate) type LiveToolOutputSender = mpsc::Sender<LiveToolOutputRequest>;
 
-static BASH_LIVE_OUTPUT_TX: Mutex<Option<BashLiveOutputSender>> = Mutex::new(None);
+static LIVE_TOOL_OUTPUT_TX: Mutex<Option<LiveToolOutputSender>> = Mutex::new(None);
 static BASH_EXIT_CODES: std::sync::LazyLock<Mutex<std::collections::HashMap<String, i32>>> =
     std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
@@ -29,17 +33,40 @@ pub(crate) fn take_bash_exit_code(call_id: &str) -> Option<i32> {
         .remove(call_id)
 }
 
-pub(crate) fn set_bash_live_output_sender(sender: Option<BashLiveOutputSender>) {
-    *BASH_LIVE_OUTPUT_TX
+pub(crate) fn set_live_tool_output_sender(sender: Option<LiveToolOutputSender>) {
+    *LIVE_TOOL_OUTPUT_TX
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = sender;
 }
 
-fn bash_live_output_sender() -> Option<BashLiveOutputSender> {
-    BASH_LIVE_OUTPUT_TX
+fn live_tool_output_sender() -> Option<LiveToolOutputSender> {
+    LIVE_TOOL_OUTPUT_TX
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
+}
+
+/// Ask the client for a file to write the command's output to while the
+/// command runs. `None` when no client can show live output, or when the call
+/// arrived without its host call ID.
+pub(crate) async fn request_live_tool_output(
+    tool: &'static str,
+    call_id: Option<&str>,
+    command: &str,
+) -> Option<PathBuf> {
+    let call_id = call_id?;
+    let sender = live_tool_output_sender()?;
+    let (reply, response) = oneshot::channel();
+    sender
+        .send(LiveToolOutputRequest {
+            tool,
+            call_id: call_id.to_string(),
+            command: command.to_string(),
+            reply,
+        })
+        .await
+        .ok()?;
+    response.await.ok().flatten()
 }
 
 pub(crate) fn split_bash_commands(input: &str) -> Vec<String> {
@@ -250,55 +277,39 @@ impl Tool for BashTool {
         #[cfg(not(feature = "rtk"))]
         let command = args.command.clone();
 
-        let (stdout, stderr, exit_code) =
-            if let Some(sender) = bash_live_output_sender().filter(|_| args.call_id.is_some()) {
-                let (reply, response) = oneshot::channel();
-                let _ = sender
-                    .send(BashLiveOutputRequest {
-                        call_id: args.call_id.clone().unwrap_or_default(),
-                        command: args.command.clone(),
-                        reply,
-                    })
-                    .await;
-                if let Ok(Some(path)) = response.await {
-                    let status = if let Some(secs) = args.timeout {
-                        match timeout(
-                            Duration::from_millis(secs),
-                            self.sandbox.output_command_to_file(&command, &path),
-                        )
-                        .await
-                        {
-                            Ok(status) => status,
-                            Err(_) => {
-                                self.sandbox.kill_active();
-                                return Err(ToolError::Msg("Command timed out".to_string()));
-                            }
-                        }
-                    } else {
-                        self.sandbox.output_command_to_file(&command, &path).await
-                    }?;
-                    let output = tokio::fs::read(&path).await?;
-                    (
-                        String::from_utf8_lossy(&output).to_string(),
-                        String::new(),
-                        status.code().unwrap_or(-1),
-                    )
-                } else {
-                    let output = self.run_buffered_command(&command, args.timeout).await?;
-                    (
-                        String::from_utf8_lossy(&output.stdout).to_string(),
-                        String::from_utf8_lossy(&output.stderr).to_string(),
-                        output.status.code().unwrap_or(-1),
-                    )
+        let (stdout, stderr, exit_code) = if let Some(path) =
+            request_live_tool_output(Self::NAME, args.call_id.as_deref(), &args.command).await
+        {
+            let status = if let Some(secs) = args.timeout {
+                match timeout(
+                    Duration::from_millis(secs),
+                    self.sandbox.output_command_to_file(&command, &path),
+                )
+                .await
+                {
+                    Ok(status) => status,
+                    Err(_) => {
+                        self.sandbox.kill_active();
+                        return Err(ToolError::Msg("Command timed out".to_string()));
+                    }
                 }
             } else {
-                let output = self.run_buffered_command(&command, args.timeout).await?;
-                (
-                    String::from_utf8_lossy(&output.stdout).to_string(),
-                    String::from_utf8_lossy(&output.stderr).to_string(),
-                    output.status.code().unwrap_or(-1),
-                )
-            };
+                self.sandbox.output_command_to_file(&command, &path).await
+            }?;
+            let output = tokio::fs::read(&path).await?;
+            (
+                String::from_utf8_lossy(&output).to_string(),
+                String::new(),
+                status.code().unwrap_or(-1),
+            )
+        } else {
+            let output = self.run_buffered_command(&command, args.timeout).await?;
+            (
+                String::from_utf8_lossy(&output.stdout).to_string(),
+                String::from_utf8_lossy(&output.stderr).to_string(),
+                output.status.code().unwrap_or(-1),
+            )
+        };
 
         if let Some(id) = args.call_id {
             BASH_EXIT_CODES

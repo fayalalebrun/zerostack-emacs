@@ -1,4 +1,4 @@
-//! The persistent shell keeps state between calls, and fails safely when it
+//! The persistent shell keeps state between calls, fails safely when it
 //! cannot.
 
 use std::time::Duration;
@@ -168,4 +168,84 @@ async fn a_shell_that_exits_is_replaced() {
     )
     .expect("a new shell starts after the old one exits");
     assert!(output.contains("back-again"), "{output}");
+}
+
+#[tokio::test]
+async fn live_output_is_written_while_the_command_runs() {
+    use crate::agent::tools::bash::{LiveToolOutputRequest, set_live_tool_output_sender};
+    use rig::tool::Tool;
+
+    // A temporary file the client hands back for the live tail.
+    let dir = std::env::temp_dir().join(format!(
+        "zerostack-shell-live-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("live.txt");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<LiveToolOutputRequest>(8);
+    set_live_tool_output_sender(Some(tx));
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let mut seen_tx = Some(seen_tx);
+    let responder_path = path.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            // Another test in this binary may call a tool at the same time. It
+            // gets no file, so it keeps its buffered behaviour.
+            if req.command.contains("live-output-marker") {
+                if let Some(tx) = seen_tx.take() {
+                    let _ = tx.send((req.tool, req.call_id.clone(), req.command.clone()));
+                }
+                let _ = req.reply.send(Some(responder_path.clone()));
+            } else {
+                let _ = req.reply.send(None);
+            }
+        }
+    });
+
+    let tool = tool();
+    let call = tokio::spawn(async move {
+        let args: crate::agent::tools::ShellArgs = serde_json::from_value(serde_json::json!({
+            "__zerostack_call_id": "call-1",
+            "command": "echo live-output-marker; sleep 0.3; echo live-output-tail",
+        }))
+        .unwrap();
+        tool.call(&mut rig::tool::ToolContext::new(), args).await
+    });
+
+    // The marker must become visible before the command ends.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let partial = std::fs::read_to_string(&path).unwrap_or_default();
+        if partial.contains("live-output-marker") {
+            assert!(
+                !partial.contains("live-output-tail"),
+                "the whole command finished before the tail was read: {partial}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live output never appeared while the command ran"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (name, call_id, command) = seen_rx.await.expect("the shell asked for live output");
+    assert_eq!(name, "shell");
+    assert_eq!(call_id, "call-1");
+    assert!(command.contains("live-output-marker"), "{command}");
+
+    let result = call.await.unwrap().expect("the command runs");
+    assert!(result.contains("live-output-marker"), "{result}");
+    assert!(result.contains("live-output-tail"), "{result}");
+
+    let tail = std::fs::read_to_string(&path).unwrap();
+    assert!(tail.contains("live-output-marker"), "{tail}");
+    assert!(tail.contains("live-output-tail"), "{tail}");
+
+    set_live_tool_output_sender(None);
+    responder.abort();
+    let _ = std::fs::remove_dir_all(&dir);
 }

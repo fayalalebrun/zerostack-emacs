@@ -520,7 +520,7 @@ Each tool outcome updates its row as soon as execution completes; display does
 not wait for slower sibling calls. Rig still commits the full batch to provider
 history before requesting the next model turn. Buffered batch events do not
 produce duplicate results.
-Bash calls create a live output artifact before the command starts and write
+Bash and shell calls create a live output artifact before the command starts and write
 combined stdout/stderr to that file while running. A `tool-row` event replaces
 only the tool-call row identified by `:message-index`, preserving neighboring
 calls, streamed text, and the input draft:

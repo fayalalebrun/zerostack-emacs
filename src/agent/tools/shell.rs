@@ -12,15 +12,16 @@
 //! that prints the nonce can still confuse the reader, so the nonce is random
 //! per shell and never shown to the model.
 
-use std::time::{Duration, Instant};
-
 use rig::tool::Tool;
 use serde::Deserialize;
+use std::path::Path;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 
+use crate::agent::tools::bash::request_live_tool_output;
 use crate::agent::tools::{AskSender, PermCheck, ToolError, check_perm, truncate_live_tool_output};
 use crate::sandbox::Sandbox;
 
@@ -31,6 +32,8 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(900);
 
 #[derive(Deserialize)]
 pub struct ShellArgs {
+    #[serde(default, rename = "__zerostack_call_id")]
+    pub(crate) call_id: Option<String>,
     /// Command to run in the persistent shell.
     pub command: String,
     /// Seconds to wait for the command to finish. Defaults to 120.
@@ -47,6 +50,28 @@ fn nonce() -> String {
         .map(|value| value.as_nanos())
         .unwrap_or(0);
     format!("zs-{:x}-{:x}", std::process::id(), nanos)
+}
+
+/// Appends each command output line to a file while the command runs, so a
+/// client can tail it. Write failures never fail the command.
+struct LiveOutput(std::fs::File);
+
+impl LiveOutput {
+    fn open(path: &Path) -> Option<Self> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+            .map(Self)
+    }
+
+    fn line(&mut self, line: &str) {
+        use std::io::Write;
+        let _ = self.0.write_all(line.as_bytes());
+        let _ = self.0.write_all(b"\n");
+        let _ = self.0.flush();
+    }
 }
 
 struct PersistentShell {
@@ -88,7 +113,12 @@ impl PersistentShell {
 
     /// Run one command and read until its marker. Returns the output and the
     /// command's exit status.
-    async fn exec(&mut self, command: &str, timeout: Duration) -> Result<(String, i32), String> {
+    async fn exec(
+        &mut self,
+        command: &str,
+        timeout: Duration,
+        mut live: Option<LiveOutput>,
+    ) -> Result<(String, i32), String> {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         // The status is captured right after the command, then printed with the
@@ -124,6 +154,9 @@ impl PersistentShell {
             if let Some(status) = line.strip_prefix(&marker) {
                 let status = status.trim().parse::<i32>().unwrap_or(-1);
                 return Ok((output, status));
+            }
+            if let Some(live) = live.as_mut() {
+                live.line(&line);
             }
             output.push_str(&line);
             output.push('\n');
@@ -173,11 +206,14 @@ impl ShellTool {
     }
 
     /// Run one command in the session shell, starting or resetting it as needed.
+    ///
+    /// `live` is the file a client tails to see output before the command ends.
     async fn run(
         &self,
         command: &str,
         timeout: Duration,
         reset: bool,
+        live: Option<&Path>,
     ) -> Result<String, ToolError> {
         let mut guard = self.shell.lock().await;
         if reset {
@@ -206,7 +242,10 @@ impl ShellTool {
         }
 
         let shell = guard.as_mut().expect("shell was just created");
-        match shell.exec(command, timeout).await {
+        match shell
+            .exec(command, timeout, live.and_then(LiveOutput::open))
+            .await
+        {
             Ok((output, status)) => {
                 prefix.push_str(&output);
                 if status != 0 {
@@ -274,8 +313,15 @@ impl Tool for ShellTool {
             .map(|seconds| Duration::from_secs(seconds.max(1)))
             .unwrap_or(DEFAULT_TIMEOUT)
             .min(MAX_TIMEOUT);
+        let live =
+            request_live_tool_output(Self::NAME, args.call_id.as_deref(), &args.command).await;
         let output = self
-            .run(&args.command, timeout, args.reset.unwrap_or(false))
+            .run(
+                &args.command,
+                timeout,
+                args.reset.unwrap_or(false),
+                live.as_deref(),
+            )
             .await?;
         Ok(truncate_live_tool_output("shell", &output))
     }
@@ -291,6 +337,6 @@ impl ShellTool {
         timeout: Duration,
         reset: bool,
     ) -> Result<String, ToolError> {
-        self.run(command, timeout, reset).await
+        self.run(command, timeout, reset, None).await
     }
 }

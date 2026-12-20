@@ -19,7 +19,7 @@ mod imp {
     use tokio::time::{Duration, timeout};
 
     use crate::agent::runner::convert_history;
-    use crate::agent::tools::bash::{BashLiveOutputRequest, set_bash_live_output_sender};
+    use crate::agent::tools::bash::{LiveToolOutputRequest, set_live_tool_output_sender};
     use crate::agent::tools::html;
     use crate::cli::Cli;
     use crate::config::{self, Config};
@@ -720,8 +720,8 @@ mod imp {
         if let Some(ask_rx) = ask_rx {
             tokio::spawn(permission_pump(server.clone(), ask_rx));
         }
-        let (live_output_tx, live_output_rx) = mpsc::channel::<BashLiveOutputRequest>(16);
-        set_bash_live_output_sender(Some(live_output_tx));
+        let (live_output_tx, live_output_rx) = mpsc::channel::<LiveToolOutputRequest>(16);
+        set_live_tool_output_sender(Some(live_output_tx));
         tokio::spawn(live_output_pump(server.clone(), live_output_rx));
 
         eprintln!(
@@ -780,8 +780,8 @@ mod imp {
         if let Some(ask_rx) = ask_rx {
             tokio::spawn(permission_pump(server.clone(), ask_rx));
         }
-        let (live_output_tx, live_output_rx) = mpsc::channel::<BashLiveOutputRequest>(16);
-        set_bash_live_output_sender(Some(live_output_tx));
+        let (live_output_tx, live_output_rx) = mpsc::channel::<LiveToolOutputRequest>(16);
+        set_live_tool_output_sender(Some(live_output_tx));
         tokio::spawn(live_output_pump(server.clone(), live_output_rx));
 
         let accept_server = server.clone();
@@ -2078,6 +2078,7 @@ mod imp {
             "write",
             "edit",
             "bash",
+            "shell",
             "grep",
             "find_files",
             "list_dir",
@@ -3374,11 +3375,6 @@ mod imp {
         for (id, active) in active {
             let bytes = tokio::fs::read(&active.path).await.unwrap_or_default();
             let partial = String::from_utf8_lossy(&bytes);
-            let output = if partial.is_empty() {
-                "[interrupted: bash was aborted before producing output]".to_string()
-            } else {
-                format!("[interrupted: partial bash output captured before abort]\n{partial}")
-            };
             let duration_ms = active
                 .started_at
                 .elapsed()
@@ -3403,8 +3399,19 @@ mod imp {
                 }) {
                     continue;
                 }
+                let output = if partial.is_empty() {
+                    format!(
+                        "[interrupted: {} was aborted before producing output]",
+                        call.name
+                    )
+                } else {
+                    format!(
+                        "[interrupted: partial {} output captured before abort]\n{partial}",
+                        call.name
+                    )
+                };
                 session.add_tool_result_structured_with_context(
-                    "bash",
+                    &call.name,
                     &output,
                     &call.id,
                     call.call_id.as_deref(),
@@ -4344,7 +4351,7 @@ mod imp {
                     display_artifact,
                     is_error,
                 } => {
-                    if name == "bash" {
+                    if matches!(name.as_str(), "bash" | "shell") {
                         server
                             .mutable
                             .lock()
@@ -5191,16 +5198,21 @@ mod imp {
         }
     }
 
-    async fn live_output_pump(server: Arc<Server>, mut rx: mpsc::Receiver<BashLiveOutputRequest>) {
+    async fn live_output_pump(server: Arc<Server>, mut rx: mpsc::Receiver<LiveToolOutputRequest>) {
         while let Some(req) = rx.recv().await {
             let turn = server.mutable.lock().await.turn;
             let artifact = match server
-                .create_artifact(turn, "live-tool-output", "bash-live-output", "")
+                .create_artifact(
+                    turn,
+                    "live-tool-output",
+                    &format!("{}-live-output", req.tool),
+                    "",
+                )
                 .await
             {
                 Ok(artifact) => artifact,
                 Err(e) => {
-                    tracing::warn!("failed to create live bash output artifact: {e}");
+                    tracing::warn!("failed to create live {} output artifact: {e}", req.tool);
                     let _ = req.reply.send(None);
                     continue;
                 }

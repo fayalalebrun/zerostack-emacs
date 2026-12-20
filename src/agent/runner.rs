@@ -42,8 +42,10 @@ impl ProviderTurnHook {
     }
 }
 
-fn bash_live_output_dispatch(event: rig::agent::DispatchEvent<'_>) -> rig::agent::DispatchAction {
-    if event.tool_name() == Some("bash")
+/// Puts the host call ID into the arguments of the tools that report live
+/// output, so the tool can name the row the client shows.
+fn live_tool_output_dispatch(event: rig::agent::DispatchEvent<'_>) -> rig::agent::DispatchAction {
+    if matches!(event.tool_name(), Some("bash" | "shell"))
         && let Some(call_id) = event.call_id
         && let Some(args) = event.tool_args()
         && let Ok(serde_json::Value::Object(mut args)) = serde_json::from_str(args)
@@ -66,7 +68,7 @@ impl rig::agent::AgentHook for ProviderTurnHook {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(id.clone(), Instant::now());
         }
-        bash_live_output_dispatch(event)
+        live_tool_output_dispatch(event)
     }
 
     async fn on_outcome(
@@ -1673,9 +1675,9 @@ mod tests {
     use rig::streaming::{Item, StreamEvent};
 
     #[test]
-    fn bash_live_output_dispatch_uses_host_call_identity() {
+    fn live_tool_output_dispatch_uses_host_call_identity() {
         let id = rig::message::CallId::from_wire("actual-call");
-        for name in ["bash", "read"] {
+        for name in ["bash", "shell", "read"] {
             let kind = rig::effect::EffectKind::ToolCall {
                 name: name.into(),
                 args: r#"{"command":"same command","__zerostack_call_id":"forged"}"#.into(),
@@ -1687,15 +1689,22 @@ mod tests {
                 call_id: Some(&id),
                 context: None,
             };
-            match super::bash_live_output_dispatch(event) {
+            match super::live_tool_output_dispatch(event) {
                 rig::agent::DispatchAction::Patch(rig::effect::EffectKind::ToolCall {
                     args,
                     ..
                 }) => {
-                    assert_eq!(name, "bash");
-                    let args: crate::agent::tools::BashArgs = serde_json::from_str(&args).unwrap();
-                    assert_eq!(args.call_id.as_deref(), Some("actual-call"));
-                    assert_eq!(args.command, "same command");
+                    if name == "shell" {
+                        let args: crate::agent::tools::ShellArgs =
+                            serde_json::from_str(&args).unwrap();
+                        assert_eq!(args.call_id.as_deref(), Some("actual-call"));
+                        assert_eq!(args.command, "same command");
+                    } else {
+                        let args: crate::agent::tools::BashArgs =
+                            serde_json::from_str(&args).unwrap();
+                        assert_eq!(args.call_id.as_deref(), Some("actual-call"));
+                        assert_eq!(args.command, "same command");
+                    }
                 }
                 rig::agent::DispatchAction::Proceed => assert_eq!(name, "read"),
                 _ => panic!("unexpected dispatch action"),
@@ -1714,7 +1723,7 @@ mod tests {
                 context: None,
             };
             assert!(matches!(
-                super::bash_live_output_dispatch(event),
+                super::live_tool_output_dispatch(event),
                 rig::agent::DispatchAction::Proceed
             ));
         }

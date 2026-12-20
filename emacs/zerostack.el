@@ -4768,7 +4768,7 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
      ((eq (plist-get (plist-get (car lines) :artifact) :kind) 'live-tool-output)
       (let ((pending (cl-loop for entry being the hash-values of zerostack--activity-calls
                               when (and (not (plist-get entry :status))
-                                        (string-prefix-p "bash " (plist-get entry :summary)))
+                                        (string-match-p "\\`\\(bash\\|shell\\) " (plist-get entry :summary)))
                               collect entry)))
         (when (= (length pending) 1)
           (list :id (plist-get (car pending) :id) :lines lines)))))))

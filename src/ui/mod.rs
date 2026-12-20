@@ -22,7 +22,7 @@ use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEv
 use crossterm::style::Color;
 use tokio::sync::mpsc;
 
-use crate::agent::tools::bash::{BashLiveOutputRequest, set_bash_live_output_sender};
+use crate::agent::tools::bash::{LiveToolOutputRequest, set_live_tool_output_sender};
 use crate::cli::Cli;
 use crate::config::Config;
 use crate::context::ContextFiles;
@@ -55,19 +55,21 @@ pub(super) const C_BTW: Color = Color::Cyan;
 #[cfg(feature = "advisor")]
 pub(super) const C_HANDOFF: Color = Color::Green;
 
-struct ActiveBashOutput {
+struct ActiveToolOutput {
+    /// The tool that is running the command, so the interrupted result names it.
+    tool: &'static str,
     path: PathBuf,
     started_at: Instant,
 }
 
-fn bash_live_output_path(session: &Session) -> PathBuf {
+fn live_tool_output_path(session: &Session) -> PathBuf {
     crate::session::storage::data_dir()
         .join("live-tool-output")
         .join(format!("{}-{}.txt", session.id, uuid::Uuid::new_v4()))
 }
 
-fn persist_interrupted_bash_output(
-    active: Option<ActiveBashOutput>,
+fn persist_interrupted_tool_output(
+    active: Option<ActiveToolOutput>,
     session: &mut Session,
     cli: &Cli,
     renderer: &mut Renderer,
@@ -78,9 +80,15 @@ fn persist_interrupted_bash_output(
     let bytes = std::fs::read(&active.path).unwrap_or_default();
     let partial = String::from_utf8_lossy(&bytes);
     let output = if partial.is_empty() {
-        "[interrupted: bash was aborted before producing output]".to_string()
+        format!(
+            "[interrupted: {} was aborted before producing output]",
+            active.tool
+        )
     } else {
-        format!("[interrupted: partial bash output captured before abort]\n{partial}")
+        format!(
+            "[interrupted: partial {} output captured before abort]\n{partial}",
+            active.tool
+        )
     };
     let duration_ms = active
         .started_at
@@ -89,7 +97,7 @@ fn persist_interrupted_bash_output(
         .try_into()
         .unwrap_or(u64::MAX);
     if session
-        .add_tool_result_for_latest_unresolved_call("bash", &output, Vec::new(), duration_ms)
+        .add_tool_result_for_latest_unresolved_call(active.tool, &output, Vec::new(), duration_ms)
         .is_none()
     {
         return Ok(false);
@@ -885,9 +893,9 @@ pub async fn run_interactive(
     // touch `agent_rx`/`is_running`/`session`, so they can run in parallel with
     // the main agent and leave no trace in conversation history.
     let (btw_tx, mut btw_rx) = mpsc::channel::<crate::event::BtwEvent>(32);
-    let (bash_live_output_tx, mut bash_live_output_rx) = mpsc::channel::<BashLiveOutputRequest>(16);
-    set_bash_live_output_sender(Some(bash_live_output_tx));
-    let mut active_bash_output: Option<ActiveBashOutput> = None;
+    let (live_tool_output_tx, mut live_tool_output_rx) = mpsc::channel::<LiveToolOutputRequest>(16);
+    set_live_tool_output_sender(Some(live_tool_output_tx));
+    let mut active_tool_output: Option<ActiveToolOutput> = None;
     let mut btw_abort: Vec<(u32, tokio::task::AbortHandle)> = Vec::new();
     let mut btw_inflight: usize = 0;
     let mut btw_next_id: u32 = 0;
@@ -1306,8 +1314,8 @@ pub async fn run_interactive(
                                     h.abort();
                                 }
                                 sandbox.kill_active();
-                                let persisted_partial = persist_interrupted_bash_output(
-                                    active_bash_output.take(),
+                                let persisted_partial = persist_interrupted_tool_output(
+                                    active_tool_output.take(),
                                     session,
                                     cli,
                                     &mut renderer,
@@ -1970,11 +1978,12 @@ pub async fn run_interactive(
                 refresh_display(&mut renderer, &mut input, session, is_running, loop_label.as_deref(), perm_mode().as_deref(), btw_total_cost, btw_total_in, btw_total_out)?;
                 continue;
             }
-            Some(req) = bash_live_output_rx.recv() => {
-                let path = bash_live_output_path(session);
+            Some(req) = live_tool_output_rx.recv() => {
+                let path = live_tool_output_path(session);
                 let reply = std::fs::create_dir_all(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
                     .map(|_| {
-                        active_bash_output = Some(ActiveBashOutput {
+                        active_tool_output = Some(ActiveToolOutput {
+                            tool: req.tool,
                             path: path.clone(),
                             started_at: Instant::now(),
                         });
@@ -2000,8 +2009,8 @@ pub async fn run_interactive(
                         }
                     }
                     AgentEvent::ToolResult { name, output, .. } => {
-                        if name == "bash" {
-                            active_bash_output = None;
+                        if matches!(name.as_str(), "bash" | "shell") {
+                            active_tool_output = None;
                         }
                         if turn_trace.len() < TURN_TRACE_MAX {
                             turn_trace.push(compact_str::CompactString::from(format!(
@@ -2011,12 +2020,12 @@ pub async fn run_interactive(
                         }
                     }
                     AgentEvent::Done { .. } => {
-                        active_bash_output = None;
+                        active_tool_output = None;
                         turn_trace.clear();
                         awaiting_compaction_relief = false;
                     }
                     AgentEvent::Error { .. } => {
-                        active_bash_output = None;
+                        active_tool_output = None;
                     }
                     _ => {}
                 }
@@ -2564,7 +2573,7 @@ pub async fn run_interactive(
     if let Some(h) = event_handle.take() {
         let _ = h.join();
     }
-    set_bash_live_output_sender(None);
+    set_live_tool_output_sender(None);
 
     #[cfg(feature = "mcp")]
     if let Some(mgr) = mcp_manager {

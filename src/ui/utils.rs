@@ -94,14 +94,14 @@ pub(crate) fn format_tool_call_summary(name: &str, args: &serde_json::Value) -> 
         "read" | "write" | "edit" | "list_dir" => &["path"],
         "grep" | "code_search" => &["query", "pattern", "path"],
         "find_files" => &["pattern"],
-        "bash" => &["command"],
+        "bash" | "shell" => &["command"],
         _ => &[],
     };
 
     let mut shown = Vec::new();
     for key in primary_keys {
         if let Some(serde_json::Value::String(val)) = obj.get(*key) {
-            let display_val = if name == "bash" {
+            let display_val = if matches!(name, "bash" | "shell") {
                 val.clone()
             } else {
                 display_value(val)

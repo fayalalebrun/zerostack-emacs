@@ -223,7 +223,7 @@ pub use grep::GrepTool;
 pub use interact::{RequestUserInputTool, SleepTool};
 pub use list_dir::ListDirTool;
 pub use read::ReadTool;
-pub use shell::ShellTool;
+pub use shell::{ShellArgs, ShellTool};
 pub use todo::WriteTodoList;
 #[cfg(feature = "veles")]
 pub use veles::VelesTool;

@@ -130,7 +130,7 @@ fn format_section(lines: &mut Vec<String>, name: &str, total_ms: u64, blocks: &[
 
 fn command_label(name: &str, arguments: &serde_json::Value) -> String {
     let detail = match name {
-        "bash" => arguments.get("command"),
+        "bash" | "shell" => arguments.get("command"),
         "read" | "write" | "edit" => arguments.get("path"),
         "grep" | "find_files" => arguments.get("pattern"),
         "list_dir" => arguments.get("path"),
