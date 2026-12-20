@@ -2042,6 +2042,7 @@
   (zerostack-test--with-buffer
    (let (deleted started)
      (setq zerostack--session "session-1"
+           zerostack--server-args '("--reasoning-effort" "medium")
            zerostack--socket "/tmp/old.sock"
            zerostack--line-buffer "partial")
      (cl-letf (((symbol-function 'zerostack--delete-current-processes)

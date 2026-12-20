@@ -3599,8 +3599,9 @@ _F_ fork
   (interactive)
   (when zerostack--startup-timer
     (user-error "Wait for daemon startup before restarting"))
-  (let ((args (or zerostack--server-args
-                  (and zerostack--session (list "--session" zerostack--session))))
+  (let ((args (if zerostack--session
+                  (list "--session" zerostack--session)
+                zerostack--server-args))
         (pid zerostack--pid))
     (when (and (process-live-p zerostack--process) (not pid))
       (user-error "Attached daemon has not reported its process id yet"))
