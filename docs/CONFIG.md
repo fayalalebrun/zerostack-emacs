@@ -1184,3 +1184,78 @@ compare against a clock it reads from a tool.
 
 Zerostack does not save these developer messages in the session. A new turn
 uses its own budget. Other reasoning efforts send no persistent instructions.
+
+## Interactive HTML in Emacs
+
+HTML is on by default in graphical Emacs with WebKit xwidgets. It runs
+agent-written JavaScript on the client. To disable it, set:
+
+```elisp
+(setq zerostack-enable-html nil)
+```
+
+Run `M-x zerostack-attach` after you change the setting. The next agent turn
+has both tools if a compatible client is attached. If several clients enable
+HTML, the last one to attach receives the requests.
+
+Emacs limits the page width to the conversation width in character columns
+or the available pane width, whichever is smaller. It uses the light or dark
+color scheme of the Emacs frame. In the conversation, press `C-c C-f` to expand
+the inline widget. Press it again to restore the previous layout.
+
+- `html_preview` takes a self-contained HTML document (maximum 256 KiB).
+  Set `width` to a positive number of columns to test another layout.
+  The report includes the effective columns, viewport size, document size,
+  and `horizontalOverflow`.
+  Set `capture_after_ms` to sample a frame after page load (0 to 5000 ms,
+  default 650). The page continues to run during capture.
+  Emacs runs it offscreen. Only the agent gets the preview. Use inline CSS,
+  inline JavaScript, and data images. The content policy restricts external
+  resources. The agent gets a report with layout measurements,
+  text, and initial script errors. WebKit also renders a PNG from the live DOM
+  for models that accept images. It does not capture your desktop. The PNG
+  can differ from the live pane for animations and browser-specific controls.
+  If export fails or the PNG exceeds 3 MiB, the agent still gets the report.
+- `html_render` takes the full `html` document with the same size limit.
+  Set `title` for the widget tooltip (optional, 1 to 200 characters).
+  Each call loads a fresh document and inserts it inline at the left edge of the conversation.
+  It does not depend on a preview or reuse its JavaScript state.
+  When you reopen a session, Emacs loads each completed render when its row
+  becomes visible. It runs the saved HTML and JavaScript with the current
+  theme and keyboard controls. It does not restore slider values or other
+  runtime state. It skips previews and incomplete or failed renders.
+  Disable HTML before opening an untrusted session to show text labels only.
+
+Press `C-c i` to control the latest inline document from the keyboard.
+To select an earlier document, put point on it and press `RET`. The mode
+line shows `HTML`. An outline marks the selected control.
+
+| Key | Action |
+| --- | --- |
+| `TAB` / `Shift-TAB` | Select the next or previous control. |
+| Left / Right | Adjust a slider, number, or list selection. |
+| Shift + Left / Right | Adjust by ten steps. |
+| `e` | Enter a value in the minibuffer for a slider, number, or text field. |
+| `SPC` / `RET` | Activate a button or toggle a checkbox. |
+| `C-g` | Return to normal conversation keys. |
+
+These keys operate standard HTML controls. They do not simulate mouse gestures
+on a canvas. After you load the updated client, render a new document to use
+the controls.
+
+The client reads the active Emacs faces when it loads a document. Preview
+and render use the same style sheet. It sets 8 px of vertical padding, the conversation
+font, code and heading styles, and focus outlines. A document can override
+these defaults. Use `var(--foreground)` and `var(--background)` for text and
+background. Use `--card`, `--border`, `--radius`, `--muted-foreground`,
+`--primary`, `--accent`, `--success`, `--warning`, and `--destructive` for
+controls and status. Charts can use `--chart-1` through `--chart-6`.
+Use `--font-body`, `--font-mono`, or `--font-sans` for text.
+
+WebKit preserves the WebGL drawing buffer for previews. This can increase
+GPU memory use. The snapshot copies animated styles and canvas images.
+A direct `html_render` call does not request buffer preservation or take a
+snapshot.
+
+[Compare Emacs and preview images](html-preview-comparison.png). The test
+paused the animations to compare the same frame in Neomacs and the PNG.

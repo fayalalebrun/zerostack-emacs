@@ -20,6 +20,7 @@ mod imp {
 
     use crate::agent::runner::convert_history;
     use crate::agent::tools::bash::{BashLiveOutputRequest, set_bash_live_output_sender};
+    use crate::agent::tools::html;
     use crate::cli::Cli;
     use crate::config::{self, Config};
     use crate::context::ContextFiles;
@@ -87,6 +88,7 @@ mod imp {
     }
 
     struct Server {
+        html_clients: Mutex<Vec<html::Client>>,
         tool_render_lock: Mutex<()>,
         activity: Mutex<ActivityState>,
         client: Mutex<AnyClient>,
@@ -521,6 +523,7 @@ mod imp {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct WireLine {
+        html: Option<Box<(String, Option<String>)>>,
         text: String,
         face: &'static str,
         spans: Vec<WireSpan>,
@@ -533,6 +536,7 @@ mod imp {
     impl WireLine {
         fn new(text: impl Into<String>, face: &'static str) -> Self {
             Self {
+                html: None,
                 text: text.into(),
                 face,
                 spans: Vec::new(),
@@ -549,6 +553,7 @@ mod imp {
             artifact: ArtifactInfo,
         ) -> Self {
             Self {
+                html: None,
                 text: text.into(),
                 face,
                 spans: Vec::new(),
@@ -562,6 +567,7 @@ mod imp {
         fn with_spans(spans: Vec<WireSpan>, face: &'static str) -> Self {
             let text = spans.iter().map(|span| span.text.as_str()).collect();
             Self {
+                html: None,
                 text,
                 face,
                 spans,
@@ -876,6 +882,7 @@ mod imp {
         let socket_path = registration.socket_path.clone();
         let registry_dir = registration.dir.clone();
         let server = Arc::new(Server {
+            html_clients: Mutex::default(),
             tool_render_lock: Mutex::new(()),
             activity: Mutex::new(ActivityState::default()),
             client: Mutex::new(client),
@@ -1370,14 +1377,64 @@ mod imp {
             .await;
         crate::startup_profile::mark("emacs:client_ready_sent");
 
+        // A private connection channel keeps HTML and replies off the broadcast stream.
+        let (html_tx, mut html_rx) = mpsc::channel::<html::Request>(1);
+        let mut pending: Option<(u64, html::Request)> = None;
+        let mut next_id = 0u64;
         loop {
-            match reader.next_line().await {
+            let line = tokio::select! {
+                line = reader.next_line() => line,
+                Some(req) = html_rx.recv() => {
+                    if req.reply.is_closed() { continue; }
+                    if pending.as_ref().is_some_and(|(_,old)| !old.reply.is_closed()) {
+                        let _ = req.reply.send(Err("Wait for the current HTML request".into()));
+                        continue;
+                    }
+                    next_id += 1;
+                    let delay = req.capture_after_ms.map(|ms| format!(" :capture-after-ms {ms}")).unwrap_or_default();
+                    let width = req.width.map(|cols| format!(" :width {cols}")).unwrap_or_default();
+                    let title = req.title.as_deref().map(|s| format!(" :title {}", sexp_quote(s))).unwrap_or_default();
+                    let event = format!("(event :type {} :request {next_id}{delay}{width}{title} :html {})", req.name, sexp_quote(&req.html));
+                    if client_tx.send(event).await.is_err() {break;}
+                    pending = Some((next_id,req));
+                    continue;
+                }
+            };
+            match line {
                 Ok(Some(line)) => {
                     if line.trim().is_empty() {
                         continue;
                     }
                     match parse_command(&line) {
-                        Ok(cmd) => handle_command(server.clone(), cmd, &client_tx).await,
+                        Ok(cmd) if cmd.name == "html-result" => {
+                            if let Some((id, _)) = &pending
+                                && Some(*id) == u64_arg(&cmd, "request")
+                            {
+                                let (_, req) = pending.take().unwrap();
+                                let result = match string_arg(&cmd, "result") {
+                                    Some(text) if text.len() <= 32768 && !text.is_empty() => {
+                                        if req.name == "html_preview" {
+                                            Ok(html::preview_output(text, string_arg(&cmd, "png")))
+                                        } else {
+                                            Ok(rig::tool::ToolOutput::text(text))
+                                        }
+                                    }
+                                    _ => Err(string_arg(&cmd, "error")
+                                        .unwrap_or_else(|| "Invalid HTML reply".into())),
+                                };
+                                let _ = req.reply.send(result);
+                            }
+                        }
+                        Ok(cmd) => {
+                            if cmd.name == "attach" && !server.read_only {
+                                let mut clients = server.html_clients.lock().await;
+                                clients.retain(|c| !c.same_channel(&html_tx));
+                                if atom_arg(&cmd, "html").as_deref() == Some("t") {
+                                    clients.push(html_tx.clone());
+                                }
+                            }
+                            handle_command(server.clone(), cmd, &client_tx).await
+                        }
                         Err(e) => {
                             let _ = client_tx
                                 .send(format!("(error :message {})", sexp_quote(&e.to_string())))
@@ -1395,6 +1452,13 @@ mod imp {
             }
         }
 
+        server
+            .html_clients
+            .lock()
+            .await
+            .retain(|c| !c.same_channel(&html_tx));
+        drop(html_rx);
+        drop(pending);
         event_task.abort();
         drop(client_tx);
         let _ = writer_task.await;
@@ -3926,23 +3990,28 @@ mod imp {
                 }
             }
 
-            build_agent(
-                model,
-                &turn_cli,
-                &server.cfg,
-                &context,
-                server.permission.clone(),
-                server.ask_tx.clone(),
-                server.sandbox.clone(),
-                reasoning_enabled,
-                reasoning_effort.as_deref(),
-                temperature,
-                extra_body,
-                service_tier,
-                #[cfg(feature = "mcp")]
-                mcp_guard.as_ref(),
-            )
-            .await
+            let html_client = server.html_clients.lock().await.last().cloned();
+            html::CLIENT
+                .scope(
+                    html_client,
+                    build_agent(
+                        model,
+                        &turn_cli,
+                        &server.cfg,
+                        &context,
+                        server.permission.clone(),
+                        server.ask_tx.clone(),
+                        server.sandbox.clone(),
+                        reasoning_enabled,
+                        reasoning_effort.as_deref(),
+                        temperature,
+                        extra_body,
+                        service_tier,
+                        #[cfg(feature = "mcp")]
+                        mcp_guard.as_ref(),
+                    ),
+                )
+                .await
         };
         drop(context);
         let mut audio_retries = 0;
@@ -5278,6 +5347,32 @@ mod imp {
                 out.len() - 1
             });
             out[position] = log.row();
+            // Live HTML is client-only. On replay reserve a logical row at the
+            // call site, not at the first (grouped) activity of the turn.
+            if call.name == "html_render"
+                && let Some(&result_index) = results.get(call.id.as_str())
+                && result_index > index
+                && let Some(result) = &session.messages[result_index].tool_result
+                && result.name == call.name
+                && result.status == Some(crate::session::ToolResultStatus::Complete)
+                && let Some(source) = call.arguments.get("html").and_then(|v| v.as_str())
+                && !source.trim().is_empty()
+                && source.len() <= 256 * 1024
+                && !source.contains('\0')
+            {
+                let title = call
+                    .arguments
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| s.chars().count() <= 200 && !s.chars().any(char::is_control));
+                let mut row = WireLine::new(
+                    format!("[HTML] {}", title.unwrap_or("Document")),
+                    "zs-muted",
+                )
+                .with_source(index, msg.role);
+                row.html = Some(Box::new((source.to_owned(), title.map(str::to_owned))));
+                out.push(row);
+            }
             return Ok(true);
         }
         if let Some(result) = msg.tool_result.as_ref() {
@@ -8125,8 +8220,22 @@ mod imp {
                         }
                         _ => String::new(),
                     };
+                    let html = line
+                        .html
+                        .as_deref()
+                        .map(|(src, title)| {
+                            format!(
+                                " :html {} :title {}",
+                                sexp_quote(src),
+                                title
+                                    .as_deref()
+                                    .map(sexp_quote)
+                                    .unwrap_or_else(|| "nil".into())
+                            )
+                        })
+                        .unwrap_or_default();
                     format!(
-                        "(:text {} :face {}{}{}{}{})",
+                        "(:text {} :face {}{}{}{}{}{html})",
                         sexp_quote(&line.text),
                         line.face,
                         spans,
@@ -8622,6 +8731,46 @@ mod imp {
             );
             let _ = std::fs::remove_dir_all(&registration.dir);
         }
+        #[tokio::test]
+        async fn resumed_session_restores_only_completed_html_renders() {
+            use crate::session::ToolResultStatus::*;
+            let (server, registration, _listener) = test_server(Arc::default());
+            let mut session = server.session.lock().await;
+            for (id, name, status) in [
+                ("preview", "html_preview", Some(Complete)),
+                ("failed", "html_render", Some(Failed)),
+                ("aborted", "html_render", Some(Interrupted)),
+                ("missing", "html_render", None),
+                ("final", "html_render", Some(Complete)),
+            ] {
+                session.add_tool_call_structured(
+                    name,
+                    &serde_json::json!({"html":format!("<p>{id}</p>"),"title":"Chart"}),
+                    id,
+                    None,
+                );
+                if let Some(status) = status {
+                    session.add_tool_result_structured(name, "ok", id, None);
+                    session
+                        .messages
+                        .last_mut()
+                        .unwrap()
+                        .tool_result
+                        .as_mut()
+                        .unwrap()
+                        .status = Some(status);
+                }
+            }
+            session.add_message(MessageRole::Assistant, "After");
+            drop(session);
+            let lines = render_session_lines(&server, 100).await;
+            let wire = lines_to_sexp(&lines);
+            assert_eq!(wire.matches(" :html ").count(), 1);
+            assert!(wire.contains(":html \"<p>final</p>\" :title \"Chart\""));
+            assert!(wire.find(":html ").unwrap() < wire.find("After").unwrap());
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
         #[tokio::test]
         async fn resumed_session_render_restores_reasoning_trace_artifact() {
             let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -11027,6 +11176,68 @@ mod imp {
             assert!(rx.recv().await.unwrap().contains("read-only"));
         }
 
+        #[tokio::test]
+        async fn html_preview_requires_attach_and_matching_reply() {
+            use rig::tool::Tool;
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let (socket, peer) = tokio::net::UnixStream::pair().unwrap();
+            let task = tokio::spawn(handle_client(server.clone(), socket));
+            let (reader, mut writer) = peer.into_split();
+            let mut reader = BufReader::new(reader).lines();
+            let wait = Duration::from_secs(5);
+            read_until(&mut reader, "ready", wait).await;
+            assert!(server.html_clients.lock().await.is_empty());
+            writer
+                .write_all(b"(attach :html t :cols 80)\n")
+                .await
+                .unwrap();
+            read_until(&mut reader, ":type session-render", wait).await;
+            let tool = html::Html::<true> {
+                client: server.html_clients.lock().await[0].clone(),
+                permission: None,
+                ask_tx: None,
+            };
+            let call = tokio::spawn(async move {
+                let args = serde_json::from_value(
+                    serde_json::json!({"html":"<p>hello</p>","capture_after_ms":1200,"width":42}),
+                )
+                .unwrap();
+                tool.call(&mut rig::tool::ToolContext::new(), args).await
+            });
+            let event = read_until(&mut reader, ":type html_preview", wait).await;
+            assert!(event.contains("<p>hello</p>"));
+            assert!(event.contains(":capture-after-ms 1200 :width 42"));
+            writer.write_all(b"(html-result :request 2 :error \"stale\")\n(html-result :request 1 :result \"ok\")\n").await.unwrap();
+            assert_eq!(
+                call.await.unwrap().unwrap().as_text(),
+                Some("ok\nScreenshot unavailable")
+            );
+            let render = html::Html::<false> {
+                client: server.html_clients.lock().await[0].clone(),
+                permission: None,
+                ask_tx: None,
+            };
+            let call = tokio::spawn(async move {
+                let args = serde_json::from_value(
+                    serde_json::json!({"html":"<p>different</p>","title":"Test"}),
+                )
+                .unwrap();
+                render.call(&mut rig::tool::ToolContext::new(), args).await
+            });
+            let event = read_until(&mut reader, ":type html_render", wait).await;
+            assert!(event.contains(":title \"Test\" :html \"<p>different</p>\""));
+            writer
+                .write_all(b"(html-result :request 2 :result \"shown\")\n")
+                .await
+                .unwrap();
+            assert_eq!(call.await.unwrap().unwrap().as_text(), Some("shown"));
+            drop(writer);
+            timeout(wait, task).await.unwrap().unwrap();
+            assert!(server.html_clients.lock().await.is_empty());
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
         fn test_server(
             prompts: Arc<std::sync::Mutex<Vec<String>>>,
         ) -> (Arc<Server>, Registration, UnixListener) {
@@ -11042,6 +11253,7 @@ mod imp {
             let (registration, listener) = Registration::create(&session).unwrap();
             let socket_path = registration.socket_path.clone();
             let server = Arc::new(Server {
+                html_clients: Mutex::default(),
                 tool_render_lock: Mutex::new(()),
                 activity: Mutex::new(ActivityState::default()),
                 client: Mutex::new(client),

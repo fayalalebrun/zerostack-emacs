@@ -313,6 +313,19 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                 ask_tx.clone(),
             ))
             .tool(tools::context_remaining::ContextRemainingTool::new());
+        if let Ok(Some(client)) = tools::html::CLIENT.try_with(Clone::clone) {
+            builder = builder
+                .tool(tools::html::Html::<true> {
+                    client: client.clone(),
+                    permission: permission.clone(),
+                    ask_tx: ask_tx.clone(),
+                })
+                .tool(tools::html::Html::<false> {
+                    client,
+                    permission: permission.clone(),
+                    ask_tx: ask_tx.clone(),
+                });
+        }
 
         #[cfg(feature = "subagents")]
         if crate::extras::subagents::is_enabled() {

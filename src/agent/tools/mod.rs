@@ -5,6 +5,7 @@ pub(crate) mod edit;
 pub(crate) mod find_files;
 pub(crate) mod goal;
 pub(crate) mod grep;
+pub(crate) mod html;
 pub(crate) mod interact;
 pub(crate) mod list_dir;
 pub(crate) mod read;

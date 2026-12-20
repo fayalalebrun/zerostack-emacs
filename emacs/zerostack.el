@@ -209,6 +209,8 @@ math macros while keeping the original LaTeX source and artifact link intact."
     (define-key map (kbd "C-c C-c") #'zerostack-abort)
     (define-key map (kbd "C-c C-m") #'zerostack-command-menu)
     (define-key map (kbd "C-c /") #'zerostack-command-menu)
+    (define-key map (kbd "C-c i") #'zerostack-html-controls-mode)
+    (define-key map (kbd "C-c C-f") #'zerostack-html-toggle-fullscreen)
     (define-key map (kbd "C-c C-a") #'zerostack-attach)
     (define-key map (kbd "C-c C-o") #'zerostack-open-artifact-at-point)
     (define-key map (kbd "C-c C-s") #'zerostack-request-status)
@@ -2304,12 +2306,425 @@ Return non-nil when DIRECTORY was newly added."
                            :protocol 1
                            :cols zerostack--cols))
 
+(defcustom zerostack-enable-html t
+  "Allow agent-written HTML and JavaScript in a WebKit pane.
+Disable for untrusted sessions.  Reattach after changing this setting."
+  :type 'boolean)
+
+(defvar-local zerostack--html-rows nil)
+
+(defun zerostack--html-capable-p ()
+  (and zerostack-enable-html (display-graphic-p)
+       (featurep 'xwidget-internal) (require 'xwidget nil t)
+       (fboundp 'make-xwidget)
+       (fboundp 'xwidget-webkit-goto-uri)
+       (fboundp 'xwidget-webkit-execute-script)))
+
+(defun zerostack--html-data (source)
+  (concat "data:text/html;charset=utf-8;base64,"
+          (base64-encode-string (encode-coding-string source 'utf-8) t)))
+
+(defvar-local zerostack--html-expanded nil)
+
+(defun zerostack-html-toggle-fullscreen ()
+  "Expand an inline document in this window or restore its size."
+  (interactive)
+  (if zerostack--html-expanded
+      (progn
+        (apply #'xwidget-resize zerostack--html-expanded)
+        (xwidget-webkit-execute-script (car zerostack--html-expanded)
+                                       "document.querySelector('iframe').style.maxWidth=''" )
+        (setq zerostack--html-expanded nil))
+    (let ((widget (or (and (fboundp 'xwidget-at) (xwidget-at (point)))
+                      (cadar zerostack--html-rows))))
+      (unless widget (user-error "No inline HTML"))
+      (setq zerostack--html-expanded (cons widget (xwidget-get widget 'zerostack-size)))
+      (xwidget-resize widget (- (window-body-width nil t) (frame-char-width))
+                      (- (window-body-height nil t) (frame-char-height)))
+      (xwidget-webkit-execute-script widget "document.querySelector('iframe').style.maxWidth='none'"))))
+
+(defun zerostack--html-color (face attribute fallback)
+  "Convert FACE's inherited ATTRIBUTE to a CSS hex color."
+  (let* ((name (face-attribute face attribute nil 'default))
+         (rgb (and (stringp name) (ignore-errors (color-values name)))))
+    (if rgb (apply #'format "#%02x%02x%02x" (mapcar (lambda (c) (/ c 257)) rgb))
+      fallback)))
+
+(defun zerostack--html-font (face fallback)
+  "Return a CSS font stack for FACE."
+  (let ((family (face-attribute face :family nil 'default)))
+    (if (and (stringp family) (string-match-p "\\`[[:alnum:] ._-]+\\'" family))
+        (format "'%s',%s" family fallback)
+      fallback)))
+
+(defun zerostack--html-theme ()
+  "Build CSS variables from the current ZeroStack conversation faces."
+  (let* ((dark (eq (frame-parameter nil 'background-mode) 'dark))
+         (bg (zerostack--html-color 'zerostack-normal-face :background (if dark "#181818" "#ffffff")))
+         (fg (zerostack--html-color 'zerostack-normal-face :foreground (if dark "#eeeeee" "#202020"))))
+    (concat ":root{color-scheme:" (if dark "dark" "light") ";--background:" bg ";--foreground:" fg ";"
+            "--font-body:" (zerostack--html-font 'zerostack-normal-face "monospace") ";"
+            "--font-mono:" (zerostack--html-font 'zerostack-code-face "monospace") ";"
+            "--font-sans:" (zerostack--html-font 'variable-pitch "sans-serif") ";"
+            (mapconcat (lambda (pair)
+                         (format "--%s:%s;" (car pair) (zerostack--html-color (cdr pair) :foreground fg)))
+                       '((primary . zerostack-link-face) (heading . zerostack-heading-face)
+                         (muted-foreground . zerostack-muted-face) (accent . zerostack-tool-face)
+                         (destructive . zerostack-error-face) (warning . warning) (success . success)
+                         (info . font-lock-constant-face) (string . zerostack-user-face)) "")
+            "--radius:6px;--ring:var(--primary);--card-foreground:var(--foreground);
+--card:color-mix(in srgb,var(--foreground) 5%,var(--background));
+--muted:color-mix(in srgb,var(--foreground) 9%,var(--background));
+--border:color-mix(in srgb,var(--foreground) 22%,var(--background));
+--code-background:var(--muted);--chart-1:var(--primary);--chart-2:var(--string);
+--chart-3:var(--warning);--chart-4:var(--accent);--chart-5:var(--info);--chart-6:var(--destructive)}")))
+
+(defconst zerostack--html-base-css
+  "html{background:var(--background);color:var(--foreground);font:14px/1.5 var(--font-body);padding:8px 0}
+:where(*),*::before,*::after{box-sizing:border-box}
+body{margin:0}
+:where(h1,h2,h3,h4,h5,h6){color:var(--heading);line-height:1.25;font-size:1.1em}
+:where(body>:first-child){margin-top:0}
+:where(a){color:var(--primary)}
+:where(code,kbd,pre,samp){font-family:var(--font-mono);background:var(--code-background)}
+:where(pre){overflow:auto;padding:8px;border-radius:var(--radius)}
+:where(button,input,select,textarea){font:inherit;color:inherit;accent-color:var(--primary)}
+:where(button,select,textarea,input:not([type])){background:var(--card);border:1px solid var(--border);border-radius:var(--radius);padding:3px 8px}
+:where(:focus-visible){outline:2px solid var(--ring);outline-offset:-2px}
+:where(th,td){text-align:start;border-bottom:1px solid var(--border);padding:4px 8px}
+:where(img,video){max-width:100%}"
+  "Low-specificity defaults for agent HTML. Document styles can override them.")
+
+(defconst zerostack--html-control-script
+  "<style>[data-zs-selected]{outline:2px solid var(--ring)!important;outline-offset:-2px!important}</style>
+<script>(()=>{
+ let current;
+ addEventListener('message',event=>{
+   if(event.source!==parent || !event.data?.zsControl)return;
+   const {zsControl:key,value}=event.data;
+   const items=Array.from(document.querySelectorAll('button,input,select,textarea,[role=button]'))
+     .filter(el=>!el.matches(':disabled,[readonly],[type=hidden],[type=file],[type=password]') &&
+       !el.closest('[inert]') && el.getClientRects().length && getComputedStyle(el).visibility==='visible');
+   if(['first','next','previous','exit'].includes(key)){
+     current?.removeAttribute('data-zs-selected');
+     const i=items.indexOf(current);
+     current=key==='exit'?null:items[key==='first'?0:(i+(key==='next'?1:-1)+items.length)%items.length];
+     current?.setAttribute('data-zs-selected','');
+     current?.scrollIntoView({block:'nearest',inline:'nearest'});
+     return;
+   }
+   if(!items.includes(current))return;
+   const el=current, before=el.value;
+   const numeric=el.type==='range'||el.type==='number';
+   if(key==='activate'){el.click();return}
+   if(key==='edit'){
+     if(numeric && (value.trim()==='' || !Number.isFinite(Number(value))))return;
+     if(numeric || el.matches('textarea') || ['text','search','url','email','tel'].includes(el.type))el.value=value;
+   }else if(key==='step'){
+     if(numeric){
+       if(el.step==='any')el.valueAsNumber=(el.valueAsNumber||0)+value;
+       else if(value>0)el.stepUp(value);else el.stepDown(-value);
+     }else if(el.matches('select')){
+       const options=Array.from(el.options).filter(o=>!o.matches(':disabled'));
+       const i=options.indexOf(el.selectedOptions[0]);
+       const next=options[Math.max(0,Math.min(options.length-1,i+value))];
+       if(next)el.selectedIndex=next.index;
+     }
+   }
+   if(el.value!==before)for(const name of ['input','change'])el.dispatchEvent(new Event(name,{bubbles:true}));
+ });
+})();</script>"
+  "Select native HTML controls without taking keyboard focus from Emacs.")
+
+(defvar-local zerostack--html-target nil)
+
+(defun zerostack--html-control (action &optional value)
+  "Send ACTION and VALUE to the selected sandboxed document."
+  (unless (and zerostack--html-target (xwidget-live-p zerostack--html-target))
+    (user-error "No live HTML document"))
+  (xwidget-webkit-execute-script
+   zerostack--html-target
+   (format "frames[0].postMessage(%s,'*')"
+           (json-serialize (list :zsControl action :value (or value 0))))))
+
+(defvar zerostack-html-controls-mode-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (binding '(("TAB" "next") ("<backtab>" "previous")
+                       ("<left>" "step" -1) ("<right>" "step" 1)
+                       ("S-<left>" "step" -10) ("S-<right>" "step" 10)
+                       ("RET" "activate") ("SPC" "activate")))
+      (let ((args (cdr binding)))
+        (define-key map (kbd (car binding))
+                    (lambda () (interactive) (apply #'zerostack--html-control args)))))
+    (define-key map (kbd "e") (lambda () (interactive)
+                                (zerostack--html-control "edit" (read-string "HTML value: "))))
+    (define-key map (kbd "C-g") (lambda () (interactive) (zerostack-html-controls-mode -1)))
+    map))
+
+(define-minor-mode zerostack-html-controls-mode
+  "Use Emacs keys to control the inline document at point or the latest one."
+  :lighter " HTML" :keymap zerostack-html-controls-mode-map
+  (if zerostack-html-controls-mode
+      (progn
+        (setq zerostack--html-target
+              (or (and (fboundp 'xwidget-at) (xwidget-at (point)))
+                  (cadar zerostack--html-rows)))
+        (condition-case err
+            (zerostack--html-control "first")
+          (error (setq zerostack-html-controls-mode nil zerostack--html-target nil)
+                 (user-error "%s" (error-message-string err))))
+        (message "HTML: TAB cycle, arrows adjust, e edit, SPC activate, C-g exit"))
+    (when (and zerostack--html-target (xwidget-live-p zerostack--html-target))
+      (zerostack--html-control "exit"))
+    (setq zerostack--html-target nil)))
+
+(defvar zerostack--html-row-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "RET") #'zerostack-html-controls-mode)
+    map))
+
+(defun zerostack--html-url (id source &optional delay render cols theme)
+  "Keep SOURCE in a separate opaque origin.  Read only its bounded report."
+  (unless (or (null delay) (and (integerp delay) (<= 0 delay 5000)))
+    (error "Invalid HTML capture delay"))
+  (let* ((char-width (frame-char-width))
+         (limit (* char-width (or cols zerostack--cols zerostack-default-cols)))
+         (theme (or theme (zerostack--html-theme)))
+         (policy "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; ")
+         (page (concat
+                "<!doctype html>" policy "frame-src 'none'\">"
+                "<style>" theme zerostack--html-base-css "</style>"
+                (when render zerostack--html-control-script)
+                "<script>(()=>{
+const capture=" (if render "false" "true") ";
+const errors=[];
+// Request preservation before the first WebGL draw, not after presentation.
+const getContext=HTMLCanvasElement.prototype.getContext;
+if(capture) HTMLCanvasElement.prototype.getContext=function(type,opts){
+ if(type==='webgl'||type==='webgl2'||type==='experimental-webgl')return getContext.call(this,type,{...opts,preserveDrawingBuffer:true});
+ return getContext.apply(this,arguments);
+};
+
+addEventListener('error',e=>{if(errors.length<5) errors.push(String(e.message).slice(0,200))});
+async function snapshot(){
+ const w=innerWidth,h=innerHeight;
+ const clone=document.documentElement.cloneNode(true);
+ // Freeze the copy, not the interactive document.
+ const copies=clone.querySelectorAll('*');
+ const targets=new Map([[document.documentElement,clone]]);
+ document.documentElement.querySelectorAll('*').forEach((el,i)=>targets.set(el,copies[i]));
+ for(const a of document.getAnimations?.() || []){
+   const src=a.effect?.target,dest=targets.get(src);
+   if(!dest || !a.effect.getKeyframes)continue;
+   const style=getComputedStyle(src);
+   for(const frame of a.effect.getKeyframes())for(const key of Object.keys(frame)){
+     if(key in style)dest.style[key]=style[key];
+   }
+   dest.style.setProperty('animation','none','important');
+   dest.style.setProperty('transition','none','important');
+ }
+ for(const a of document.querySelectorAll('animate,animateTransform,set')){
+   const src=a.targetElement,dest=targets.get(src),attr=a.getAttribute('attributeName');
+   if(dest && src?.[attr]?.animVal?.valueAsString)dest.setAttribute(attr,src[attr].animVal.valueAsString);
+ }
+ clone.querySelectorAll('animate,animateTransform,set').forEach(el=>el.remove());
+
+ clone.querySelectorAll('script').forEach(el=>el.remove());
+ // In a foreignObject, WebKit does not propagate the body background to the viewport.
+ const rootStyle=getComputedStyle(document.documentElement);
+ if(rootStyle.backgroundColor==='rgba(0, 0, 0, 0)' && rootStyle.backgroundImage==='none'){
+   clone.style.background=getComputedStyle(document.body).background;
+   clone.style.display='flow-root';clone.style.overflow='hidden';clone.style.minHeight=h+'px';
+   clone.querySelector('body').style.setProperty('background','transparent','important');
+ }
+ const canvases=document.querySelectorAll('canvas');
+ clone.querySelectorAll('canvas').forEach((el,i)=>{
+   const src=canvases[i],img=document.createElement('img');
+   img.src=src.toDataURL();
+   const style=getComputedStyle(src);
+   for(const name of style) img.style.setProperty(name,style.getPropertyValue(name));
+   img.width=src.clientWidth; img.height=src.clientHeight; el.replaceWith(img);
+ });
+ const markup=new XMLSerializer().serializeToString(clone);
+ const svg=`<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'><foreignObject width='100%' height='100%'>${markup}</foreignObject></svg>`;
+ const image=new Image();
+ image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg);
+ await image.decode();
+ if(canvases.length) await new Promise(resolve=>setTimeout(resolve,100));
+ const scale=Math.min(1,1600/w,1200/h);
+ const canvas=document.createElement('canvas');
+ canvas.width=Math.round(w*scale); canvas.height=Math.round(h*scale);
+ const ctx=canvas.getContext('2d');
+ ctx.fillStyle=rootStyle.backgroundColor; ctx.fillRect(0,0,canvas.width,canvas.height);
+ ctx.drawImage(image,0,0,canvas.width,canvas.height);
+ // WebKit can finish decoding the outer SVG before its nested PNGs paint.
+ if(canvases.length){
+   await new Promise(resolve=>setTimeout(resolve,80));
+   ctx.fillRect(0,0,canvas.width,canvas.height);
+   ctx.drawImage(image,0,0,canvas.width,canvas.height);
+ }
+ return canvas.toDataURL('image/png').split(',')[1];
+}
+addEventListener('load',()=>setTimeout(async ()=>{
+ if(!capture){parent.postMessage({report:'loaded'},'*');return}
+ const root=document.documentElement;
+ const boxes=Array.from(document.querySelectorAll('h1,h2,main,section,button,input,svg,canvas,img')).slice(0,20).map(el=>{
+ const {x,y,width,height}=el.getBoundingClientRect();
+ return [el.tagName,...[x,y,width,height].map(Math.round)]});
+ let png='';
+ try { png=await Promise.race([snapshot(),new Promise(resolve=>setTimeout(()=>resolve(''),4000))]) } catch(e){errors.push(String(e))}
+ parent.postMessage({png,report:JSON.stringify({viewport:[innerWidth,innerHeight],
+ columns:Math.floor(innerWidth/" (number-to-string char-width) "),
+ horizontalOverflow:root.scrollWidth>root.clientWidth,
+ documentSize:[root.scrollWidth,root.scrollHeight],boxes,errors,
+ text:document.body.innerText.slice(0,2000)})},'*');
+}," (number-to-string (if render 0 (or delay 650))) "));})();</script>" source)))
+    (zerostack--html-data
+     (concat "<!doctype html>" policy "frame-src data:\">"
+             "<style>" theme "html{background:var(--background)}iframe{position:fixed;top:0;left:0;margin:0;width:100%;max-width:"
+             (number-to-string limit) "px;height:100%;border:0}</style>"
+             "<script>window.previewId=" (number-to-string id) ";
+addEventListener('message',e=>{if(e.source===frames[0] && typeof e.data?.report==='string'){
+ const png=e.data.png;
+ window.report=e.data.report.slice(0,6000)+'\\n'+(typeof png==='string' && png.length<=4194304 ? png : '')}});</script>"
+             "<iframe sandbox=\"allow-scripts\" src=\"" (zerostack--html-data page) "\"></iframe>"))))
+
+(defvar-local zerostack--html-restore-timer nil)
+
+(defun zerostack--html-schedule-restore (&rest _)
+  "Defer WebKit creation until after redisplay and outside the process filter."
+  (unless zerostack--html-restore-timer
+    (setq zerostack--html-restore-timer
+          (run-at-time 0.05 nil #'zerostack--html-restore-visible (current-buffer)))))
+
+(defun zerostack--html-restore-visible (buffer)
+  "Load saved documents in visible rows of BUFFER, once per row."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq zerostack--html-restore-timer nil)
+      (when (and (get-buffer-window) (zerostack--html-capable-p))
+        (dolist (win (get-buffer-window-list buffer))
+          (let ((pos (window-start win)) (end (window-end win t)))
+            (while (< pos end)
+              (let ((next (next-single-property-change pos 'zerostack-html-source nil end)))
+                (when-let* ((source (get-text-property pos 'zerostack-html-source))
+                            (visible (pos-visible-in-window-p pos win t)))
+                  (let ((start (save-excursion (goto-char pos) (line-beginning-position)))
+                        (stop (save-excursion (goto-char pos) (line-end-position)))
+                        (title (get-text-property pos 'help-echo))
+                        (index (get-text-property pos 'zerostack-message-index)))
+                    (with-silent-modifications
+                      (remove-text-properties start stop '(zerostack-html-source nil))
+                      (condition-case err
+                          (let* ((cols (or zerostack--cols zerostack-default-cols))
+                                 (widget (zerostack--html-create cols title)))
+                            (xwidget-webkit-goto-uri widget (zerostack--html-url index source nil t cols))
+                            (add-text-properties start stop
+                                                 (list 'display (list 'xwidget :xwidget widget)
+                                                       'keymap zerostack--html-row-map))
+                            (push (list index widget title :restored) zerostack--html-rows))
+                        (error (message "Cannot restore HTML: %s" (error-message-string err)))))))
+                (setq pos next)))))))))
+
+(defun zerostack--html-insert (widget title)
+  "Insert a client-only row without consuming a server line number."
+  (insert (propertize " " 'display (list 'xwidget :xwidget widget)
+                      'keymap zerostack--html-row-map
+                      'help-echo (or title "HTML")
+                      'read-only t 'rear-nonsticky t)
+          (propertize "\n" 'read-only t 'rear-nonsticky t)))
+
+(defun zerostack--html-create (cols title)
+  "Create a fresh WebKit document without adding it to the transcript."
+  (let* ((win (or (get-buffer-window) (selected-window)))
+         (cell (frame-char-width (window-frame win)))
+         (width (min (* cols cell) (max 1 (- (window-body-width win t) cell))))
+         (height (min 360 (max 120 (/ (window-body-height win t) 2))))
+         (widget (make-xwidget 'webkit (or title "ZeroStack HTML") width height)))
+    (xwidget-put widget 'zerostack-size (list width height))
+    (xwidget-put widget 'callback #'ignore)
+    widget))
+
+(defun zerostack--html-report (report)
+  "Separate JSON diagnostics from the optional base64 PNG in REPORT."
+  (let ((separator (string-match "\n" report)))
+    (if separator
+        (let ((png (substring report (1+ separator))))
+          (list (substring report 0 separator) (unless (string-empty-p png) png)))
+      (list report))))
+
+(defun zerostack--html-publish (widget title)
+  "Insert a completed render after its activity row."
+  (zerostack--ensure-prompt)
+  (let* ((marker (car (last zerostack--line-markers)))
+         (index (and marker (get-text-property marker 'zerostack-message-index)))
+         (inhibit-read-only t))
+    (zerostack--without-undo
+      (save-excursion
+        (goto-char zerostack--notice-start-marker)
+        (zerostack--html-insert widget title)
+        (set-marker zerostack--notice-start-marker (point))))
+    (push (list index widget title) zerostack--html-rows)))
+
+(defun zerostack--html-request (plist)
+  (let ((chat (current-buffer)) (proc zerostack--process)
+        (source (plist-get plist :html))
+        (render (eq (plist-get plist :type) 'html_render))
+        (cols (or (plist-get plist :width) zerostack--cols zerostack-default-cols))
+        (theme (zerostack--html-theme))
+        (title (plist-get plist :title))
+        (id (plist-get plist :request)) done timer widget)
+    (cl-labels
+        ((finish (field text &optional png)
+           (unless done
+             (setq done t)
+             (when timer (cancel-timer timer))
+             ;; Stop scripts and animations in unpublished documents.
+             (when (and widget (or (not render) (eq field :error)))
+               (ignore-errors (xwidget-webkit-goto-uri widget "about:blank")))
+             (when (buffer-live-p chat)
+               (with-current-buffer chat
+                 (when (eq proc zerostack--process)
+                   (apply #'zerostack--send-command 'html-result :request id field text
+                          (when png (list :png png)))))))))
+      (condition-case err
+          (progn
+            (unless (zerostack--html-capable-p) (error "WebKit HTML disabled or unavailable"))
+            (unless (stringp source) (error "Missing HTML document"))
+            (setq widget (zerostack--html-create cols title))
+            (let ((tries 0) busy)
+                (xwidget-webkit-goto-uri widget (zerostack--html-url id source (plist-get plist :capture-after-ms) render cols theme))
+                (setq timer
+                      (run-at-time
+                       0.25 0.25
+                       (lambda ()
+                         (cond
+                          ((> (cl-incf tries) 48) (finish :error "WebKit preview timed out"))
+                          ((not busy)
+                           (setq busy t)
+                           (condition-case err
+                               (xwidget-webkit-execute-script
+                                widget (format "window.previewId===%d && window.report || ''" id)
+                                (lambda (report)
+                                  (setq busy nil)
+                                  (when (and (not done) (stringp report) (not (string-empty-p report))
+                                             (buffer-live-p chat))
+                                    (with-current-buffer chat
+                                      (if render
+                                          (progn
+                                            (when (eq proc zerostack--process)
+                                              (zerostack--html-publish widget title))
+                                            (finish :result "Displayed HTML in Emacs"))
+                                        (apply #'finish :result (zerostack--html-report report)))))))
+                             (error (finish :error (error-message-string err)))))))))))
+        (error (finish :error (error-message-string err)))))))
+
 (defun zerostack-attach ()
   "Request a full rendered session snapshot."
   (interactive)
-  (zerostack--send-command 'attach
-                           :request (zerostack--next-request)
-                           :cols zerostack--cols))
+  (apply #'zerostack--send-command 'attach
+         :request (zerostack--next-request) :cols zerostack--cols
+         (when (zerostack--html-capable-p) '(:html t))))
 
 (defun zerostack-render ()
   "Request a full rendered session snapshot via the render alias."
@@ -3430,6 +3845,7 @@ _F_ fork
 (defun zerostack--handle-event (plist)
   "Handle event PLIST."
   (pcase (plist-get plist :type)
+    ((or 'html_preview 'html_render) (zerostack--html-request plist))
     ('session-render
      (zerostack--clear-render-caches)
      (zerostack--replace-lines (or (plist-get plist :replace-from) 0)
@@ -3893,6 +4309,14 @@ _F_ fork
            (+ start (match-beginning 0))
          start)
        (point) artifact))
+    (when-let* ((source (plist-get line :html))
+                (valid (and zerostack-enable-html message-index (stringp source)
+                            (<= (string-bytes source) (* 256 1024)))))
+      (add-text-properties start (point)
+                           (list 'zerostack-html-source source 'help-echo (plist-get line :title)))
+      (add-hook 'window-scroll-functions #'zerostack--html-schedule-restore nil t)
+      (add-hook 'window-configuration-change-hook #'zerostack--html-schedule-restore nil t)
+      (zerostack--html-schedule-restore))
     (when latex
       (dolist (item latex)
         (zerostack--remember-latex item)))
@@ -3904,7 +4328,12 @@ _F_ fork
       (when-let ((old (gethash message-index zerostack--activity-rows)))
         (mapc (lambda (marker) (set-marker marker nil)) old))
       (puthash message-index (list (copy-marker start nil) (copy-marker (point) nil))
-               zerostack--activity-rows))))
+               zerostack--activity-rows)
+      ;; Activity updates replace only the row, not its following widgets.
+      (unless skip-artifact-cache
+        (dolist (entry (reverse zerostack--html-rows))
+          (when (and message-index (not (nth 3 entry)) (equal message-index (car entry)))
+            (apply #'zerostack--html-insert (cdr entry))))))))
 
 (defun zerostack--insert-wire-spans (spans fallback-face)
   "Insert line-local SPANS with protocol faces."
@@ -4058,6 +4487,10 @@ _F_ fork
 
 (defun zerostack--clear-render-caches ()
   "Clear metadata tied to the current rendered transcript."
+  (when zerostack-html-controls-mode (zerostack-html-controls-mode -1))
+  (dolist (row zerostack--html-rows)
+    (ignore-errors (xwidget-webkit-goto-uri (cadr row) "about:blank")))
+  (setq zerostack--html-rows nil zerostack--html-expanded nil)
   (when zerostack--activity-rows
     (maphash (lambda (_ markers)
                (mapc (lambda (marker) (set-marker marker nil)) markers))
