@@ -46,3 +46,20 @@ fn unbaked_provider_has_no_catalog() {
     // ollama resolves live (local), so it is intentionally not baked.
     assert!(catalog_entries("ollama").is_none());
 }
+
+#[test]
+fn rig_model_lookup_matches_the_full_catalog() {
+    use rig::catalog::{Catalog, ModelFacts};
+    let facts = ModelFacts::default();
+    let full = Catalog::builtin();
+    for spec in full.iter() {
+        assert_eq!(
+            facts.for_model(spec.provider.vendor(), &spec.id),
+            Some(spec)
+        );
+    }
+    let named = facts.for_model("openai", "gpt-4o").unwrap();
+    let dated = facts.for_model("openai", "gpt-4o-2099-01-01").unwrap();
+    assert!(std::ptr::eq(named, dated));
+    assert!(facts.for_model("unknown-vendor", "gpt-4o").is_none());
+}

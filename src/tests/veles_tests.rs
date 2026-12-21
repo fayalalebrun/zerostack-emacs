@@ -341,3 +341,11 @@ fn real_linked_worktrees_share_and_refresh_one_index() {
     assert!(refreshed.contains("worktree_quantum_engine"), "{refreshed}");
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
 }
+
+#[test]
+fn veles_worker_request_preserves_scope_and_filters() {
+    use crate::agent::tools::veles::VelesArgs;
+    let input = serde_json::json!({"query":"foo\nbar", "path":"dir with spaces", "top_k":3, "language":"rust", "mode":"hybrid"});
+    let args: VelesArgs = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(serde_json::to_value(args).unwrap(), input);
+}

@@ -103,7 +103,11 @@ impl ModelFacts {
         {
             return Some(&bound.spec);
         }
-        self.catalog()
+        let catalog = match &self.catalog {
+            Some(catalog) => catalog,
+            None => return super::read::builtin_model(vendor, model),
+        };
+        catalog
             .get_vendor(vendor, model)
             .map(|resolved| resolved.spec)
     }

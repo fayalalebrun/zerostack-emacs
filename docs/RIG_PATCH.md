@@ -1,6 +1,6 @@
 # Vendored rig-core
 
-`vendor/rig-core` is rig-core 0.47.2 with one patch. `Cargo.toml` selects it:
+`vendor/rig-core` is rig-core 0.47.2 with two patches. `Cargo.toml` selects it:
 
 ```toml
 [patch.crates-io]
@@ -48,6 +48,7 @@ lives in rig-core.
 cargo vendor rig-core            # or copy from ~/.cargo/registry/src/.../rig-core-<ver>
 # 2. Apply the patch, fixing the hunks if they moved
 patch -p1 -d vendor/rig-core < patches/rig-core-audio.patch
+patch -p1 -d vendor/rig-core < patches/rig-core-catalog.patch
 # 3. Confirm the two markers survived
 grep -n input_audio vendor/rig-core/src/providers/openai/responses_api/mod.rs
 grep -n 'Media::Audio' vendor/rig-core/src/providers/openai/responses_api/wire.rs
@@ -167,3 +168,12 @@ keeps the current turn together. It saves the omission on that attachment,
 not on the file. Other uses of the same recording remain independent. Emacs
 shows the removal in the activity log. This does not change the file size
 limit for a single `read` call.
+
+## Model catalog memory
+
+`patches/rig-core-catalog.patch` makes the default `ModelFacts::for_model`
+lookup load only the requested model. Each vendor index borrows JSON rows from the
+binary. Exact IDs and dated aliases reuse the same model spec.
+Explicit catalogs and bound specs still take priority. `Catalog::builtin()`
+still returns the full catalog. Run `cargo test models_catalog_tests` to compare
+every built-in model with the full catalog after a Rig update.

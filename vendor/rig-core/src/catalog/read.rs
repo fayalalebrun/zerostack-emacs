@@ -412,3 +412,53 @@ fn closest_model(base: &Catalog, provider: ProviderId, id: &str) -> Option<Strin
 
 #[cfg(test)]
 mod tests;
+
+// Borrow the built-in rows from the binary. Only materialize specs the wire asks for.
+pub(super) fn builtin_model(vendor: &str, model: &str) -> Option<&'static super::ModelSpec> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, OnceLock};
+    #[derive(Deserialize)]
+    struct Section<'a> {
+        #[serde(borrow)]
+        models: Entries<'a>,
+    }
+    #[derive(Default)]
+    struct Model {
+        rows: Vec<&'static RawValue>,
+        spec: OnceLock<super::ModelSpec>,
+    }
+    type Index = HashMap<String, Model>;
+    static VENDORS: LazyLock<HashMap<&str, OnceLock<Index>>> = LazyLock::new(|| {
+        ProviderId::catalog_vendors()
+            .map(|name| (name, OnceLock::new()))
+            .collect()
+    });
+    let provider = ProviderId::catalog(vendor)?;
+    let index = VENDORS.get(vendor)?.get_or_init(|| {
+        let mut index = Index::new();
+        let sections: Entries<'_> =
+            serde_json::from_str(super::BUILTIN).expect("invalid built-in catalog");
+        for (key, section) in sections {
+            if vendor_of(&key) == vendor {
+                let section: Section<'_> =
+                    serde_json::from_str(section.get()).expect("invalid built-in section");
+                for (id, row) in section.models {
+                    index.entry(id).or_default().rows.push(row);
+                }
+            }
+        }
+        index
+    });
+    let (id, entry) = index
+        .get_key_value(model)
+        .or_else(|| lookup::snapshot_bases(model).find_map(|base| index.get_key_value(base)))?;
+    Some(entry.spec.get_or_init(|| {
+        let row = entry
+            .rows
+            .iter()
+            .map(|text| serde_json::from_str::<Row>(text.get()).expect("invalid built-in model"))
+            .reduce(Row::overlay)
+            .expect("missing built-in row");
+        row.spec(provider, id)
+    }))
+}

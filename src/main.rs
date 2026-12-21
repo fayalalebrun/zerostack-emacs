@@ -23,6 +23,8 @@ mod ui;
 #[cfg(test)]
 mod tests;
 
+// glibc keeps less idle memory in this workload than per-thread mimalloc heaps.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
@@ -99,10 +101,14 @@ fn build_permission_checker(
 
 #[cfg_attr(
     feature = "multithread",
-    tokio::main(flavor = "multi_thread", worker_threads = 4)
+    tokio::main(flavor = "multi_thread", worker_threads = 2)
 )]
 #[cfg_attr(not(feature = "multithread"), tokio::main(flavor = "current_thread"))]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(feature = "veles")]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--veles-worker")) {
+        return agent::tools::veles::run_worker();
+    }
     crate::startup_profile::mark("main:start");
     let cli = cli::Cli::parse();
     // Reports go to the data directory; the hook chains to the default one so

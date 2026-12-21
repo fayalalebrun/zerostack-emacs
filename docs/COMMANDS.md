@@ -855,6 +855,13 @@ systemd user service and returns JSON with `session`, `pid`, `path`, `socket`,
 `--model`, `--name`, and `--session ID-PREFIX` to resume a saved session; omit
 `--prompt` for an idle worker. A new session can be labeled with `--name`; the
 label shows in the Emacs board and in `board list` titles. An already-running session is rejected rather than duplicated.
+On glibc Linux, ZeroStack uses the system allocator. For a lower idle footprint,
+set `GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.arena_max=1:glibc.malloc.trim_threshold=0:glibc.malloc.mmap_threshold=32768`
+for the launch command only. This setting also affects child processes. It can
+slow down parallel builds. The launcher does not set it by default.
+
+Each `code_search` runs in a short-lived worker. When the search ends, the OS releases the in-memory index and search threads. The shared index cache remains available.
+
 Startup has a 30-second deadline; failed startup reports the private log path,
 and a timed-out service is stopped. Logs are retained under
 `<data-dir>/session-logs/` with private file permissions.

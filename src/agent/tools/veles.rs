@@ -12,7 +12,7 @@ use crate::agent::tools::{
     AskSender, PermCheck, ToolError, check_perm, check_perm_path, truncate_live_tool_output,
 };
 
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 pub struct VelesArgs {
     pub query: String,
     pub top_k: Option<usize>,
@@ -89,27 +89,9 @@ impl Tool for VelesTool {
             Some(path) => check_perm_path(&self.permission, &self.ask_tx, Self::NAME, path).await?,
             None => check_perm(&self.permission, &self.ask_tx, Self::NAME, &query).await?,
         };
-        let top_k = args.top_k.unwrap_or(5).clamp(1, 20);
-        let mode = SearchMode::from_str(args.mode.as_deref().unwrap_or("hybrid"))
-            .map_err(ToolError::Msg)?;
-        let languages = args.language.map(|language| vec![language]);
-        let path = args.path;
-
-        let output = tokio::task::spawn_blocking(move || {
-            let cwd = std::env::current_dir()?;
-            search_scoped(
-                &cwd,
-                path.as_deref(),
-                &cache_base_dir(),
-                &query,
-                top_k,
-                mode,
-                languages.as_deref(),
-            )
-        })
-        .await
-        .map_err(|e| ToolError::Msg(format!("Veles task failed: {e}")))?
-        .map_err(|e| ToolError::Msg(format!("Veles search failed: {e}")))?;
+        let output = worker_search(&args)
+            .await
+            .map_err(|e| ToolError::Msg(format!("Veles search failed: {e}")))?;
 
         let output = truncate_live_tool_output(Self::NAME, &output);
         Ok(match coaching {
@@ -117,6 +99,56 @@ impl Tool for VelesTool {
             None => output,
         })
     }
+}
+
+// Keep the index and the global Rayon pool out of long-lived sessions.
+async fn worker_search(args: &VelesArgs) -> anyhow::Result<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+    // The installed binary may have changed since this session started.
+    #[cfg(target_os = "linux")]
+    let executable = "/proc/self/exe";
+    #[cfg(not(target_os = "linux"))]
+    let executable = std::env::current_exe()?;
+    let mut child = tokio::process::Command::new(executable)
+        .arg("--veles-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(args)?)
+        .await?;
+    let output = child.wait_with_output().await?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "worker {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+pub(crate) fn run_worker() -> anyhow::Result<()> {
+    let args: VelesArgs = serde_json::from_reader(std::io::stdin().lock())?;
+    let mode = SearchMode::from_str(args.mode.as_deref().unwrap_or("hybrid"))
+        .map_err(anyhow::Error::msg)?;
+    let output = search_scoped(
+        &std::env::current_dir()?,
+        args.path.as_deref(),
+        &cache_base_dir(),
+        args.query.trim(),
+        args.top_k.unwrap_or(5).clamp(1, 20),
+        mode,
+        args.language.as_ref().map(std::slice::from_ref),
+    )?;
+    print!("{output}");
+    Ok(())
 }
 
 pub(crate) fn search_repo(
