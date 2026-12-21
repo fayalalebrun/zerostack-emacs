@@ -2628,11 +2628,15 @@ addEventListener('message',e=>{
   "Defer WebKit creation until after redisplay and outside the process filter."
   (unless zerostack--html-restore-timer
     (setq zerostack--html-restore-timer
-          (run-at-time 0.05 nil #'zerostack--html-restore-visible (current-buffer)))))
+          (run-at-time 0 nil #'zerostack--html-restore-visible (current-buffer)))))
+
+(defvar zerostack--html-title-redisplay (featurep 'neomacs)
+  "Non-nil if WebKit title changes request redisplay.")
 
 (defvar-local zerostack--html-size-timer nil)
 
 (defun zerostack--html-stop-sizing ()
+  (remove-hook 'pre-redisplay-functions #'zerostack--html-fit-rows t)
   (when zerostack--html-size-timer
     (cancel-timer zerostack--html-size-timer)
     (setq zerostack--html-size-timer nil)))
@@ -2648,13 +2652,28 @@ addEventListener('message',e=>{
                (size (xwidget-get widget 'zerostack-size)))
           (unless (= height (cadr size))
             (xwidget-resize widget (car size) height)
-            (xwidget-put widget 'zerostack-size (list (car size) height))))))))
+            (xwidget-put widget 'zerostack-size (list (car size) height))
+            ;; Redisplay may already have laid out the rows below this widget.
+            ;; Invalidate that layout after the current pass, not inside it.
+            (let ((chat (current-buffer)))
+              (run-at-time 0 nil (lambda ()
+                                   (when (buffer-live-p chat)
+                                     (force-window-update chat)))))))))))
+
+(defun zerostack--html-fit-rows (&optional _window)
+  "Apply the latest WebKit heights once per redisplay."
+  (save-match-data
+    (dolist (row zerostack--html-rows)
+      (zerostack--html-fit (cadr row)))))
 
 (defun zerostack--html-track (index widget title &optional restored)
   "Track a new or restored inline widget until the transcript is cleared."
   (push (if restored (list index widget title :restored) (list index widget title))
         zerostack--html-rows)
-  (unless zerostack--html-size-timer
+  ;; Neomacs requests redisplay on TitleChanged.  Other WebKit backends
+  ;; may only update the cached title, so retain a timer there.
+  (add-hook 'pre-redisplay-functions #'zerostack--html-fit-rows nil t)
+  (unless (or zerostack--html-title-redisplay zerostack--html-size-timer)
     (add-hook 'kill-buffer-hook #'zerostack--html-stop-sizing nil t)
     (add-hook 'change-major-mode-hook #'zerostack--html-stop-sizing nil t)
     (let ((chat (current-buffer)))
@@ -2663,8 +2682,7 @@ addEventListener('message',e=>{
                          (lambda ()
                            (when (get-buffer-window chat t)
                              (with-current-buffer chat
-                               (dolist (row zerostack--html-rows)
-                                 (zerostack--html-fit (cadr row)))))))))))
+                               (zerostack--html-fit-rows)))))))))
 
 (defun zerostack--html-restore-visible (buffer)
   "Load saved documents in visible rows of BUFFER, once per row."
@@ -2724,6 +2742,7 @@ addEventListener('message',e=>{
 
 (defun zerostack--html-publish (widget title)
   "Insert a completed render after its activity row."
+  (zerostack--html-fit widget)
   (zerostack--ensure-prompt)
   (let* ((marker (car (last zerostack--line-markers)))
          (index (and marker (get-text-property marker 'zerostack-message-index)))
@@ -2742,12 +2761,15 @@ addEventListener('message',e=>{
         (cols (or (plist-get plist :width) zerostack--cols zerostack-default-cols))
         (theme (zerostack--html-theme))
         (title (plist-get plist :title))
-        (id (plist-get plist :request)) done timer widget)
+        (id (plist-get plist :request)) done timer widget ready-hook)
     (cl-labels
         ((finish (field text &optional png)
            (unless done
              (setq done t)
              (when timer (cancel-timer timer))
+             (when (and ready-hook (buffer-live-p chat))
+               (with-current-buffer chat
+                 (remove-hook 'pre-redisplay-functions ready-hook t)))
              ;; Stop scripts and animations in unpublished documents.
              (when (and widget (or (not render) (eq field :error)))
                (ignore-errors (xwidget-webkit-goto-uri widget "about:blank")))
@@ -2762,30 +2784,42 @@ addEventListener('message',e=>{
             (unless (stringp source) (error "Missing HTML document"))
             (setq widget (zerostack--html-create cols title))
             (let ((tries 0) busy)
+              (cl-labels
+                  ((check-report ()
+                     (unless (or busy done)
+                       (setq busy t)
+                       (condition-case err
+                           (xwidget-webkit-execute-script
+                            widget (format "window.previewId===%d && window.report || ''" id)
+                            (lambda (report)
+                              (setq busy nil)
+                              (when (and (not done) (stringp report) (not (string-empty-p report))
+                                         (buffer-live-p chat))
+                                (with-current-buffer chat
+                                  (if render
+                                      (progn
+                                        (when (eq proc zerostack--process)
+                                          (zerostack--html-publish widget title))
+                                        (finish :result "Displayed HTML in Emacs"))
+                                    (apply #'finish :result (zerostack--html-report report)))))))
+                         (error (finish :error (error-message-string err)))))))
+                (when (and render zerostack--html-title-redisplay)
+                  ;; The first height arrives before publication.  Ask for the
+                  ;; normal validated report without waiting for the watchdog.
+                  (setq ready-hook
+                        (lambda (_window)
+                          (when (and (xwidget-live-p widget)
+                                     (string-prefix-p "zs-height:" (or (xwidget-webkit-title widget) "")))
+                            (remove-hook 'pre-redisplay-functions ready-hook t)
+                            (check-report))))
+                  (add-hook 'pre-redisplay-functions ready-hook nil t))
                 (xwidget-webkit-goto-uri widget (zerostack--html-url id source (plist-get plist :capture-after-ms) render cols theme))
-                (setq timer
-                      (run-at-time
-                       0.25 0.25
-                       (lambda ()
-                         (cond
-                          ((> (cl-incf tries) 48) (finish :error "WebKit preview timed out"))
-                          ((not busy)
-                           (setq busy t)
-                           (condition-case err
-                               (xwidget-webkit-execute-script
-                                widget (format "window.previewId===%d && window.report || ''" id)
-                                (lambda (report)
-                                  (setq busy nil)
-                                  (when (and (not done) (stringp report) (not (string-empty-p report))
-                                             (buffer-live-p chat))
-                                    (with-current-buffer chat
-                                      (if render
-                                          (progn
-                                            (when (eq proc zerostack--process)
-                                              (zerostack--html-publish widget title))
-                                            (finish :result "Displayed HTML in Emacs"))
-                                        (apply #'finish :result (zerostack--html-report report)))))))
-                             (error (finish :error (error-message-string err)))))))))))
+                ;; Previews and hidden buffers cannot rely on redisplay.
+                (setq timer (run-at-time 0.25 0.25
+                                         (lambda ()
+                                           (if (> (cl-incf tries) 48)
+                                               (finish :error "WebKit preview timed out")
+                                             (check-report))))))))
         (error (finish :error (error-message-string err)))))))
 
 (defun zerostack-attach ()

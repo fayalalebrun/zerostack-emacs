@@ -1220,6 +1220,8 @@ the inline widget. Press it again to restore the previous layout.
   Set `title` for the widget tooltip (optional, 1 to 200 characters).
   Each call loads a fresh document and inserts it inline at the left edge of the conversation.
   The widget grows and shrinks with the document without changing its width.
+  Neomacs applies height changes on redisplay. Other Emacs builds also check
+  the height every 250 ms while the conversation is visible.
   Documents taller than 4096 CSS pixels scroll inside the widget to limit memory use.
   It does not depend on a preview or reuse its JavaScript state.
   When you reopen a session, Emacs loads each completed render when its row
