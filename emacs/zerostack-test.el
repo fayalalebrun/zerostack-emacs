@@ -1666,12 +1666,50 @@
        (should (string-match-p "first" (car sent)))
        (call-interactively (key-binding (kbd "TAB")))
        (should (string-match-p "next" (car sent)))
+       (call-interactively (key-binding (kbd "<backtab>")))
+       (should (string-match-p "previous" (car sent)))
+       (dolist (key '("RET" "SPC"))
+         (call-interactively (key-binding (kbd key)))
+         (should (string-match-p "activate" (car sent))))
        (call-interactively (key-binding (kbd "S-<left>")))
        (should (string-match-p "-10" (car sent)))
        (call-interactively (key-binding (kbd "C-g")))
        (should (string-match-p "exit" (car sent)))
        (should-not zerostack-html-controls-mode)
        (should (eq (key-binding (kbd "RET")) 'zerostack-send-input))))))
+
+(ert-deftest zerostack-test-html-webkit-disclosures ()
+  (skip-unless (zerostack--html-capable-p))
+  (with-temp-buffer
+    (let ((widget (make-xwidget 'webkit "Controls test" 600 400))
+          (deadline (+ (float-time) 8)))
+      (unwind-protect
+          (progn
+            (xwidget-put widget 'callback #'ignore)
+            (xwidget-webkit-goto-uri
+             widget (zerostack--html-data
+                     (concat zerostack--html-control-script
+                             "<details><summary id='head'>More</summary><button id='inside'>X</button></details>
+<button disabled>Disabled</button><input type='password'><div inert><button>Hidden</button></div>
+<div tabindex='-1'>Skip</div><div role='switch' aria-disabled='true'>Skip</div>
+<div role='tab' id='tab' onclick='this.remove()'>Tab</div><div tabindex='0' id='last'>Last</div>
+<script>
+const steps=['first','next','previous','activate','next','previous','activate','next','activate','previous','exit'];
+const result=[];
+addEventListener('message',()=>{
+ const selected=document.querySelector('[data-zs-selected]');
+ result.push((selected?.id||'-')+(document.querySelector('details').open?'+':''));
+ if(steps.length)postMessage({zsControl:steps.shift()},'*');
+ else document.title='done:'+result.join(',');
+});
+postMessage({zsControl:steps.shift()},'*');
+</script>")))
+            (while (and (< (float-time) deadline)
+                        (not (string-prefix-p "done:" (or (xwidget-webkit-title widget) ""))))
+              (sit-for 0.05))
+            (should (equal (xwidget-webkit-title widget)
+                           "done:head,tab,head,head+,inside+,head+,head,tab,-,last,-")))
+        (xwidget-webkit-goto-uri widget "about:blank")))))
 
 (ert-deftest zerostack-test-html-restore-visible-only-once ()
   (zerostack-test--with-buffer
@@ -1693,6 +1731,34 @@
          (should (= (length loaded) 1))
          (should (equal (get-text-property (point-min) 'display) '(xwidget :xwidget test-widget)))
          (should (equal (cadar zerostack--html-rows) 'test-widget)))))))
+
+(ert-deftest zerostack-test-html-fit-dynamic-height ()
+  (let ((size '(900 331)) title changes)
+    (cl-letf (((symbol-function 'xwidget-live-p) #'identity)
+              ((symbol-function 'xwidget-webkit-title) (lambda (_) title))
+              ((symbol-function 'xwidget-get) (lambda (_ _) size))
+              ((symbol-function 'xwidget-put) (lambda (_ _ value) (setq size value)))
+              ((symbol-function 'xwidget-resize)
+               (lambda (_ width height) (push (list width height) changes))))
+      (dolist (report '("zs-height:792" "zs-height:792" "zs-height:966" "zs-height:500"
+                        "zs-height:-1" "bad" "zs-height:999999"))
+        (setq title report)
+        (zerostack--html-fit 'widget))
+      (let ((zerostack--html-expanded '(widget 900 4096)))
+        (setq title "zs-height:200")
+        (zerostack--html-fit 'widget))
+      (should (equal changes '((900 4096) (900 500) (900 966) (900 792)))))))
+
+(ert-deftest zerostack-test-html-size-timer-cleanup ()
+  (zerostack-test--with-buffer
+   (zerostack--html-track 1 'first nil)
+   (let ((timer zerostack--html-size-timer))
+     (should (timerp timer))
+     (zerostack--html-track 2 'second nil :restored)
+     (should (eq timer zerostack--html-size-timer))
+     (cl-letf (((symbol-function 'xwidget-webkit-goto-uri) #'ignore))
+       (zerostack--clear-render-caches))
+     (should-not zerostack--html-size-timer))))
 
 (ert-deftest zerostack-test-html-column-width ()
   (let ((zerostack--cols 90))

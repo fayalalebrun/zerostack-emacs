@@ -2402,13 +2402,26 @@ body{margin:0}
  addEventListener('message',event=>{
    if(event.source!==parent || !event.data?.zsControl)return;
    const {zsControl:key,value}=event.data;
-   const items=Array.from(document.querySelectorAll('button,input,select,textarea,[role=button]'))
-     .filter(el=>!el.matches(':disabled,[readonly],[type=hidden],[type=file],[type=password]') &&
-       !el.closest('[inert]') && el.getClientRects().length && getComputedStyle(el).visibility==='visible');
+   const selector='button,input,select,textarea,details>summary:first-of-type,[tabindex],'+
+     '[role=button],[role=checkbox],[role=switch],[role=radio],[role=tab],[role=option],'+
+     '[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=treeitem],'+
+     '[role=slider],[role=spinbutton],[role=combobox],[aria-expanded]';
+   // Recompute after each action: a disclosure or tab can replace the controls.
+   const order=el=>el.tabIndex>0 ? el.tabIndex : Infinity;
+   const items=Array.from(document.querySelectorAll(selector))
+     .filter(el=>!(el.hasAttribute('tabindex') && el.tabIndex<0) &&
+       !el.matches(':disabled,[readonly],input:is([type=hidden],[type=file],[type=password])') &&
+       !el.closest('[inert],[hidden],[aria-hidden=true i],[aria-disabled=true i],a[href]') &&
+       !el.closest('details:not([open]) > :not(summary:first-of-type)') &&
+       el.getClientRects().length && getComputedStyle(el).visibility==='visible')
+     .sort((a,b)=>order(a)-order(b));
    if(['first','next','previous','exit'].includes(key)){
      current?.removeAttribute('data-zs-selected');
      const i=items.indexOf(current);
-     current=key==='exit'?null:items[key==='first'?0:(i+(key==='next'?1:-1)+items.length)%items.length];
+     const backwards=key==='previous';
+     const start=backwards ? items.length-1 : 0;
+     const index=i<0 || key==='first' ? start : (i+(backwards ? -1 : 1)+items.length)%items.length;
+     current=key==='exit' ? null : items[index];
      current?.setAttribute('data-zs-selected','');
      current?.scrollIntoView({block:'nearest',inline:'nearest'});
      return;
@@ -2416,7 +2429,11 @@ body{margin:0}
    if(!items.includes(current))return;
    const el=current, before=el.value;
    const numeric=el.type==='range'||el.type==='number';
-   if(key==='activate'){el.click();return}
+   if(key==='activate'){
+     if(typeof el.click==='function')el.click();
+     else el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true}));
+     return;
+   }
    if(key==='edit'){
      if(numeric && (value.trim()==='' || !Number.isFinite(Number(value))))return;
      if(numeric || el.matches('textarea') || ['text','search','url','email','tel'].includes(el.type))el.value=value;
@@ -2429,12 +2446,17 @@ body{margin:0}
        const i=options.indexOf(el.selectedOptions[0]);
        const next=options[Math.max(0,Math.min(options.length-1,i+value))];
        if(next)el.selectedIndex=next.index;
+     }else{
+       const arrow=value<0?'ArrowLeft':'ArrowRight';
+       for(const name of ['keydown','keyup'])el.dispatchEvent(new KeyboardEvent(name,
+         {key:arrow,code:arrow,shiftKey:Math.abs(value)>1,bubbles:true,cancelable:true}));
+       return;
      }
    }
    if(el.value!==before)for(const name of ['input','change'])el.dispatchEvent(new Event(name,{bubbles:true}));
  });
 })();</script>"
-  "Select native HTML controls without taking keyboard focus from Emacs.")
+  "Select HTML controls without taking keyboard focus from Emacs.")
 
 (defvar-local zerostack--html-target nil)
 
@@ -2566,14 +2588,21 @@ async function snapshot(){
  return canvas.toDataURL('image/png').split(',')[1];
 }
 addEventListener('load',()=>setTimeout(async ()=>{
- if(!capture){parent.postMessage({report:'loaded'},'*');return}
  const root=document.documentElement;
+ if(!capture){
+   // scrollHeight alone never shrinks below the current viewport.
+   const measure=()=>parent.postMessage({height:Math.max(root.offsetHeight,
+     root.scrollHeight>innerHeight ? root.scrollHeight : 0)},'*');
+   const observer=new ResizeObserver(measure);
+   observer.observe(root); observer.observe(document.body);
+   measure(); parent.postMessage({report:'loaded'},'*'); return;
+ }
  const boxes=Array.from(document.querySelectorAll('h1,h2,main,section,button,input,svg,canvas,img')).slice(0,20).map(el=>{
  const {x,y,width,height}=el.getBoundingClientRect();
  return [el.tagName,...[x,y,width,height].map(Math.round)]});
  let png='';
  try { png=await Promise.race([snapshot(),new Promise(resolve=>setTimeout(()=>resolve(''),4000))]) } catch(e){errors.push(String(e))}
- parent.postMessage({png,report:JSON.stringify({viewport:[innerWidth,innerHeight],
+ parent.postMessage({png,report:JSON.stringify({viewport:[innerWidth,innerHeight],devicePixelRatio,
  columns:Math.floor(innerWidth/" (number-to-string char-width) "),
  horizontalOverflow:root.scrollWidth>root.clientWidth,
  documentSize:[root.scrollWidth,root.scrollHeight],boxes,errors,
@@ -2584,7 +2613,11 @@ addEventListener('load',()=>setTimeout(async ()=>{
              "<style>" theme "html{background:var(--background)}iframe{position:fixed;top:0;left:0;margin:0;width:100%;max-width:"
              (number-to-string limit) "px;height:100%;border:0}</style>"
              "<script>window.previewId=" (number-to-string id) ";
-addEventListener('message',e=>{if(e.source===frames[0] && typeof e.data?.report==='string'){
+addEventListener('message',e=>{
+ if(e.source!==frames[0])return;
+ const h=e.data?.height;
+ if(Number.isSafeInteger(h) && h>0 && h<=2147483647)document.title='zs-height:'+h;
+ if(typeof e.data?.report==='string'){
  const png=e.data.png;
  window.report=e.data.report.slice(0,6000)+'\\n'+(typeof png==='string' && png.length<=4194304 ? png : '')}});</script>"
              "<iframe sandbox=\"allow-scripts\" src=\"" (zerostack--html-data page) "\"></iframe>"))))
@@ -2596,6 +2629,42 @@ addEventListener('message',e=>{if(e.source===frames[0] && typeof e.data?.report=
   (unless zerostack--html-restore-timer
     (setq zerostack--html-restore-timer
           (run-at-time 0.05 nil #'zerostack--html-restore-visible (current-buffer)))))
+
+(defvar-local zerostack--html-size-timer nil)
+
+(defun zerostack--html-stop-sizing ()
+  (when zerostack--html-size-timer
+    (cancel-timer zerostack--html-size-timer)
+    (setq zerostack--html-size-timer nil)))
+
+(defun zerostack--html-fit (widget)
+  "Use the cached WebKit title to read height without executing more scripts."
+  (when (and (not (eq widget (car zerostack--html-expanded)))
+             (xwidget-live-p widget))
+    (let ((title (xwidget-webkit-title widget)))
+      (when (and (stringp title) (string-match "\\`zs-height:\\([0-9]\\{1,10\\}\\)\\'" title))
+        ;; Bound allocations even for hostile documents or viewport-relative CSS.
+        (let* ((height (min 4096 (max 1 (string-to-number (match-string 1 title)))))
+               (size (xwidget-get widget 'zerostack-size)))
+          (unless (= height (cadr size))
+            (xwidget-resize widget (car size) height)
+            (xwidget-put widget 'zerostack-size (list (car size) height))))))))
+
+(defun zerostack--html-track (index widget title &optional restored)
+  "Track a new or restored inline widget until the transcript is cleared."
+  (push (if restored (list index widget title :restored) (list index widget title))
+        zerostack--html-rows)
+  (unless zerostack--html-size-timer
+    (add-hook 'kill-buffer-hook #'zerostack--html-stop-sizing nil t)
+    (add-hook 'change-major-mode-hook #'zerostack--html-stop-sizing nil t)
+    (let ((chat (current-buffer)))
+      (setq zerostack--html-size-timer
+            (run-at-time 0.1 0.25
+                         (lambda ()
+                           (when (get-buffer-window chat t)
+                             (with-current-buffer chat
+                               (dolist (row zerostack--html-rows)
+                                 (zerostack--html-fit (cadr row)))))))))))
 
 (defun zerostack--html-restore-visible (buffer)
   "Load saved documents in visible rows of BUFFER, once per row."
@@ -2622,7 +2691,7 @@ addEventListener('message',e=>{if(e.source===frames[0] && typeof e.data?.report=
                             (add-text-properties start stop
                                                  (list 'display (list 'xwidget :xwidget widget)
                                                        'keymap zerostack--html-row-map))
-                            (push (list index widget title :restored) zerostack--html-rows))
+                            (zerostack--html-track index widget title :restored))
                         (error (message "Cannot restore HTML: %s" (error-message-string err)))))))
                 (setq pos next)))))))))
 
@@ -2664,7 +2733,7 @@ addEventListener('message',e=>{if(e.source===frames[0] && typeof e.data?.report=
         (goto-char zerostack--notice-start-marker)
         (zerostack--html-insert widget title)
         (set-marker zerostack--notice-start-marker (point))))
-    (push (list index widget title) zerostack--html-rows)))
+    (zerostack--html-track index widget title)))
 
 (defun zerostack--html-request (plist)
   (let ((chat (current-buffer)) (proc zerostack--process)
@@ -4489,6 +4558,7 @@ _F_ fork
 (defun zerostack--clear-render-caches ()
   "Clear metadata tied to the current rendered transcript."
   (when zerostack-html-controls-mode (zerostack-html-controls-mode -1))
+  (zerostack--html-stop-sizing)
   (dolist (row zerostack--html-rows)
     (ignore-errors (xwidget-webkit-goto-uri (cadr row) "about:blank")))
   (setq zerostack--html-rows nil zerostack--html-expanded nil)

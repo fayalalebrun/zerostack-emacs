@@ -1211,7 +1211,7 @@ the inline widget. Press it again to restore the previous layout.
   default 650). The page continues to run during capture.
   Emacs runs it offscreen. Only the agent gets the preview. Use inline CSS,
   inline JavaScript, and data images. The content policy restricts external
-  resources. The agent gets a report with layout measurements,
+  resources. The agent gets a report with layout measurements, the WebKit device pixel ratio,
   text, and initial script errors. WebKit also renders a PNG from the live DOM
   for models that accept images. It does not capture your desktop. The PNG
   can differ from the live pane for animations and browser-specific controls.
@@ -1219,6 +1219,8 @@ the inline widget. Press it again to restore the previous layout.
 - `html_render` takes the full `html` document with the same size limit.
   Set `title` for the widget tooltip (optional, 1 to 200 characters).
   Each call loads a fresh document and inserts it inline at the left edge of the conversation.
+  The widget grows and shrinks with the document without changing its width.
+  Documents taller than 4096 CSS pixels scroll inside the widget to limit memory use.
   It does not depend on a preview or reuse its JavaScript state.
   When you reopen a session, Emacs loads each completed render when its row
   becomes visible. It runs the saved HTML and JavaScript with the current
@@ -1236,11 +1238,14 @@ line shows `HTML`. An outline marks the selected control.
 | Left / Right | Adjust a slider, number, or list selection. |
 | Shift + Left / Right | Adjust by ten steps. |
 | `e` | Enter a value in the minibuffer for a slider, number, or text field. |
-| `SPC` / `RET` | Activate a button or toggle a checkbox. |
+| `SPC` / `RET` | Activate a control, or expand or collapse a section. |
 | `C-g` | Return to normal conversation keys. |
 
-These keys operate standard HTML controls. They do not simulate mouse gestures
-on a canvas. After you load the updated client, render a new document to use
+Tab includes disclosure headers (`<summary>`), common ARIA controls, and elements
+with a nonnegative `tabindex`. Positive values come first. Hidden, disabled, and
+inert controls are skipped. Expand a section to reach the controls inside it.
+Custom controls must handle clicks or arrow keys. These keys do not simulate
+mouse gestures on a canvas. After you load the updated client, render a new document to use
 the controls.
 
 The client reads the active Emacs faces when it loads a document. Preview
