@@ -2236,11 +2236,10 @@ Return non-nil when DIRECTORY was newly added."
     (when zerostack--server-process
       (process-put zerostack--server-process 'zerostack-buffer (current-buffer)))
     (zerostack-send-hello)
-    (zerostack-attach)
-    (zerostack--request-metadata)))
+    (zerostack-attach)))
 
 (defun zerostack--request-metadata ()
-  "Request session metadata for local buffer naming without user status noise."
+  "Request session metadata and activity without a status notice."
   (let ((request (zerostack--next-request)))
     (setq zerostack--metadata-status-request request)
     (zerostack--send-command 'status :request request)))
@@ -2827,7 +2826,8 @@ addEventListener('message',e=>{
   (interactive)
   (apply #'zerostack--send-command 'attach
          :request (zerostack--next-request) :cols zerostack--cols
-         (when (zerostack--html-capable-p) '(:html t))))
+         (when (zerostack--html-capable-p) '(:html t)))
+  (zerostack--request-metadata))
 
 (defun zerostack-render ()
   "Request a full rendered session snapshot via the render alias."
@@ -3697,6 +3697,20 @@ _F_ fork
    (zerostack--set-notice
     "commands: C-c / opens skill, attach, compact, fork, rewind, redo, loop, thinking, fast, provider, model, mcp, view, artifact, restart"))
 
+(defun zerostack--execution-active-p ()
+  (or zerostack--thinking zerostack--loop-active (zerostack--needs-input-p)))
+
+(defun zerostack--reset-execution ()
+  "Discard transient daemon state without announcing a completed turn."
+  (when zerostack--ready-notify-timer
+    (cancel-timer zerostack--ready-notify-timer))
+  (setq zerostack--ready-notify-timer nil
+        zerostack--thinking nil
+        zerostack--loop-active nil
+        zerostack--loop-label nil
+        zerostack--status nil)
+  (zerostack--clear-pending-permissions))
+
 (defun zerostack-restart-daemon ()
   "Restart this buffer's zerostack daemon without closing the buffer."
   (interactive)
@@ -3708,6 +3722,9 @@ _F_ fork
         (pid zerostack--pid))
     (when (and (process-live-p zerostack--process) (not pid))
       (user-error "Attached daemon has not reported its process id yet"))
+    (when (and (zerostack--execution-active-p)
+               (not (yes-or-no-p "Restart will interrupt the current turn. Restart anyway? ")))
+      (user-error "Restart cancelled"))
     (when pid
       (unless (and (integerp pid) (> pid 1)
                    zerostack--socket
@@ -3722,6 +3739,7 @@ _F_ fork
       (unless (zerop (signal-process pid 'term))
         (user-error "Could not stop attached zerostack daemon %s" pid)))
     (zerostack--delete-current-processes)
+    (zerostack--reset-execution)
     (setq zerostack--line-buffer "")
     (zerostack--append-local-line "restarting zerostack --emacs" 'zs-muted)
     (zerostack--restart-after-exit args pid (+ (float-time) 5))))
@@ -3780,7 +3798,8 @@ _F_ fork
           (puthash id t seen)
           (if (or (and (plist-get session :activity)
                        (not (equal (plist-get session :activity) "idle")))
-                  (and buffer (buffer-local-value 'zerostack--startup-timer buffer)))
+                  (and buffer (with-current-buffer buffer
+                                (or zerostack--startup-timer (zerostack--execution-active-p)))))
               (cl-incf skipped)
             (condition-case err
                 (progn
@@ -3938,6 +3957,13 @@ _F_ fork
                                      (plist-get session :cwd)
                                      (plist-get session :cwd))
     (zerostack--update-provider-model session)
+    ;; Attachment replays outstanding questions and permissions before status.
+    (pcase (plist-get session :activity)
+      ("idle" (zerostack--reset-execution))
+      ("running"
+       (zerostack--clear-pending-permissions)
+       (zerostack--set-thinking t))
+      ((or "waiting-permission" "waiting-input") (zerostack--set-thinking t)))
     (when internal
       (setq zerostack--metadata-status-request nil))
     (unless internal
