@@ -20,10 +20,24 @@ It replays pending questions on attach. Send `(question-answer :request 4
 All clients receive `question-answered` with the request ID. Permission decisions
 cannot answer a question.
 
+## Emacs plans
+
+A successful `todo_write` displays a native checklist. `✓` marks a completed
+item, `●` the current item, `○` a pending item, and `–` a cancelled item.
+Press `TAB` or `RET` on the plan to fold or expand it. Updates replace the
+open list in place, even across user turns. Completing, cancelling all remaining
+items, or clearing the list closes it. Closed plans fold automatically and the
+next list starts a new plan. When the current plan scrolls above the window,
+select `[plan]` above the prompt to jump back. Reload the Emacs client and
+restart the daemon to use the new rendering.
+
 ## Emacs compact activity
 
 Consecutive tool calls, including reads, searches, commands, edits, and MCP
-calls, share one compact activity row. Assistant prose and inline task/goal
+calls, share one compact activity row. Each visible assistant message ends
+that group. The next calls get their own row and `[activity]` log. Running shell
+commands show a short label. Open the log for the full command.
+Assistant prose and inline task/goal
 progress remain in conversational order. `[activity]` opens a separate, styled
 buffer with one row per call: status, a short call summary, duration, and
 output/diff links. `[details]` opens full arguments and the call ID separately;

@@ -3993,6 +3993,7 @@ _F_ fork
                                (or (plist-get plist :lines) nil)))
     ('fast-mode
      (zerostack--update-provider-model plist))
+    ('plan-row (zerostack--update-plan (car (plist-get plist :lines))))
     ('activity-row
      (zerostack--update-activity-row plist)
      (when-let* ((line (car (plist-get plist :lines)))
@@ -4407,6 +4408,111 @@ _F_ fork
           (setq zerostack--pending-activity-rows (make-hash-table :test 'eql)))
         (puthash index line zerostack--pending-activity-rows)))))
 
+(defvar-local zerostack--latest-plan nil)
+(defvar-local zerostack--plan-progress nil)
+
+(defvar zerostack--plan-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (key '("RET" "TAB" "<mouse-1>"))
+      (define-key map (kbd key) #'zerostack-plan-toggle))
+    map))
+
+(defun zerostack--plan-current (items)
+  (cl-find-if (lambda (item) (equal (plist-get item :status) "in_progress")) items))
+
+(defun zerostack--plan-closed (items)
+  (cl-every (lambda (item) (member (plist-get item :status) '("completed" "cancelled"))) items))
+
+(defun zerostack--plan-count (items)
+  (format "%d/%d" (cl-count "completed" items :key (lambda (i) (plist-get i :status)) :test #'equal)
+          (length items)))
+
+(defun zerostack--plan-summary (items)
+  (let ((item (or (zerostack--plan-current items)
+                  (cl-find-if (lambda (i) (equal (plist-get i :status) "pending")) items))))
+    (truncate-string-to-width
+     (string-join (split-string (or (plist-get item :text) "")) " ")
+     (max 10 (- (or zerostack--cols zerostack-default-cols) 22)) nil nil "…")))
+
+(defun zerostack--plan-text (line folded)
+  "Render LINE as one logical row, even when the checklist spans several lines."
+  (let* ((width (or zerostack--cols zerostack-default-cols))
+         (items (plist-get line :plan))
+         (closed (zerostack--plan-closed items))
+         (heading (cond ((null items) "Plan cleared")
+                        ((not closed) "Plan")
+                        ((cl-some (lambda (i) (equal (plist-get i :status) "cancelled")) items) "Plan closed")
+                        (t "Plan complete"))))
+    (with-temp-buffer
+      (setq-local zerostack--cols width)
+      (insert (propertize (concat (if folded "▸  " "▾  ") heading) 'face 'bold)
+              (propertize (concat "   " (zerostack--plan-count items)) 'face 'zerostack-muted-face))
+      (if folded
+          (unless closed (insert "   " (zerostack--plan-summary items)))
+        (dolist (item items)
+          (let* ((status (plist-get item :status))
+                 (mark (pcase status ("completed" "✓") ("in_progress" "●") ("cancelled" "–") (_ "○")))
+                 (face (pcase status ("completed" 'success) ("in_progress" 'font-lock-keyword-face) (_ 'zerostack-muted-face))))
+            (insert "\n   " (propertize mark 'face face) "  "
+                    (propertize (with-temp-buffer
+                                  (insert (string-join (split-string (plist-get item :text)) " "))
+                                  (let ((fill-column (max 15 (- width 6))) (sentence-end-double-space nil))
+                                    (fill-region (point-min) (point-max)))
+                                  (replace-regexp-in-string "\n" "\n      " (buffer-string)))
+                                'face (if (member status '("completed" "cancelled")) 'zerostack-muted-face 'default)
+                                'wrap-prefix "      " 'help-echo (concat "Priority: " (plist-get item :priority)))))))
+      (unless folded (insert "\n"))
+      (propertize (buffer-string) 'zerostack-plan line 'zerostack-folded folded
+                  'keymap zerostack--plan-map 'mouse-face 'highlight))))
+
+(defun zerostack-plan-toggle (&optional event)
+  "Fold or expand the plan at point."
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event) (mouse-set-point event))
+  (when-let ((line (get-text-property (point) 'zerostack-plan)))
+    (let ((start (or (previous-single-property-change (1+ (point)) 'zerostack-plan) (point-min)))
+          (end (next-single-property-change (point) 'zerostack-plan))
+          (folded (get-text-property (point) 'zerostack-folded))
+          (inhibit-read-only t))
+      (zerostack--without-undo
+        (goto-char start)
+        (insert (propertize (zerostack--plan-text line (not folded))
+                            'zerostack-message-index (plist-get line :message-index)
+                            'zerostack-message-role 'tool-result 'read-only t 'rear-nonsticky t))
+        (delete-region (point) (+ (point) (- end start)))
+        (goto-char start)))))
+
+(defun zerostack--plan-scroll (_window start)
+  "Show progress above the prompt when the latest open plan scrolls away."
+  (when (and (markerp zerostack--prompt-start-marker) (marker-position zerostack--prompt-start-marker))
+    (let* ((pos (and zerostack--latest-plan (marker-position zerostack--latest-plan)))
+           (line (and pos (< pos start) (get-text-property pos 'zerostack-plan)))
+           (items (plist-get line :plan))
+           (progress (unless (zerostack--plan-closed items)
+                       (format "●  %s  %s  [plan]\n" (zerostack--plan-count items) (zerostack--plan-summary items)))))
+      (unless (equal progress zerostack--plan-progress)
+        (setq zerostack--plan-progress progress)
+        (zerostack--refresh-prompt)))))
+
+(defun zerostack--plan-jump (&optional event)
+  (interactive (list last-nonmenu-event))
+  (when (mouse-event-p event) (mouse-set-point event))
+  (goto-char zerostack--latest-plan)
+  (recenter 0))
+
+(defun zerostack--update-plan (line)
+  (zerostack--flush-backfill)
+  (when-let ((index (cl-position-if
+                     (lambda (m) (and (get-text-property m 'zerostack-plan)
+                                      (equal (get-text-property m 'zerostack-message-index)
+                                             (plist-get line :message-index))))
+                     zerostack--line-markers)))
+    (let ((marker (nth index zerostack--line-markers)))
+      (when (get-text-property marker 'zerostack-folded) (setq line (plist-put line :folded t)))
+      (zerostack--replace-lines index (list line) 1)
+      (when-let ((win (get-buffer-window)))
+        (zerostack--plan-scroll win (window-start win))))))
+
 (defun zerostack--insert-wire-line (line &optional skip-artifact-cache)
   "Insert LINE at point; SKIP-ARTIFACT-CACHE avoids repeated cache lookup."
   (when (and zerostack--pending-activity-rows
@@ -4423,10 +4529,17 @@ _F_ fork
          (message-index (plist-get line :message-index))
          (role (plist-get line :role))
          (start (point)))
-    (if spans
-        (zerostack--insert-wire-spans spans face)
-      (insert text)
-      (add-text-properties start (point) `(face ,face read-only t rear-nonsticky t)))
+    (cond
+     ((plist-member line :plan)
+      (insert (zerostack--plan-text line (or (plist-get line :folded)
+                                            (zerostack--plan-closed (plist-get line :plan)))))
+      (add-text-properties start (point) '(read-only t rear-nonsticky t))
+      (when (or (not zerostack--latest-plan) (>= start zerostack--latest-plan))
+        (setq zerostack--latest-plan (copy-marker start nil))
+        (add-hook 'window-scroll-functions #'zerostack--plan-scroll nil t)))
+     (spans (zerostack--insert-wire-spans spans face))
+     (t (insert text)
+        (add-text-properties start (point) `(face ,face read-only t rear-nonsticky t))))
     (when message-index
       (add-text-properties
        start (point)
@@ -4618,6 +4731,11 @@ _F_ fork
 (defun zerostack--clear-render-caches ()
   "Clear metadata tied to the current rendered transcript."
   (when zerostack-html-controls-mode (zerostack-html-controls-mode -1))
+  (when zerostack--plan-progress
+    (setq zerostack--plan-progress nil)
+    (zerostack--refresh-prompt))
+  (setq zerostack--latest-plan nil)
+  (remove-hook 'window-scroll-functions #'zerostack--plan-scroll t)
   (zerostack--html-stop-sizing)
   (dolist (row zerostack--html-rows)
     (ignore-errors (xwidget-webkit-goto-uri (cadr row) "about:blank")))
@@ -5005,6 +5123,13 @@ inserted into the transcript."
 
 (defun zerostack--insert-prompt-text ()
   "Insert the current prompt text at point."
+  (when zerostack--plan-progress
+    (insert (propertize zerostack--plan-progress 'read-only t 'rear-nonsticky t
+                        'face 'zerostack-link-face 'mouse-face 'highlight
+                        'keymap (let ((map (make-sparse-keymap)))
+                                  (define-key map (kbd "RET") #'zerostack--plan-jump)
+                                  (define-key map (kbd "<mouse-1>") #'zerostack--plan-jump)
+                                  map))))
   (when zerostack--questions (zerostack--insert-question))
   (let ((prefix (if zerostack--questions "" (zerostack--prompt-prefix))))
     (when (not (string-empty-p prefix))

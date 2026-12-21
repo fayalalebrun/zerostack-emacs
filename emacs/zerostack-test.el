@@ -1685,6 +1685,28 @@
         (should (string-match-p "--chart-6:" page))
         (should (< (string-match "body{margin:0}" page) (string-match "<p>Test" page)))))))
 
+(ert-deftest zerostack-test-live-plan-fold-update-and-progress ()
+  (zerostack-test--with-buffer
+   (let ((line '(:message-index 8 :role tool-result :plan
+                 ((:status "completed" :priority "high" :text "Check")
+                  (:status "in_progress" :priority "high" :text "Run tests")))))
+     (zerostack--replace-lines 0 (list line '(:text "Next")))
+     (goto-char (point-min))
+     (should (looking-at "▾  Plan   1/2"))
+     (zerostack-plan-toggle)
+     (should (looking-at "▸  Plan   1/2   Run tests"))
+     (zerostack-plan-toggle)
+     (zerostack--plan-scroll nil (point-max))
+     (should (string-match-p "Run tests" zerostack--plan-progress))
+     (zerostack--handle-event '(:type plan-row :lines
+                                ((:message-index 8 :plan ((:text "Done" :status "completed" :priority "low"))))))
+     (zerostack--plan-scroll nil (point-max))
+     (should-not zerostack--plan-progress)
+     (should (string-match-p "▸  Plan complete   1/1\nNext" (buffer-string)))
+     (should (= (length zerostack--line-markers) 2))
+     (goto-char (cadr zerostack--line-markers))
+     (should (looking-at "Next")))))
+
 (ert-deftest zerostack-test-html-controls-mode ()
   (zerostack-test--with-buffer
    (let ((zerostack--html-rows '((1 latest nil))) sent)

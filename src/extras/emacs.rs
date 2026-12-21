@@ -429,7 +429,10 @@ mod imp {
             ))
             .await?;
             self.calls += 1;
-            let label = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            let label = match summary.split_whitespace().next() {
+                Some("shell" | "bash") => "Running shell".to_string(),
+                _ => summary.split_whitespace().collect::<Vec<_>>().join(" "),
+            };
             let short: String = label.chars().take(40).collect();
             self.pending.insert(
                 id.to_string(),
@@ -523,6 +526,7 @@ mod imp {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct WireLine {
+        plan: Option<String>,
         html: Option<Box<(String, Option<String>)>>,
         text: String,
         face: &'static str,
@@ -536,6 +540,7 @@ mod imp {
     impl WireLine {
         fn new(text: impl Into<String>, face: &'static str) -> Self {
             Self {
+                plan: None,
                 html: None,
                 text: text.into(),
                 face,
@@ -553,6 +558,7 @@ mod imp {
             artifact: ArtifactInfo,
         ) -> Self {
             Self {
+                plan: None,
                 html: None,
                 text: text.into(),
                 face,
@@ -567,6 +573,7 @@ mod imp {
         fn with_spans(spans: Vec<WireSpan>, face: &'static str) -> Self {
             let text = spans.iter().map(|span| span.text.as_str()).collect();
             Self {
+                plan: None,
                 html: None,
                 text,
                 face,
@@ -4035,6 +4042,7 @@ mod imp {
         }
 
         server.activity.lock().await.current = None;
+        let mut segment = user_index + 1;
         let mut response_buf = String::new();
         let mut response_start_line: Option<usize> = None;
         let mut stream_render = StreamRenderState::new(Instant::now());
@@ -4134,9 +4142,8 @@ mod imp {
                         let mut activity = server.activity.lock().await;
                         activity.sync_session(&session);
                         drop(session);
-                        // Keyed by turn: the assistant message index shifts while the
-                        // turn runs, and a shifting key split the log in two.
-                        let key = format!("turn-{}", user_index + 1);
+                        // Reasoning stays with the calls since the last visible message.
+                        let key = format!("turn-{segment}");
                         let first = !activity.groups.contains_key(&key);
                         let row = match attach_thinking_record(
                             &server,
@@ -4241,7 +4248,7 @@ mod imp {
                         turn,
                         assistant_index,
                         reasoning_segment,
-                        format!("turn-{}", user_index + 1),
+                        format!("turn-{segment}"),
                         &reasoning_buf,
                     )
                     .await;
@@ -4260,6 +4267,9 @@ mod imp {
                         let mut session = server.session.lock().await;
                         session.add_partial_assistant_output(&response_buf, reasoning);
                         message_index = session.messages.len();
+                        if !response_buf.trim().is_empty() {
+                            segment = message_index;
+                        }
                         session.add_tool_call_structured(&name, &args, &id, call_id.as_deref());
                         if !server.cli.no_session {
                             crate::session::storage::save_session(&session)?;
@@ -4274,7 +4284,7 @@ mod imp {
                     } else {
                         server.activity.lock().await.current = None;
                     }
-                    if name != "task" && !compact_activity_tool(&name) {
+                    if name != "task" && name != "todo_write" && !compact_activity_tool(&name) {
                         server
                             .append_lines(
                                 "tool-render",
@@ -4645,7 +4655,7 @@ mod imp {
                         turn,
                         assistant_index,
                         reasoning_segment,
-                        format!("turn-{}", user_index + 1),
+                        format!("turn-{segment}"),
                         &reasoning_buf,
                     )
                     .await;
@@ -5311,8 +5321,7 @@ mod imp {
         if let Some(call) = msg.tool_call.as_ref()
             && compact_activity_tool(&call.name)
         {
-            // The same key the live turn used, so reopening a session shows the
-            // turn's calls and reasoning in one list.
+            // Use the same segment anchor as live calls.
             let key = format!("turn-{turn}");
             activity.calls.insert(call.id.to_string(), key.clone());
             *current = Some(key.clone());
@@ -5427,6 +5436,66 @@ mod imp {
         CompactWithLatex,
     }
 
+    // A successful todo_write replaces the open list. Once closed, retain it
+    // in the transcript and anchor the next list at its own message index.
+    fn plan_rows(session: &Session) -> HashMap<usize, WireLine> {
+        let mut calls = HashMap::new();
+        let mut rows = HashMap::new();
+        let mut anchor = None;
+        for (index, msg) in session.messages.iter().enumerate() {
+            if let Some(call) = &msg.tool_call
+                && call.name == "todo_write"
+            {
+                calls.insert(call.id.as_str(), &call.arguments);
+            }
+            let Some(result) = &msg.tool_result else {
+                continue;
+            };
+            if result.name != "todo_write"
+                || !matches!(
+                    result.status,
+                    Some(crate::session::ToolResultStatus::Complete)
+                )
+            {
+                continue;
+            }
+            let Some(args) = calls.remove(result.id.as_str()) else {
+                continue;
+            };
+            let Ok(plan) =
+                serde_json::from_value::<crate::agent::tools::todo::TodoWriteArgs>(args.clone())
+            else {
+                continue;
+            };
+            let start = *anchor.get_or_insert(index);
+            let mut row = WireLine::new(format!("Plan · {} tasks", plan.todos.len()), "zs-muted")
+                .with_source(start, MessageRole::ToolResult);
+            let items = plan
+                .todos
+                .iter()
+                .map(|item| {
+                    format!(
+                        "(:text {} :status {} :priority {})",
+                        sexp_quote(&sanitize_output(&item.content)),
+                        sexp_quote(&item.status),
+                        sexp_quote(&item.priority)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            row.plan = Some(format!(" :plan ({items})"));
+            rows.insert(index, row);
+            if plan
+                .todos
+                .iter()
+                .all(|item| matches!(item.status.as_str(), "completed" | "cancelled"))
+            {
+                anchor = None;
+            }
+        }
+        rows
+    }
+
     async fn render_session_lines_for(
         session: &Session,
         cli: &Cli,
@@ -5488,6 +5557,8 @@ mod imp {
                     .map(|result| (result.id.as_str(), index))
             })
             .collect();
+        let mut plans = plan_rows(session);
+        let mut plan_positions = HashMap::new();
         let mut grouped_results = std::collections::HashSet::new();
         let mut activity_group = None;
         let mut activity_positions = HashMap::new();
@@ -5509,6 +5580,23 @@ mod imp {
         // The daemon counter restarts on resume. Use the same user index as live turns.
         let mut turn = 0usize;
         for (message_index, msg) in session.messages.iter().enumerate() {
+            if let Some(row) = plans.remove(&message_index) {
+                if let Some(&pos) = plan_positions.get(&row.message_index) {
+                    out[pos] = row;
+                } else {
+                    plan_positions.insert(row.message_index, out.len());
+                    out.push(row);
+                }
+                continue;
+            }
+            if msg.tool_call.as_ref().is_some_and(|call| {
+                call.name == "todo_write"
+                    && results
+                        .get(call.id.as_str())
+                        .is_some_and(|idx| plans.contains_key(idx))
+            }) {
+                continue;
+            }
             if grouped_results.contains(&message_index) {
                 continue;
             }
@@ -5550,6 +5638,9 @@ mod imp {
                             tracing::warn!("failed to restore reasoning activity: {error}");
                         }
                     }
+                }
+                if !msg.content.trim().is_empty() {
+                    turn = message_index + 1;
                 }
                 if msg.content.is_empty() && msg.tool_call.is_none() {
                     continue;
@@ -5726,7 +5817,7 @@ mod imp {
         let artifact = server
             .write_artifact_file(message_index as u64, "thinking", &filename, reasoning)
             .await?;
-        // Keyed by turn, and with one id per message, so a re-render replaces the
+        // Keyed by segment, with one id per message, so a re-render replaces the
         // entry instead of adding another to the same list.
         attach_thinking_record(
             server,
@@ -5807,11 +5898,13 @@ mod imp {
         let prompt = session
             .messages
             .iter()
-            .rposition(|msg| msg.role == MessageRole::User)
+            .rposition(|msg| {
+                msg.role == MessageRole::User
+                    || (msg.role == MessageRole::Assistant && !msg.content.trim().is_empty())
+            })
             .map_or(turn as usize, |index| index + 1);
         drop(session);
-        // One log per turn: its calls and its reasoning belong in the same list,
-        // and the row the user opens is the turn's, not a segment's.
+        // Anchor each segment after the last visible message.
         let key = format!("turn-{prompt}");
         let first = !activity.groups.contains_key(&key);
         if first {
@@ -6112,6 +6205,31 @@ mod imp {
         turn: u64,
         msg: &crate::session::SessionMessage,
     ) -> anyhow::Result<()> {
+        if let Some(result) = &msg.tool_result
+            && result.name == "todo_write"
+        {
+            let _guard = server.tool_render_lock.lock().await;
+            let session = server.session.lock().await;
+            if let Some(index) = session
+                .messages
+                .iter()
+                .rposition(|m| m.tool_result.as_ref().is_some_and(|r| r.id == result.id))
+                && let Some(row) = plan_rows(&session).remove(&index)
+            {
+                drop(session);
+                if row.message_index == Some(index) {
+                    server.append_lines("tool-render", turn, vec![row]).await;
+                } else {
+                    server
+                        .broadcast_event(
+                            "plan-row",
+                            format!(" :turn {turn} :lines {}", lines_to_sexp(&[row])),
+                        )
+                        .await;
+                }
+                return Ok(());
+            }
+        }
         let rendered = render_tool_result_message(msg, Some(server), turn).await;
         let _render_guard = server.tool_render_lock.lock().await;
         let mut compact = false;
@@ -6142,6 +6260,7 @@ mod imp {
             && let Some(result) = msg.tool_result.as_ref()
             && result.name != "task"
             && result.name != "goal_update"
+            && result.name != "todo_write"
             && rendered.artifact.is_some()
         {
             update_tool_call_row(
@@ -8246,8 +8365,9 @@ mod imp {
                             )
                         })
                         .unwrap_or_default();
+                    let plan = line.plan.as_deref().unwrap_or_default();
                     format!(
-                        "(:text {} :face {}{}{}{}{}{html})",
+                        "(:text {} :face {}{}{}{}{}{html}{plan})",
                         sexp_quote(&line.text),
                         line.face,
                         spans,
@@ -10066,6 +10186,37 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn plan_updates_across_turns_and_preserves_completed_history() {
+            let (server, registration, _listener) =
+                test_server(Arc::new(std::sync::Mutex::new(Vec::new())));
+            for (id, status) in [("a", "in_progress"), ("b", "completed"), ("c", "pending")] {
+                let mut session = server.session.lock().await;
+                session.add_message(MessageRole::User, "continue");
+                session.add_tool_call_structured("todo_write", &serde_json::json!({"todos":[{"content":"test plan", "status":status,"priority":"high"}]}), id, None);
+                session.add_tool_result_structured("todo_write", "ok", id, None);
+                session
+                    .messages
+                    .last_mut()
+                    .unwrap()
+                    .tool_result
+                    .as_mut()
+                    .unwrap()
+                    .status = Some(crate::session::ToolResultStatus::Complete);
+            }
+            let lines = render_session_lines(&server, 100).await;
+            let plans = lines
+                .iter()
+                .filter(|l| l.plan.is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[0].message_index, Some(2));
+            assert!(plans[0].plan.as_ref().unwrap().contains("completed"));
+            assert!(plans[1].plan.as_ref().unwrap().contains("pending"));
+            assert!(!lines_to_sexp(&lines).contains("todo_write"));
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
         async fn compact_activity_history_keeps_edits_prose_and_missing_results() {
             let (server, registration, _listener) =
                 test_server(Arc::new(std::sync::Mutex::new(Vec::new())));
@@ -10107,17 +10258,15 @@ mod imp {
                         .is_some_and(|artifact| artifact.kind == "activity-log")
                 })
                 .collect();
-            // One row per turn: the completed phase and the interrupted one share
-            // the turn's log, which is the list the user opens.
-            assert_eq!(rows.len(), 1);
-            assert!(rows[0].1.text.contains("stopped"));
-            assert!(rows[0].1.text.contains("1 interrupted"));
-            assert!(rows[0].1.text.contains("2 calls"));
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.text.contains("Between phases"))
-            );
+            assert_eq!(rows.len(), 2);
+            let prose = lines
+                .iter()
+                .position(|line| line.text.contains("Between phases"))
+                .unwrap();
+            assert!(rows[0].0 < prose && prose < rows[1].0);
+            assert!(rows[0].1.text.contains("complete"));
+            assert!(rows[1].1.text.contains("1 interrupted"));
+            assert_ne!(rows[0].1.artifact, rows[1].1.artifact);
             let path = &rows[0].1.artifact.as_ref().unwrap().path;
             let original = tokio::fs::read_to_string(path).await.unwrap();
             assert!(original.contains("full edit arguments"));
