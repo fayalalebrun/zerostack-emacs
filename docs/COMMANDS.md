@@ -60,6 +60,8 @@ BTW buffer support.
 
 When `request_user_input` pauses a turn, the board marks the session for input.
 The session shows the question above `zs answer>`. Click an option to send it.
+A new question also sends a desktop notification and keeps the session in Needs
+attention until the last pending question is answered.
 With an empty answer, use `1`–`9` to select an option. Use `TAB` or `S-TAB`
 to move between options. Press `RET` to send. Press `C-g` to clear the selection.
 
@@ -309,6 +311,12 @@ subscription provider; the backend still checks model and account eligibility.
 Changes broadcast a `fast-mode` event with these fields. Reconnect status restores
 them from the saved session preference. Switching to another provider hides the
 indicator without deleting the preference.
+
+A session title is the explicit `--name` or `/rename` name when set, otherwise
+the latest user message. When the title changes, the daemon broadcasts
+`(event :type session-title :title "...")` and rewrites `meta.json`, so clients
+rename their buffer and later notifications carry the current name. Reconnect
+status carries the same `:title`.
 
 Compaction completion events include the post-compaction `:tokens` and
 `:context-window` values. End-of-turn automatic compaction immediately continues
@@ -621,9 +629,10 @@ The snapshot shape is:
 ```
 
 `:needs-attention` contains sessions that completed a native Emacs turn
-since they were last opened. Opening the session removes it from the section;
-the inline `dismiss` button runs `zerostack --emacs-dismiss-attention <id>` to
-remove it without opening.
+since they were last opened, and sessions waiting for a permission decision or an
+answer to an agent question. Opening the session removes it, and so does
+answering the last pending request; the inline `dismiss` button runs
+`zerostack --emacs-dismiss-attention <id>` to remove it without opening.
 
 Projects are canonical Git repos, keyed by Git common dir. Project children are
 the worktrees Git reports for that repo and which still exist in the filesystem,
@@ -826,6 +835,15 @@ The board reads daemon-published activity (`idle`, `running`, or
 `waiting-permission`) independently of open chat buffers. Active loops and
 unfinished prompt drivers remain busy between turns. Older daemons that do not
 publish activity count as idle for bulk restart, as a compatibility policy.
+
+Desktop notifications use `notify-send` with the current session title. The client
+asks for one when a turn finishes (`ready`), when a permission request arrives,
+and when the agent asks a question; `zerostack-notify-on-ready` disables all of
+them, and `zerostack-notify-function` is the function that sends one message.
+The title comes from the last `session-title` event or status response, so a
+renamed or newly named session notifies and renames its buffer with the latest
+name. Pending permission requests and questions also keep the session in the
+board's Needs attention section until they are answered or opened.
 
 Main entry points:
 

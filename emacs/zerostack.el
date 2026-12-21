@@ -331,8 +331,13 @@ math macros while keeping the original LaTeX source and artifact link intact."
 (defvar-local zerostack--last-notice nil)
 
 (defcustom zerostack-notify-on-ready t
-  "When non-nil, send notify-send when a session becomes ready for input."
+  "When non-nil, send notify-send when a session needs input."
   :type 'boolean)
+
+(defvar zerostack-notify-function #'zerostack--send-notification
+  "Function that sends one desktop notification.
+It receives the notification summary and body as two strings.  Tests
+bind this to a recording function instead of running `notify-send'.")
 
 (defcustom zerostack-notice-timeout 2.0
   "Seconds before transient zerostack prompt notices are cleared."
@@ -5247,14 +5252,23 @@ _F_ fork        _/_ all commands                          _b_ login
     ('reasoning
      (zerostack--set-thinking t)
      (zerostack--remember-artifact (plist-get plist :artifact)))
+    ('session-title
+     (zerostack--set-session-metadata (plist-get plist :title))
+     (zerostack-board--refresh-if-visible))
     ('question-request
      (unless (cl-find (plist-get plist :request) zerostack--questions
                       :key (lambda (q) (plist-get q :request)))
-       (zerostack--set-questions (append zerostack--questions (list plist)))))
+       (zerostack--set-questions (append zerostack--questions (list plist)))
+       (zerostack--notify-needs-input
+        (format "question #%s: %s"
+                (plist-get plist :request)
+                (zerostack--status-text (or (plist-get plist :question) "question"))))
+       (zerostack-board--refresh-if-visible)))
     ('question-answered
      (zerostack--set-questions
       (cl-remove (plist-get plist :request) zerostack--questions
-                 :key (lambda (q) (plist-get q :request)))))
+                 :key (lambda (q) (plist-get q :request))))
+     (zerostack-board--refresh-if-visible))
     ('permission-request
      (zerostack--handle-permission-request plist)
      (zerostack-board--refresh-if-visible))
@@ -6520,11 +6534,19 @@ inserted into the transcript."
   "Send a desktop notification that this session is ready for input."
   (zerostack--notify-needs-input "ready"))
 
+(defun zerostack--send-notification (summary body)
+  "Send one desktop notification with SUMMARY and BODY.
+Do nothing when `notify-send' is not installed."
+  (when (executable-find "notify-send")
+    (start-process "zerostack-notify" nil "notify-send" summary body)))
+
 (defun zerostack--notify-needs-input (reason)
   "Send a desktop notification that this session needs input for REASON."
-  (when (and zerostack-notify-on-ready (executable-find "notify-send"))
+  (when zerostack-notify-on-ready
     (let ((title (or zerostack--session-title "zerostack")))
-      (start-process "zerostack-notify" nil "notify-send" "zerostack" (format "%s needs input: %s" title reason)))))
+      (funcall zerostack-notify-function
+               "zerostack"
+               (format "%s needs input: %s" title reason)))))
 
 (defun zerostack--refresh-prompt ()
   "Refresh prompt text while preserving current input."

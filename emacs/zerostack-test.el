@@ -34,6 +34,16 @@
         (should (equal (filter-buffer-substring 9 3) "e tw"))
         (should (equal (buffer-string) "one \ntw\no\n\n  code\n"))))))
 
+(defvar zerostack-test-notifications nil
+  "Desktop notifications recorded by the test stub, newest first.")
+
+(defun zerostack-test--record-notification (summary body)
+  "Record desktop notification SUMMARY and BODY instead of sending it."
+  (push (list summary body) zerostack-test-notifications))
+
+;; No test may run the real `notify-send'.
+(setq zerostack-notify-function #'zerostack-test--record-notification)
+
 (ert-deftest zerostack-test-fork-sends-one-request-without-changing-source ()
   (zerostack-test--with-buffer
    (let ((zerostack--session "source-session") sent)
@@ -429,7 +439,9 @@
 (defmacro zerostack-test--with-buffer (&rest body)
   "Run BODY in a temporary `zerostack-mode' buffer."
   (declare (indent 0) (debug t))
-  `(let ((buffer (generate-new-buffer " *zerostack-test*")))
+  `(let ((buffer (generate-new-buffer " *zerostack-test*"))
+         (zerostack-test-notifications nil)
+         (zerostack-notify-function #'zerostack-test--record-notification))
      (unwind-protect
          (with-current-buffer buffer
            (zerostack-mode)
@@ -2948,19 +2960,34 @@ postMessage({zsControl:steps.shift()},'*');
 
 (ert-deftest zerostack-test-ready-notification-on-thinking-transition ()
   (zerostack-test--with-buffer
-   (let ((zerostack-notify-on-ready t)
-         processes)
+   (let ((zerostack-notify-on-ready t))
      (setq zerostack--session-title "Demo")
-     (cl-letf (((symbol-function 'executable-find)
-                (lambda (program) (and (equal program "notify-send") program)))
-               ((symbol-function 'start-process)
-                (lambda (&rest args) (push args processes))))
-       (zerostack--set-thinking t)
-       (zerostack--set-thinking nil)
-       (should-not processes)
-       (sit-for 0.25)
-       (should (equal processes
-                      '(("zerostack-notify" nil "notify-send" "zerostack" "Demo needs input: ready"))))))))
+     (zerostack--set-thinking t)
+     (zerostack--set-thinking nil)
+     (should-not zerostack-test-notifications)
+     (sit-for 0.25)
+     (should (equal zerostack-test-notifications
+                    '(("zerostack" "Demo needs input: ready")))))))
+
+(ert-deftest zerostack-test-send-notification-runs-notify-send ()
+  (let (processes)
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (program) (and (equal program "notify-send") program)))
+              ((symbol-function 'start-process)
+               (lambda (&rest args) (push args processes))))
+      (zerostack--send-notification "zerostack" "Demo needs input: ready")
+      (should (equal processes
+                     '(("zerostack-notify" nil "notify-send"
+                        "zerostack" "Demo needs input: ready")))))))
+
+(ert-deftest zerostack-test-send-notification-skips-without-notify-send ()
+  (let (started)
+    (cl-letf (((symbol-function 'executable-find)
+               (lambda (&rest _) nil))
+              ((symbol-function 'start-process)
+               (lambda (&rest _) (setq started t))))
+      (zerostack--send-notification "zerostack" "Demo needs input: ready")
+      (should-not started))))
 
 (ert-deftest zerostack-test-loop-state-updates-prompt-and_stop_command ()
   (zerostack-test--with-buffer
@@ -2995,18 +3022,47 @@ postMessage({zsControl:steps.shift()},'*');
 
 (ert-deftest zerostack-test-permission-request-notifies-needs-input ()
   (zerostack-test--with-buffer
-   (let ((zerostack-notify-on-ready t)
-         processes)
+   (let ((zerostack-notify-on-ready t))
      (setq zerostack--session-title "Demo")
-     (cl-letf (((symbol-function 'executable-find)
-                (lambda (program) (and (equal program "notify-send") program)))
-               ((symbol-function 'start-process)
-                (lambda (&rest args) (push args processes))))
-       (zerostack--handle-form
-        '(event :seq 1 :session "s" :type permission-request
-                :request 8 :tool "bash" :input "pwd"))
-       (should (equal processes
-                      '(("zerostack-notify" nil "notify-send" "zerostack" "Demo needs input: permission #8 bash"))))))))
+     (zerostack--handle-form
+      '(event :seq 1 :session "s" :type permission-request
+              :request 8 :tool "bash" :input "pwd"))
+     (should (equal zerostack-test-notifications
+                    '(("zerostack" "Demo needs input: permission #8 bash")))))))
+
+(ert-deftest zerostack-test-question-request-notifies-needs-input ()
+  (zerostack-test--with-buffer
+   (let ((zerostack-notify-on-ready t))
+     (setq zerostack--session-title "Demo")
+     (zerostack--handle-form
+      '(event :seq 1 :session "s" :type question-request
+              :request 4 :question "  Which   color?  " :options ("Red" "Blue")))
+     (should (zerostack--needs-input-p))
+     (should (equal zerostack-test-notifications
+                    '(("zerostack" "Demo needs input: question #4: Which color?"))))
+     ;; A replayed request is not a second question.
+     (zerostack--handle-form
+      '(event :seq 2 :session "s" :type question-request
+              :request 4 :question "  Which   color?  " :options ("Red" "Blue")))
+     (should (= (length zerostack-test-notifications) 1))
+     (zerostack--handle-event '(:type question-answered :request 4))
+     (should-not (zerostack--needs-input-p))
+     (should (= (length zerostack-test-notifications) 1)))))
+
+(ert-deftest zerostack-test-session-title-event-updates-notification-name ()
+  (zerostack-test--with-buffer
+   (let ((zerostack-notify-on-ready t)
+         (zerostack--session "12345678-abcd"))
+     (zerostack--set-session-metadata "Old name")
+     (zerostack--handle-form '(event :seq 1 :session "12345678-abcd"
+                                     :type session-title :title "Latest prompt"))
+     (should (equal zerostack--session-title "Latest prompt"))
+     (should (string-match-p "Latest prompt" (buffer-name)))
+     (zerostack--handle-form
+      '(event :seq 2 :session "12345678-abcd" :type permission-request
+              :request 9 :tool "bash" :input "pwd"))
+     (should (equal zerostack-test-notifications
+                    '(("zerostack" "Latest prompt needs input: permission #9 bash")))))))
 
 (ert-deftest zerostack-test-board-colors-open-permission-session-as-input-needed ()
   (let ((chat (generate-new-buffer " *zerostack-open-permission-session*")))

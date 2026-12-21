@@ -3,24 +3,32 @@ use std::path::{Path, PathBuf};
 
 const FILE_NAME: &str = "needs_attention.json";
 
-pub fn mark(session_id: &str) -> anyhow::Result<()> {
-    update(|ids| {
+pub fn mark_in(root: &Path, session_id: &str) -> anyhow::Result<()> {
+    update_in(root, |ids| {
         ids.insert(session_id.to_string());
     })
 }
 
 pub fn dismiss(session_id: &str) -> anyhow::Result<()> {
-    update(|ids| {
+    dismiss_in(&runtime_root(), session_id)
+}
+
+pub fn dismiss_in(root: &Path, session_id: &str) -> anyhow::Result<()> {
+    update_in(root, |ids| {
         ids.remove(session_id);
     })
 }
 
 pub fn list() -> anyhow::Result<BTreeSet<String>> {
-    read_ids(&attention_path())
+    list_in(&runtime_root())
 }
 
-fn update(mut f: impl FnMut(&mut BTreeSet<String>)) -> anyhow::Result<()> {
-    let path = attention_path();
+pub fn list_in(root: &Path) -> anyhow::Result<BTreeSet<String>> {
+    read_ids(&attention_path_in(root))
+}
+
+fn update_in(root: &Path, mut f: impl FnMut(&mut BTreeSet<String>)) -> anyhow::Result<()> {
+    let path = attention_path_in(root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -44,11 +52,11 @@ fn write_ids(path: &Path, ids: &BTreeSet<String>) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn attention_path() -> PathBuf {
-    runtime_root().join(FILE_NAME)
+fn attention_path_in(root: &Path) -> PathBuf {
+    root.join(FILE_NAME)
 }
 
-fn runtime_root() -> PathBuf {
+pub fn runtime_root() -> PathBuf {
     if let Some(dir) = std::env::var_os("ZS_RUNTIME_DIR") {
         return PathBuf::from(dir);
     }
@@ -88,6 +96,26 @@ mod tests {
         write_ids(&path, &ids).unwrap();
 
         assert_eq!(read_ids(&path).unwrap(), ids);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mark_and_dismiss_use_the_given_root() {
+        let root = std::env::temp_dir().join(format!("zs-attention-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+
+        mark_in(&root, "session-a").unwrap();
+        mark_in(&root, "session-b").unwrap();
+        assert_eq!(
+            list_in(&root).unwrap(),
+            BTreeSet::from(["session-a".to_string(), "session-b".to_string()])
+        );
+
+        dismiss_in(&root, "session-a").unwrap();
+        assert_eq!(
+            list_in(&root).unwrap(),
+            BTreeSet::from(["session-b".to_string()])
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

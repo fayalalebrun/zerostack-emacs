@@ -129,6 +129,8 @@ mod imp {
         btw: bool,
         registry_dir: PathBuf,
         socket_path: PathBuf,
+        /// Directory holding `needs_attention.json`.
+        attention_root: PathBuf,
     }
 
     struct ActiveLiveOutput {
@@ -158,6 +160,8 @@ mod imp {
         pending_permissions: HashMap<u64, AskRequest>,
         permission_wait: Option<crate::extras::status_signals::BlockedScope>,
         last_event_at: Option<String>,
+        /// Session title last published to clients, so a change can broadcast it.
+        last_title: String,
         active_live_output: HashMap<String, ActiveLiveOutput>,
         active_response: Option<(u64, String)>,
         last_error: Option<String>,
@@ -932,6 +936,7 @@ mod imp {
         let initial_reasoning_enabled = session.reasoning_enabled;
         let initial_reasoning_effort = initial_reasoning_effort(&session, &cli);
         session.reasoning_effort = initial_reasoning_effort.clone();
+        let last_title = session.title();
         let btw = session.btw_history.is_some();
         let socket_path = if btw {
             PathBuf::new()
@@ -975,6 +980,7 @@ mod imp {
                 pending_permissions: HashMap::new(),
                 permission_wait: None,
                 last_event_at: None,
+                last_title,
                 active_live_output: HashMap::new(),
                 active_response: None,
                 last_error: None,
@@ -982,6 +988,7 @@ mod imp {
             }),
             read_only,
             btw,
+            attention_root: crate::extras::emacs_attention::runtime_root(),
             registry_dir,
             socket_path,
         })
@@ -1289,19 +1296,40 @@ mod imp {
             if self.btw {
                 return;
             }
-            let session = self.session.lock().await;
-            let mut meta = SessionMeta::from_session(&session, &self.socket_path);
-            meta.fast_mode =
-                session.fast_mode_available() && session.fast_mode_requested(&self.cfg);
-            let mutable = self.mutable.lock().await;
-            if let Some(last_event_at) = mutable.last_event_at.clone() {
-                meta.updated_at = last_event_at;
-            }
-            meta.activity = Some(session_activity(&mutable).to_string());
-            meta.thinking = thinking_label(mutable.reasoning_enabled).to_string();
-            apply_reasoning_effort_meta(&mut meta, &self.cli, &self.cfg, &mutable);
-            if let Err(e) = write_meta_atomic(&self.registry_dir, &meta) {
-                tracing::warn!("failed to update Emacs session metadata: {e}");
+            let title = {
+                let session = self.session.lock().await;
+                let mut meta = SessionMeta::from_session(&session, &self.socket_path);
+                meta.fast_mode =
+                    session.fast_mode_available() && session.fast_mode_requested(&self.cfg);
+                {
+                    let mutable = self.mutable.lock().await;
+                    if let Some(last_event_at) = mutable.last_event_at.clone() {
+                        meta.updated_at = last_event_at;
+                    }
+                    meta.activity = Some(session_activity(&mutable).to_string());
+                    meta.thinking = thinking_label(mutable.reasoning_enabled).to_string();
+                    apply_reasoning_effort_meta(&mut meta, &self.cli, &self.cfg, &mutable);
+                }
+                if let Err(e) = write_meta_atomic(&self.registry_dir, &meta) {
+                    tracing::warn!("failed to update Emacs session metadata: {e}");
+                }
+                meta.title
+            };
+            let changed = {
+                let mut mutable = self.mutable.lock().await;
+                if mutable.last_title == title {
+                    false
+                } else {
+                    mutable.last_title.clone_from(&title);
+                    true
+                }
+            };
+            if changed {
+                // Send directly: broadcast_event calls back into this function.
+                let form = self
+                    .event_form("session-title", format!(" :title {}", sexp_quote(&title)))
+                    .await;
+                let _ = self.events.send(form);
             }
         }
 
@@ -3839,7 +3867,7 @@ mod imp {
             None => server.current_session_id().await,
         };
         if !server.btw {
-            crate::extras::emacs_attention::dismiss(&session_id)?;
+            crate::extras::emacs_attention::dismiss_in(&server.attention_root, &session_id)?;
         }
         send_ok(
             out,
@@ -5241,7 +5269,9 @@ mod imp {
             return;
         }
         let session_id = server.current_session_id().await;
-        if let Err(e) = crate::extras::emacs_attention::dismiss(&session_id) {
+        if let Err(e) =
+            crate::extras::emacs_attention::dismiss_in(&server.attention_root, &session_id)
+        {
             tracing::warn!("failed to dismiss Emacs attention marker: {e}");
         }
     }
@@ -5251,7 +5281,8 @@ mod imp {
             return;
         }
         let session_id = server.current_session_id().await;
-        if let Err(e) = crate::extras::emacs_attention::mark(&session_id) {
+        if let Err(e) = crate::extras::emacs_attention::mark_in(&server.attention_root, &session_id)
+        {
             tracing::warn!("failed to mark Emacs attention {reason}: {e}");
         }
     }
@@ -9587,6 +9618,7 @@ mod imp {
                 pending_permissions: HashMap::new(),
                 permission_wait: None,
                 last_event_at: None,
+                last_title: "untitled".to_string(),
                 active_live_output: HashMap::new(),
                 active_response: None,
                 last_error: None,
@@ -11232,6 +11264,75 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn question_request_marks_attention_until_answered() {
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let (ask_tx, ask_rx) = mpsc::channel(4);
+            let pump = tokio::spawn(permission_pump(server.clone(), ask_rx));
+            let mut events = server.events.subscribe();
+            let (reply, _answer) = tokio::sync::oneshot::channel();
+            ask_tx
+                .send(AskRequest {
+                    options: Some(vec!["Red".into(), "Blue".into()]),
+                    tool: "request_user_input".into(),
+                    input: "Which color?".into(),
+                    reply,
+                })
+                .await
+                .unwrap();
+            let event = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.contains(":type question-request"));
+            let session_id = server.current_session_id().await;
+            assert!(
+                crate::extras::emacs_attention::list_in(&server.attention_root)
+                    .unwrap()
+                    .contains(&session_id)
+            );
+
+            let (out, _out_rx) = mpsc::channel(4);
+            let cmd = parse_command("(question-answer :request 1 :decision answer :text \"Blue\")")
+                .unwrap();
+            handle_question_answer(&server, &cmd, &out).await.unwrap();
+            assert!(
+                crate::extras::emacs_attention::list_in(&server.attention_root)
+                    .unwrap()
+                    .is_empty()
+            );
+            pump.abort();
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
+        async fn session_title_changes_broadcast_the_latest_name() {
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let mut events = server.events.subscribe();
+            server
+                .session
+                .lock()
+                .await
+                .add_message(MessageRole::User, "rename me");
+            server.update_meta_from_session().await;
+            let event = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.contains(":type session-title"));
+            assert!(event.contains(":title \"rename me\""));
+
+            server.update_meta_from_session().await;
+            assert!(
+                timeout(Duration::from_millis(100), events.recv())
+                    .await
+                    .is_err()
+            );
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
         async fn attaching_replays_pending_permissions_only_to_attaching_client() {
             let (server, registration, listener) = test_server(Arc::default());
             drop(listener);
@@ -12020,6 +12121,7 @@ mod imp {
                     pending_permissions: HashMap::new(),
                     permission_wait: None,
                     last_event_at: None,
+                    last_title: "untitled".to_string(),
                     active_live_output: HashMap::new(),
                     active_response: None,
                     last_error: None,
@@ -12027,6 +12129,7 @@ mod imp {
                 }),
                 read_only,
                 btw: false,
+                attention_root: registration.dir.join("attention"),
                 registry_dir: registration.dir.clone(),
                 socket_path,
             });
