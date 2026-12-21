@@ -738,8 +738,9 @@ whose `working_dir` is not inside a Git repository are grouped under
 `:loose-workspaces` and rendered as a separate "other workspaces" section.
 Projects, worktrees, loose workspaces, and sessions with live native Emacs
 sessions sort before inactive ones; sessions are then sorted by most-recent
-update. Each worktree/workspace initially renders five sessions and adds a
-clickable `show 5 more` row when more are available.
+update. The board keeps running sessions and sessions waiting for input or
+permission visible, including their worktrees and parent sessions. These rows
+do not count toward the page size. Use `show 5 more` to expand the other rows.
 
 ## Standalone workspace CLI
 

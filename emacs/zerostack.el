@@ -1081,11 +1081,57 @@ Keep manual model entry available without credentials or a listing endpoint."
      #'zerostack-board-set-default-subagent-models))
   (insert "\n"))
 
+(defvar zerostack-board--busy-parents nil
+  "Ancestors of busy sessions in the snapshot being rendered.")
+
+(defun zerostack-board--busy-p (session)
+  "Return non-nil if SESSION is running or waiting for the user."
+  (and (plist-get session :alive)
+       (member (plist-get session :activity)
+               '("running" "waiting-permission" "waiting-input"))))
+
+(defun zerostack-board--busy-ancestors (sessions)
+  "Find parents that must stay visible to reach busy SESSIONS."
+  (let ((parents (make-hash-table :test 'equal))
+        (visible (make-hash-table :test 'equal)))
+    (dolist (session sessions)
+      (when-let* ((parent (plist-get session :parent-session-id)))
+        (puthash (plist-get session :id) parent parents)))
+    (dolist (session sessions)
+      (when (zerostack-board--busy-p session)
+        (let ((parent (plist-get session :parent-session-id)))
+          (while (and parent (not (gethash parent visible)))
+            (puthash parent t visible)
+            (setq parent (gethash parent parents))))))
+    visible))
+
+(defun zerostack-board--keep-visible-p (session)
+  (or (zerostack-board--busy-p session)
+      (and zerostack-board--busy-parents
+           (gethash (plist-get session :id) zerostack-board--busy-parents))))
+
+(defun zerostack-board--busy-worktree-p (worktree)
+  (cl-some #'zerostack-board--keep-visible-p (plist-get worktree :sessions)))
+
+(defun zerostack-board--page (items predicate limit)
+  "Return (ROWS . TOTAL) with busy ITEMS first and up to LIMIT other items.
+TOTAL counts only items subject to pagination, not those matching PREDICATE."
+  (let (busy others (total 0))
+    (dolist (item items)
+      (if (funcall predicate item)
+          (push item busy)
+        (when (< total limit) (push item others))
+        (cl-incf total)))
+    (cons (nconc (nreverse busy) (nreverse others)) total)))
+
 (defun zerostack-board--render (snapshot)
   "Render board SNAPSHOT as a tree."
   (unless (eq (car-safe snapshot) 'zerostack-board)
     (error "not a zerostack board snapshot: %S" snapshot))
-  (let* ((needs-attention (plist-get (cdr snapshot) :needs-attention))
+  (let* ((zerostack-board--snapshot snapshot)
+         (zerostack-board--busy-parents
+          (zerostack-board--busy-ancestors (zerostack-board--all-sessions)))
+         (needs-attention (plist-get (cdr snapshot) :needs-attention))
          (projects (plist-get (cdr snapshot) :projects))
          (loose-workspaces (plist-get (cdr snapshot) :loose-workspaces))
          (missing (plist-get (cdr snapshot) :missing-directories))
@@ -1170,8 +1216,10 @@ Keep manual model entry available without credentials or a listing endpoint."
          (key (format "project:%s" (or (plist-get project :path) "")))
          (limit (zerostack-board--session-limit key))
          (collapsed (and single-active
+                         (not (zerostack-board--busy-worktree-p single-active))
                          (not (zerostack-board--session-limit-set-p key))))
-         (shown-worktrees (if collapsed nil (cl-subseq worktrees 0 (min limit (length worktrees)))))
+         (page (unless collapsed
+                 (zerostack-board--page worktrees #'zerostack-board--busy-worktree-p limit)))
          (face (and single-active
                     (zerostack-board--worktree-face single-active)))
          (item (append (list :type 'project
@@ -1197,10 +1245,10 @@ Keep manual model entry available without credentials or a listing endpoint."
                (or (plist-get project :path) ""))
        face
        item))
-    (dolist (worktree shown-worktrees)
+    (dolist (worktree (car page))
       (zerostack-board--insert-worktree project worktree))
-    (when (and (not collapsed) (> (length worktrees) limit))
-      (zerostack-board--insert-load-more key (length worktrees) limit))))
+    (when (and page (> (cdr page) limit))
+      (zerostack-board--insert-load-more key (cdr page) limit))))
 
 (defun zerostack-board--insert-worktree (project worktree)
   "Insert one WORKTREE node and its session children."
@@ -1212,8 +1260,8 @@ Keep manual model entry available without credentials or a listing endpoint."
          (active (zerostack-board--active-sessions sessions))
          (single-active (and (= (length active) 1) (car active)))
          (key (format "worktree:%s" path))
-         (limit (zerostack-board--session-limit key))
          (collapsed (and single-active
+                         (not (cl-some #'zerostack-board--keep-visible-p sessions))
                          (not (zerostack-board--session-limit-set-p key))))
          (inline-load-more (and collapsed
                                 sessions
@@ -1247,8 +1295,8 @@ Keep manual model entry available without credentials or a listing endpoint."
          (active (zerostack-board--active-sessions sessions))
          (single-active (and (= (length active) 1) (car active)))
          (key (format "workspace:%s" path))
-         (limit (zerostack-board--session-limit key))
          (collapsed (and single-active
+                         (not (cl-some #'zerostack-board--keep-visible-p sessions))
                          (not (zerostack-board--session-limit-set-p key))))
          (item (append (list :type 'workspace
                              :path path)
@@ -1283,7 +1331,8 @@ Keep manual model entry available without credentials or a listing endpoint."
 
 (defun zerostack-board--worktree-face (worktree)
   "Return aggregate face for WORKTREE."
-  (when-let ((session (car (zerostack-board--active-sessions (plist-get worktree :sessions)))))
+  (when-let ((session (or (cl-find-if #'zerostack-board--busy-p (plist-get worktree :sessions))
+                          (car (zerostack-board--active-sessions (plist-get worktree :sessions))))))
     (zerostack-board--session-face session)))
 
 (defun zerostack-board--worktree-item (project worktree)
@@ -1382,12 +1431,12 @@ Keep manual model entry available without credentials or a listing endpoint."
                                 (plist-get session :parent-session-id))
                               sessions))
          (limit (zerostack-board--session-limit key))
-         (shown (cl-subseq roots 0 (min limit (length roots)))))
-    (dolist (session shown)
+         (page (zerostack-board--page roots #'zerostack-board--keep-visible-p limit)))
+    (dolist (session (car page))
       (unless (equal (plist-get session :id) subdued-session-id)
         (zerostack-board--insert-session session worktree-path)))
-    (when (and (not suppress-load-more) (> (length roots) limit))
-      (zerostack-board--insert-load-more key (length roots) limit))))
+    (when (and (not suppress-load-more) (> (cdr page) limit))
+      (zerostack-board--insert-load-more key (cdr page) limit))))
 
 (defun zerostack-board--session-limit-set-p (key)
   "Return non-nil when KEY has an explicit board session limit."
@@ -1497,36 +1546,19 @@ Keep manual model entry available without credentials or a listing endpoint."
   (let* ((children (zerostack-board--subagent-children (plist-get session :id)))
          (key (format "subagents:%s" (plist-get session :id)))
          (expanded (zerostack-board--session-limit-set-p key))
-         (limit (zerostack-board--session-limit key))
-         (shown (and expanded
-                     (cl-subseq children 0 (min limit (length children)))))
+         (limit (if expanded (zerostack-board--session-limit key) 0))
+         (page (zerostack-board--page children #'zerostack-board--keep-visible-p limit))
+         (remaining (- (cdr page) limit))
          (child-indent (concat indent "  ")))
-    (if expanded
-        (progn
-          (dolist (child shown)
-            (let ((workspace (plist-get child :cwd)))
-              (zerostack-board--insert-session
-               child workspace nil child-indent)))
-          (when (> (length children) limit)
-            (zerostack-board--insert-row
-             (format "%s+ show 5 more subagents (%d remaining)"
-                     child-indent (- (length children) limit))
-             'zerostack-link-face
-             (list :type 'load-more
-                   :key key
-                   :total (length children)
-                   :shown limit))))
-      (when children
-        (zerostack-board--insert-row
-         (format "%s+ show %d subagent%s"
-                 child-indent
-                 (length children)
-                 (if (= (length children) 1) "" "s"))
-         'zerostack-link-face
-         (list :type 'load-more
-               :key key
-               :total (length children)
-               :shown 0))))))
+    (dolist (child (car page))
+      (zerostack-board--insert-session child (plist-get child :cwd) nil child-indent))
+    (when (> remaining 0)
+      (zerostack-board--insert-row
+       (if expanded
+           (format "%s+ show 5 more subagents (%d remaining)" child-indent remaining)
+         (format "%s+ show %d subagent%s" child-indent remaining (if (= remaining 1) "" "s")))
+       'zerostack-link-face
+       (list :type 'load-more :key key :total (cdr page) :shown limit)))))
 
 (defun zerostack-board--session-face (session &optional buffer)
   "Return board face for SESSION, considering live BUFFER state."

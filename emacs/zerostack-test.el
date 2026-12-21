@@ -898,6 +898,42 @@
     (should (equal opened-directory "/tmp/subagent-workspace/"))
     (should (equal opened-worktree "/tmp/subagent-workspace"))))
 
+(ert-deftest zerostack-test-board-busy-rows-bypass-both-page-limits ()
+  (zerostack-test--with-board-buffer
+   (let* ((idle (cl-loop for i from 1 to 6 collect
+                         (list :id (number-to-string i) :title (format "Idle%d" i)
+                               :alive t :activity "idle")))
+          (trees (cl-loop for i from 1 to 6 collect
+                          (list :path (format "/tree%d" i) :branch (format "branch%d" i))))
+          (snapshot `(zerostack-board :projects
+                      ((:name "repo" :path "/repo" :worktrees
+                        (,@trees (:path "/busy" :branch "busy-tree" :sessions
+                                  (,@idle (:id "run" :title "Running now" :alive t :activity "running")
+                                   (:id "ask" :title "Permission" :alive t :activity "waiting-permission")))))))))
+     (zerostack-board--render snapshot)
+     (should (string-match-p "busy-tree" (buffer-string)))
+     (should (string-match-p "Running now" (buffer-string)))
+     (should (string-match-p "Permission" (buffer-string)))
+     (should (string-match-p "Idle5" (buffer-string)))
+     (should-not (string-match-p "Idle6" (buffer-string)))
+     (should-not (string-match-p "branch6" (buffer-string)))
+     (should (= 2 (how-many "1 remaining" (point-min) (point-max))))
+     (zerostack-board--set-session-limit "worktree:/busy" 10)
+     (zerostack-board--render snapshot)
+     (should (string-match-p "Idle6" (buffer-string))))))
+
+(ert-deftest zerostack-test-board-waiting-child-prevents-collapse ()
+  (zerostack-test--with-board-buffer
+   (zerostack-board--render
+    '(zerostack-board :projects
+      ((:name "repo" :path "/repo" :worktrees
+        ((:path "/repo" :sessions
+          ((:id "parent" :title "Parent session")
+           (:id "child" :parent-session-id "parent" :title "Waiting child"
+            :alive t :activity "waiting-input"))))))))
+   (should (string-match-p "Parent session" (buffer-string)))
+   (should (string-match-p "Waiting child" (buffer-string)))))
+
 (ert-deftest zerostack-test-board-paginates-session-lists ()
   (zerostack-test--with-board-buffer
    (let* ((sessions (list
