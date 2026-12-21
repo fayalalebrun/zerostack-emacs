@@ -342,8 +342,33 @@ math macros while keeping the original LaTeX source and artifact link intact."
   `(let ((buffer-undo-list t))
      ,@body))
 
+(defun zerostack--unwrap-copy (text)
+  "Remove display-only newlines from copied TEXT, keeping span properties."
+  (let ((start 0) (end (length text)) wrap parts)
+    (while (setq wrap (text-property-any start end 'zerostack-soft-wrap t text))
+      (push (substring text start wrap) parts)
+      (setq start (1+ wrap)))
+    (if parts
+        (apply #'concat (nreverse (cons (substring text start) parts)))
+      text)))
+
+(defun zerostack--install-copy-filter ()
+  (add-function :filter-return (local 'filter-buffer-substring-function)
+                #'zerostack--unwrap-copy))
+
+(defun zerostack--refresh-copy-filters ()
+  "Update open transcripts without resetting their display state."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (derived-mode-p 'zerostack-mode 'zerostack-archive-mode)
+        (zerostack--install-copy-filter)))))
+
+;; Reloading the client and restarting the daemon both reuse existing buffers.
+(zerostack--refresh-copy-filters)
+
 (defun zerostack--setup-transcript-display ()
   "Set up display state shared by live transcripts and read-only archives."
+  (zerostack--install-copy-filter)
   (setq-local zerostack--latex-items (make-hash-table :test 'equal))
   (setq-local zerostack--artifacts nil)
   (setq-local zerostack--latex-overlays nil)
@@ -4564,6 +4589,8 @@ _F_ fork
       (dolist (item latex)
         (zerostack--remember-latex item)))
     (insert (propertize "\n" 'read-only t 'rear-nonsticky t))
+    (when (plist-get line :soft-wrap)
+      (put-text-property (1- (point)) (point) 'zerostack-soft-wrap t))
     (when (eq (plist-get artifact :kind) 'activity-log)
       (add-text-properties start (point) `(zerostack-activity-artifact ,artifact))
       (unless zerostack--activity-rows

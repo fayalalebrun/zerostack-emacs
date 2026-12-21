@@ -8,6 +8,32 @@
 (require 'cl-lib)
 (require 'zerostack)
 
+(ert-deftest zerostack-copy-after-client-reload ()
+  (with-temp-buffer
+    (zerostack-mode)
+    (kill-local-variable 'filter-buffer-substring-function)
+    (let ((inhibit-read-only t) (start (point)))
+      (zerostack--insert-wire-line '(:text "old " :soft-wrap t))
+      (zerostack--insert-wire-line '(:text "session"))
+      (should (equal (filter-buffer-substring start (point)) "old \nsession\n"))
+      (zerostack--refresh-copy-filters)
+      (should (equal (filter-buffer-substring start (point)) "old session\n")))))
+
+(ert-deftest zerostack-copy-omits-only-server-wraps ()
+  (dolist (mode '(zerostack-mode zerostack-archive-mode))
+    (with-temp-buffer
+      (funcall mode)
+      (let ((inhibit-read-only t) kill-ring kill-ring-yank-pointer)
+        (erase-buffer)
+        (dolist (line '((:text "one " :soft-wrap t)
+                        (:spans ((:text "tw")) :soft-wrap t)
+                        (:text "o") (:text "") (:text "  code")))
+          (zerostack--insert-wire-line line))
+        (kill-ring-save (point-min) (point-max))
+        (should (equal (current-kill 0) "one two\n\n  code\n"))
+        (should (equal (filter-buffer-substring 9 3) "e tw"))
+        (should (equal (buffer-string) "one \ntw\no\n\n  code\n"))))))
+
 (ert-deftest zerostack-test-fork-sends-one-request-without-changing-source ()
   (zerostack-test--with-buffer
    (let ((zerostack--session "source-session") sent)

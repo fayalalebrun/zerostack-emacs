@@ -526,6 +526,7 @@ mod imp {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct WireLine {
+        soft_wrap: bool,
         plan: Option<String>,
         html: Option<Box<(String, Option<String>)>>,
         text: String,
@@ -540,6 +541,7 @@ mod imp {
     impl WireLine {
         fn new(text: impl Into<String>, face: &'static str) -> Self {
             Self {
+                soft_wrap: false,
                 plan: None,
                 html: None,
                 text: text.into(),
@@ -558,6 +560,7 @@ mod imp {
             artifact: ArtifactInfo,
         ) -> Self {
             Self {
+                soft_wrap: false,
                 plan: None,
                 html: None,
                 text: text.into(),
@@ -573,6 +576,7 @@ mod imp {
         fn with_spans(spans: Vec<WireSpan>, face: &'static str) -> Self {
             let text = spans.iter().map(|span| span.text.as_str()).collect();
             Self {
+                soft_wrap: false,
                 plan: None,
                 html: None,
                 text,
@@ -7231,7 +7235,7 @@ mod imp {
             if span.image.is_some() {
                 let span_width = span.text.chars().count();
                 if width > 0 && width + span_width > max {
-                    push_wrapped_line(&mut out, &mut current, line_face);
+                    push_wrapped_line(&mut out, &mut current, line_face, true);
                     width = 0;
                 }
                 width += span_width;
@@ -7246,7 +7250,7 @@ mod imp {
                 for word in text.split_inclusive(' ') {
                     let word_width = word.chars().count();
                     if width > 0 && width + word_width > max {
-                        push_wrapped_line(&mut out, &mut current, line_face);
+                        push_wrapped_line(&mut out, &mut current, line_face, true);
                         width = 0;
                     }
                     if !word.is_empty() {
@@ -7260,12 +7264,12 @@ mod imp {
                     }
                 }
                 if newline {
-                    push_wrapped_line(&mut out, &mut current, line_face);
+                    push_wrapped_line(&mut out, &mut current, line_face, false);
                     width = 0;
                 }
             }
         }
-        push_wrapped_line(&mut out, &mut current, line_face);
+        push_wrapped_line(&mut out, &mut current, line_face, false);
         out
     }
 
@@ -7273,12 +7277,15 @@ mod imp {
         out: &mut Vec<WireLine>,
         current: &mut Vec<WireSpan>,
         line_face: &'static str,
+        soft_wrap: bool,
     ) {
         if current.is_empty() {
             return;
         }
         let spans = std::mem::take(current);
-        out.push(WireLine::with_spans(spans, line_face));
+        let mut line = WireLine::with_spans(spans, line_face);
+        line.soft_wrap = soft_wrap;
+        out.push(line);
     }
 
     fn pop_face(faces: &mut Vec<&'static str>, face: &'static str) {
@@ -8365,9 +8372,10 @@ mod imp {
                             )
                         })
                         .unwrap_or_default();
+                    let wrap = if line.soft_wrap { " :soft-wrap t" } else { "" };
                     let plan = line.plan.as_deref().unwrap_or_default();
                     format!(
-                        "(:text {} :face {}{}{}{}{}{html}{plan})",
+                        "(:text {} :face {}{}{}{}{}{html}{plan}{wrap})",
                         sexp_quote(&line.text),
                         line.face,
                         spans,
@@ -9882,6 +9890,34 @@ mod imp {
                     ("bracket", true),
                 ]
             );
+        }
+
+        #[test]
+        fn only_width_breaks_are_soft_wraps() {
+            let span = |text: &str| WireSpan {
+                text: text.into(),
+                face: "zs-normal",
+                url: None,
+                image: None,
+            };
+            let lines = wrap_spans(
+                vec![span("one two three four five"), span("suffix\n  next")],
+                "zs-normal",
+                20,
+            );
+            assert_eq!(
+                lines
+                    .iter()
+                    .map(|l| (l.text.as_str(), l.soft_wrap))
+                    .collect::<Vec<_>>(),
+                [
+                    ("one two three four ", true),
+                    ("fivesuffix", false),
+                    ("  next", false)
+                ]
+            );
+            assert!(lines_to_sexp(&lines[..1]).contains(" :soft-wrap t"));
+            assert!(!lines_to_sexp(&lines[1..]).contains(":soft-wrap"));
         }
 
         #[test]

@@ -563,6 +563,10 @@ protocol. Live-output, reasoning, and LaTeX artifacts disappear when the session
 process exits. Persisted tool-output and display-artifact links remain valid
 across restarts and are removed when their session is deleted.
 
+In live transcripts and archives, `M-w` removes only the line breaks that
+Rust marks with `:soft-wrap t` to fit the window. It keeps paragraph breaks,
+code indentation, and table layout. It copies rendered text, not Markdown.
+
 Assistant renders may include LaTeX metadata for inline SVG display. Zerostack
 recognizes inline `$...$` and `\(...\)` math plus display `$$...$$` and
 `\[...\]` math. Detection runs on sanitized Markdown before layout, excludes
