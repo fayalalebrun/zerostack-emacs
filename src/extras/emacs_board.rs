@@ -172,7 +172,7 @@ struct ProjectBuilder {
     anchors: Vec<PathBuf>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct LiveSessionMeta {
     session_id: String,
     pid: u32,
@@ -180,6 +180,48 @@ struct LiveSessionMeta {
     updated_at: Option<String>,
     #[serde(default)]
     activity: Option<String>,
+    // Older registrations may only supply liveness for a saved session.
+    cwd: Option<String>,
+    title: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    created_at: Option<String>,
+    tokens: Option<u64>,
+    context_window: Option<u64>,
+    message_count: Option<usize>,
+    total_cost: Option<f64>,
+    parent_session_id: Option<String>,
+    subagent_access: Option<String>,
+    #[cfg(feature = "subagents")]
+    subagents_enabled: Option<bool>,
+}
+
+impl LiveSessionMeta {
+    fn board_record(&self) -> Option<StoredBoardSession> {
+        let cwd = self.cwd.as_ref().filter(|cwd| !cwd.is_empty())?;
+        Some(StoredBoardSession {
+            id: self.session_id.clone(),
+            name: self.title.clone().unwrap_or_default(),
+            working_dir: cwd.clone(),
+            model: self.model.clone().unwrap_or_default(),
+            provider: self.provider.clone().unwrap_or_default(),
+            parent_session_id: self.parent_session_id.clone(),
+            subagent_access: self.subagent_access.clone(),
+            #[cfg(feature = "subagents")]
+            subagents_enabled: self.subagents_enabled,
+            created_at: self.created_at.clone().unwrap_or_default(),
+            updated_at: self.updated_at.clone().unwrap_or_default(),
+            total_cost: self.total_cost.unwrap_or_default(),
+            total_estimated_tokens: self.tokens.unwrap_or_default(),
+            context_window: self.context_window.unwrap_or_default(),
+            calibrated_tokens: 0,
+            calibrated_msg_count: 0,
+            messages: BoardMessages {
+                count: self.message_count.unwrap_or_default(),
+                ..Default::default()
+            },
+        })
+    }
 }
 
 pub fn print_json(filters: &crate::cli::BoardListArgs) -> anyhow::Result<()> {
@@ -538,16 +580,38 @@ fn relink_saved(
 }
 
 fn collect_board() -> anyhow::Result<BoardSnapshot> {
+    let live = live_sessions_by_id()?;
+    collect_board_from(live, storage::read_session_records()?)
+}
+
+fn collect_board_from(
+    live: HashMap<String, LiveSessionMeta>,
+    saved: Vec<StoredBoardSession>,
+) -> anyhow::Result<BoardSnapshot> {
+    // A rename during read_dir can hide a file or return the same ID twice.
+    // Recover missing live IDs before grouping subagents and worktrees.
+    let mut sessions: HashMap<_, _> = saved
+        .into_iter()
+        .map(|session| (session.id.clone(), session))
+        .collect();
+    for (id, meta) in &live {
+        if sessions.contains_key(id) {
+            continue;
+        }
+        let saved = std::fs::read(storage::session_path(id))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<StoredBoardSession>(&data).ok())
+            .filter(|session| session.id == *id);
+        if let Some(session) = saved.or_else(|| meta.board_record()) {
+            sessions.insert(id.clone(), session);
+        }
+    }
+
     let (cfg, _) = config::load();
     let (provider, model, subagent_provider, subagent_model, subagent_models) =
         board_defaults(&cfg);
-    let sessions: Vec<StoredBoardSession> = storage::read_session_records()?;
-    let session_directories = sessions
-        .iter()
-        .map(|session| (session.id.clone(), session.working_dir.clone()))
-        .collect::<HashMap<_, _>>();
     let subagent_workspaces = sessions
-        .iter()
+        .values()
         .filter(|session| owns_subagent_workspace(session))
         .map(|session| {
             let dir = Path::new(session.working_dir.as_str());
@@ -557,28 +621,27 @@ fn collect_board() -> anyhow::Result<BoardSnapshot> {
         })
         .collect::<HashSet<_>>();
     let mut git_directories = HashMap::new();
-    let live = live_sessions_by_id()?;
     let attention = crate::extras::emacs_attention::list()?;
     let mut needs_attention = Vec::new();
     let mut projects: HashMap<PathBuf, ProjectBuilder> = HashMap::new();
     let mut loose: HashMap<PathBuf, Vec<BoardSession>> = HashMap::new();
 
     let mut missing = HashMap::<PathBuf, Vec<BoardSession>>::new();
-    for session in sessions {
+    for session in sessions.values() {
         let saved_dir = Path::new(&session.working_dir);
         let live_meta = live.get(&session.id);
         if !session_directory_exists(saved_dir) {
             missing
                 .entry(saved_dir.into())
                 .or_default()
-                .push(board_session(&session, live_meta));
+                .push(board_session(session, live_meta));
             continue;
         }
         let dir = session
             .parent_session_id
             .as_ref()
-            .and_then(|parent| session_directories.get(parent))
-            .map(String::as_str)
+            .and_then(|parent| sessions.get(parent))
+            .map(|parent| parent.working_dir.as_str())
             .unwrap_or(session.working_dir.as_str());
         let dir = Path::new(dir);
         let dir = if session_directory_exists(dir) {
@@ -586,7 +649,7 @@ fn collect_board() -> anyhow::Result<BoardSnapshot> {
         } else {
             saved_dir
         };
-        let board_session = board_session(&session, live_meta);
+        let board_session = board_session(session, live_meta);
         if attention.contains(session.id.as_str()) {
             needs_attention.push(board_session.clone());
         }
@@ -1079,7 +1142,11 @@ fn live_sessions_by_id() -> anyhow::Result<HashMap<String, LiveSessionMeta>> {
 
 #[cfg(unix)]
 fn list_live_session_metas() -> anyhow::Result<Vec<LiveSessionMeta>> {
-    let root = sessions_root();
+    list_live_sessions_in(&sessions_root())
+}
+
+#[cfg(unix)]
+fn list_live_sessions_in(root: &Path) -> anyhow::Result<Vec<LiveSessionMeta>> {
     if !root.exists() {
         return Ok(Vec::new());
     }
@@ -1098,7 +1165,10 @@ fn list_live_session_metas() -> anyhow::Result<Vec<LiveSessionMeta>> {
         let Ok(json) = std::fs::read_to_string(path.join("meta.json")) else {
             continue;
         };
-        if let Ok(meta) = serde_json::from_str::<LiveSessionMeta>(&json) {
+        if let Ok(meta) = serde_json::from_str::<LiveSessionMeta>(&json)
+            && path.file_name().and_then(|s| s.to_str()) == Some(meta.session_id.as_str())
+            && Path::new(&meta.socket) == socket
+        {
             metas.push(meta);
         }
     }
@@ -1318,6 +1388,106 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_id_recovers_a_missed_save_without_duplicating_history() {
+        let root = std::env::temp_dir().join(format!("zs-board-{}", uuid::Uuid::new_v4()));
+        let previous = storage::set_test_data_dir(Some(root.join("data")));
+        let mut stopped = crate::session::Session::new("test", "model", 1000);
+        stopped.working_dir = root.to_str().unwrap().into();
+        storage::save_session(&stopped).unwrap();
+        let mut active = stopped.clone();
+        active.id = uuid::Uuid::new_v4().to_string().into();
+        active.add_message(MessageRole::User, "saved title");
+        storage::save_session(&active).unwrap();
+        let id = active.id.to_string();
+        let meta = LiveSessionMeta {
+            session_id: id.clone(),
+            pid: 123,
+            socket: "/tmp/sock".into(),
+            activity: Some("running".into()),
+            ..Default::default()
+        };
+        let live = HashMap::from([(id.clone(), meta)]);
+        let scan = || storage::read_session_records::<StoredBoardSession>().unwrap();
+        let expected = collect_board_from(live.clone(), scan()).unwrap();
+        // Force both possible results of a concurrent replacement, independent of the filesystem.
+        let mut missed = scan();
+        missed.retain(|record| record.id != id);
+        let mut repeated = scan();
+        repeated.extend(scan());
+        for records in [missed, repeated] {
+            let board = collect_board_from(live.clone(), records).unwrap();
+            assert_eq!(board_to_sexp(&board, &[]), board_to_sexp(&expected, &[]));
+            let rows = &board.loose_workspaces[0].sessions;
+            assert_eq!(rows.len(), 2);
+            assert!(rows[0].alive);
+            assert_eq!(rows[0].id, id);
+            assert_eq!(rows[0].title, "saved title");
+            assert_eq!(rows[0].message_count, 1);
+            assert!(!rows[1].alive);
+        }
+        storage::set_test_data_dir(previous);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registry_keeps_a_worktree_live_without_a_usable_save() {
+        let root = std::env::temp_dir().join(format!("zs-{}", uuid::Uuid::new_v4()));
+        let previous = storage::set_test_data_dir(Some(root.join("data")));
+        let dir = root.join("runtime/live");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            Command::new("git")
+                .args(["init", "-q"])
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let socket = dir.join("sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let mut meta = serde_json::json!({
+            "session_id":"live", "pid":123, "socket":socket, "cwd":root,
+            "title":"live only", "model":"model", "provider":"test", "activity":"idle",
+            "tokens":34, "context_window":1000, "message_count":3, "total_cost":1.25
+        });
+        let register = |meta: &serde_json::Value| {
+            std::fs::write(dir.join("meta.json"), serde_json::to_vec(meta).unwrap()).unwrap();
+            list_live_sessions_in(dir.parent().unwrap()).unwrap()
+        };
+        let live = register(&meta).pop().unwrap();
+        let path = storage::session_path("live");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let other = crate::session::Session::new("other", "model", 1000);
+        for data in [
+            None,
+            Some("{".into()),
+            Some(serde_json::to_string(&other).unwrap()),
+        ] {
+            if let Some(data) = data {
+                std::fs::write(&path, data).unwrap();
+            }
+            let board =
+                collect_board_from(HashMap::from([("live".into(), live.clone())]), vec![]).unwrap();
+            let tree = &board.projects[0].worktrees[0];
+            assert!(tree.alive);
+            let row = &tree.sessions[0];
+            assert_eq!(row.id, "live");
+            assert_eq!(row.title, "live only");
+            assert_eq!(row.socket.as_deref(), socket.to_str());
+            assert_eq!(row.activity.as_deref(), Some("idle"));
+            assert_eq!((row.message_count, row.tokens, row.cost), (3, 34, 1.25));
+            assert_eq!(board_summary(&board)["counts"]["alive_sessions"], 1);
+        }
+        meta["session_id"] = "wrong".into();
+        assert!(register(&meta).is_empty());
+        meta["session_id"] = "live".into();
+        meta["socket"] = "/wrong/sock".into();
+        assert!(register(&meta).is_empty());
+        storage::set_test_data_dir(previous);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
     fn groups_and_relinks_missing_sessions() {
         let root = std::env::temp_dir().join(format!("zs-relink-{}", uuid::Uuid::new_v4()));
         let previous = storage::set_test_data_dir(Some(root.join("data")));
@@ -1333,7 +1503,8 @@ mod tests {
         let b = save(&old);
         let child = save(&old.join("docs"));
         let sibling = save(&root.join("older"));
-        let snapshot = collect_board().unwrap();
+        let snapshot =
+            collect_board_from(HashMap::new(), storage::read_session_records().unwrap()).unwrap();
         assert_eq!(snapshot.missing_directories.len(), 3);
         assert_eq!(
             snapshot
@@ -1658,6 +1829,7 @@ mod tests {
             socket: "/tmp/test.sock".into(),
             updated_at: Some("newer".into()),
             activity: Some("running".into()),
+            ..Default::default()
         };
         let board = board_session(&stored, Some(&live));
         assert!(board.alive);
@@ -1820,7 +1992,8 @@ mod tests {
         for session in [&parent, &shared, &isolated] {
             storage::save_session(session).unwrap();
         }
-        let board = collect_board().unwrap();
+        let board =
+            collect_board_from(HashMap::new(), storage::read_session_records().unwrap()).unwrap();
         storage::set_test_data_dir(previous);
         assert_eq!(board.projects.len(), 1);
         assert_eq!(board.projects[0].worktrees.len(), 1);

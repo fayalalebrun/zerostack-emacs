@@ -442,13 +442,19 @@ open them explicitly.
 
 ## Native Emacs Board Snapshot
 
-`zerostack --emacs-board` is a lightweight, non-agent command for Emacs. It
-reads saved session JSON, checks the native Emacs live-session registry, asks Git
-for canonical repos and worktrees, prints one S-expression to stdout, and exits
-before provider/client initialization. It retains only board metadata and reduces
-messages to their count, latest user title, and latest nonzero assistant usage;
-tool payloads, reasoning, and other unused fields are skipped during parsing.
-The JSON files are still scanned in full, without building full session objects.
+`zerostack --emacs-board` prints one S-expression and exits without starting an
+agent. It uses the same snapshot as `zerostack board list`.
+
+The board checks the live daemon sockets and merges the registry entries with
+saved sessions by session ID. If a save replaces a file during the directory
+scan, the scan can miss that file. For each live ID missing from the scan, the
+board reads `<session-id>.json` directly. If that file is absent or unreadable,
+the board uses `meta.json` from the daemon. This also lets you attach to a live
+`--no-session` daemon. After it stops, only saved sessions remain available.
+
+The board reads the full JSON files but keeps only the fields it needs. It
+reduces messages to their count, the latest user title, and the latest nonzero
+assistant usage. It skips tool payloads and reasoning.
 Git repository lookups are cached per working directory for each snapshot,
 including non-repository results; the cache is discarded after the refresh.
 
@@ -544,7 +550,7 @@ The snapshot shape is:
      :socket nil))))
 ```
 
-`:needs-attention` contains saved sessions that completed a native Emacs turn
+`:needs-attention` contains sessions that completed a native Emacs turn
 since they were last opened. Opening the session removes it from the section;
 the inline `dismiss` button runs `zerostack --emacs-dismiss-attention <id>` to
 remove it without opening.
@@ -553,11 +559,10 @@ Projects are canonical Git repos, keyed by Git common dir. Project children are
 the worktrees Git reports for that repo and which still exist in the filesystem,
 including worktrees that currently have no sessions. Worktree rows in Emacs show
 only the branch description, branch name, and a compact directory marker.
-Session rows are saved zerostack sessions whose `working_dir` belongs to that
-worktree; Emacs displays only the title and how long ago the session was last
-updated. Sessions whose `working_dir` no longer exists are omitted. Sessions
-whose `working_dir` is not inside a Git repository are grouped under
-`:loose-workspaces` and rendered as a separate "other workspaces" section.
+The board groups live and saved sessions by working directory. It lists
+sessions outside Git repositories under `:loose-workspaces` ("other workspaces").
+It lists sessions whose working directories no longer exist under
+`:missing-directories`.
 Projects, worktrees, loose workspaces, and sessions with live native Emacs
 sessions sort before inactive ones; sessions are then sorted by most-recent
 update. The board keeps running sessions and sessions waiting for input or

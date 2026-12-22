@@ -56,6 +56,18 @@ mod imp {
         pub created_at: String,
         pub updated_at: String,
         pub title: String,
+        // The board can show a live session even before its first save.
+        #[serde(default)]
+        pub message_count: usize,
+        #[serde(default)]
+        pub total_cost: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub parent_session_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub subagent_access: Option<String>,
+        #[cfg(feature = "subagents")]
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub subagents_enabled: Option<bool>,
         pub tokens: u64,
         #[serde(default)]
         pub reasoning_tokens: u64,
@@ -1124,6 +1136,12 @@ mod imp {
                 created_at: session.created_at.to_string(),
                 updated_at: session.updated_at.to_string(),
                 title: session.title(),
+                message_count: session.messages.len(),
+                total_cost: session.total_cost,
+                parent_session_id: session.parent_session_id.as_deref().map(str::to_owned),
+                subagent_access: session.subagent_access.as_deref().map(str::to_owned),
+                #[cfg(feature = "subagents")]
+                subagents_enabled: session.subagents_enabled,
                 tokens: session.effective_context_tokens(),
                 reasoning_tokens: session.total_reasoning_tokens,
                 context_window: session.context_window,
