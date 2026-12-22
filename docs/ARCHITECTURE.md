@@ -5,10 +5,10 @@ agent and spawned subagent processes high-level design context about your projec
 
 ## What It Does
 
-When `ARCHITECTURE.md` files exist (at the project root and/or in parent
-directories), their content is appended to the agent's system prompt preamble
-— right after `AGENTS.md` context and before the custom prompt. This means
-every LLM call carries awareness of your project's architecture.
+If these files exist in the project or a parent directory, Zerostack loads
+them with the other repository instructions. In Emacs sessions the daemon
+sends the architecture as versioned context. One-shot commands include it
+in the system prompt.
 
 **All subagents also receive the same architecture context**, so they can
 explore the codebase with an understanding of the overall design.
@@ -56,49 +56,7 @@ Files from all levels are concatenated, with source-path headers indicating
 where each block came from. This lets you define organization-wide conventions
 in the global file while having project-specific architecture in each repo.
 
-At startup, if no `ARCHITECTURE.md` is found anywhere in the directory tree,
-zerostack offers to create one:
-
-```
-No ARCHITECTURE.md found in /home/you/project. Create one? [y/N]
-```
-
-If you answer yes, a template is written to the project root. The template
-includes sections for directory layout, key types/traits, control flow, data
-flow, design decisions, dependencies, and entry points.
-
-When you accept and the template is created, zerostack automatically injects
-a system message instructing the agent to explore the codebase and populate
-the file with a thorough architectural overview.
-
-### Template Contents
-
-The generated template contains:
-
-```markdown
-# Architecture Overview
-
-## Directory Layout
-<!-- Describe the top-level directory structure and responsibilities -->
-
-## Key Types / Traits
-<!-- List the primary data structures, traits, and their relationships -->
-
-## Control Flow
-<!-- How does execution flow through the system? -->
-
-## Data Flow
-<!-- How does data move through the system? -->
-
-## Design Decisions
-<!-- Notable architectural choices and tradeoffs -->
-
-## Dependencies
-<!-- Key external dependencies and their roles -->
-
-## Entry Points
-<!-- How does the application start and accept input? -->
-```
+Zerostack reads existing files. It does not create or overwrite them.
 
 ## Disabling
 
@@ -110,10 +68,10 @@ config file.
 
 | Layer | Behavior |
 |---|---|
-| **System prompt** | Architecture content appended after `AGENTS.md`, before custom prompt |
+| **Model input** | Versioned session context or one-shot system prompt |
 | **Subagents** | Each spawned zerostack process loads the workspace architecture context |
 | **`task` tool** | Child sessions inherit normal context-file loading in their workspace |
-| **TUI status** | Displays `loaded ARCHITECTURE.md` when architecture content exists |
+| **Emacs transcript** | Does not show model-only context messages |
 | **Prompts** | Built-in prompts reference architecture-aware workflows |
 
 ## Writing a Good ARCHITECTURE.md
@@ -133,50 +91,6 @@ reproducing code; focus on structure, relationships, and rationale.
 6. **Dependencies** — key libraries and what they're used for
 7. **Entry Points** — binary entry, API handlers, CLI parsing
 
-### Example
-
-```markdown
-# Architecture Overview
-
-## Directory Layout
-- `src/agent/` — Agent building, prompt construction, tool execution
-- `src/ui/` — TUI event loop, renderer, input handling, slash commands
-- `src/provider/` — LLM provider abstraction (OpenAI, Anthropic, etc.)
-- `src/config/` — Config parsing, validation, resolution
-- `src/extras/` — Optional features gated behind Cargo features
-
-## Key Types
-- `AnyAgent` / `AnyClient` — type-erased agent and LLM client
-- `Session` — conversation state, messages, tokens, compactions
-- `ContextFiles` — loaded AGENTS.md, ARCHITECTURE.md, prompts, themes
-
-## Control Flow
-1. CLI args parsed → config loaded → context files discovered
-2. Agent built with system prompt (agents + architecture + prompt)
-3. TUI event loop: user input → agent runner → streaming events → renderer
-4. Slash commands intercept input starting with `/`
-
-## Data Flow
-- User input → InputEditor → event loop → agent.spawn_runner()
-- Runner streams AgentEvent (Token, Reasoning, ToolCall, ToolResult, Done)
-- Events rendered incrementally via Renderer::write_line()
-
-## Design Decisions
-- Type-erased client/agent via trait objects for provider flexibility
-- Tokio for async I/O; crossterm for TUI
-- mpsc channels for agent events, user events, and permission requests
-
-## Dependencies
-- `rig` / `rig-core` — LLM client abstraction
-- `crossterm` — cross-platform terminal manipulation
-- `tokio` — async runtime
-- `serde` / `toml` — config parsing
-
-## Entry Points
-- `main.rs` — binary entry, CLI parsing, session init
-- `run_interactive()` — TUI main loop
-```
-
 ## Comparison with AGENTS.md
 
 | Aspect | AGENTS.md | ARCHITECTURE.md |
@@ -185,7 +99,7 @@ reproducing code; focus on structure, relationships, and rationale.
 | **Scope** | "How to work in this codebase" | "How this codebase is built" |
 | **Update frequency** | Rare (conventions change slowly) | With significant refactors or new modules |
 | **Typical length** | Short to medium | Medium (200-2000 words) |
-| **Loaded together** | Yes, both concatenated into system prompt preamble | |
+| **Loaded together** | Yes, both supplied as repository context | |
 
 Both files complement each other: `AGENTS.md` tells the agent how to operate;
 `ARCHITECTURE.md` tells it what it's operating on.

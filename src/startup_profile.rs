@@ -18,7 +18,3 @@ pub fn mark(label: &str) {
         let _ = writeln!(file, "{ms:.3}\t{label}");
     }
 }
-
-pub fn exit_after_first_paint() -> bool {
-    std::env::var_os("ZS_EXIT_AFTER_FIRST_PAINT").is_some()
-}

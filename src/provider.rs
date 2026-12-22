@@ -1677,16 +1677,6 @@ impl AnyAgent {
         self.spawn_in_turn(prompt, history, turn)
     }
 
-    pub fn spawn_tui_turn(
-        self,
-        prompt: String,
-        history: Vec<Message>,
-        session: &mut crate::session::Session,
-    ) -> AgentRunner {
-        session.persistent_turn = self.new_turn();
-        self.spawn_in_turn(prompt, history, session.persistent_turn.clone())
-    }
-
     pub fn spawn_in_turn(
         self,
         prompt: String,
@@ -2511,7 +2501,7 @@ impl TestAgent {
     }
 }
 
-/// Builds the isolated, tool-less `/btw` agent for the active provider.
+/// Builds the isolated, read-only `btw` agent for the active provider.
 #[allow(clippy::too_many_arguments)]
 pub fn build_btw_agent(
     model: AnyModel,

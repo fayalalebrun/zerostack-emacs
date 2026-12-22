@@ -111,17 +111,3 @@ fn fast_mode_controls_can_disable_legacy_extra_body_settings() {
     assert!(!session.fast_mode_requested(&cfg));
     assert_eq!(session.service_tier, Some(ServiceTier::Standard));
 }
-
-#[test]
-fn fast_mode_command_is_available_in_the_tui_picker() {
-    let mut picker = crate::ui::pickers::list::ListPicker::with_static_commands();
-    picker.activate();
-    assert_eq!(
-        picker
-            .matches
-            .iter()
-            .filter(|command| command.as_str() == "/fast")
-            .count(),
-        1
-    );
-}

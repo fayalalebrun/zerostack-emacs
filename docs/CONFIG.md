@@ -30,16 +30,9 @@ Legacy prompt settings and chain configuration are ignored when reading old
 config files and are omitted when saving. Existing user prompt files are left
 on disk but are no longer loaded or regenerated.
 
-Themes are loaded from multiple sources, with later sources overriding earlier
-ones for same-named files (priority low to high):
-1. Embedded at compile time
-2. `~/.local/share/zerostack/themes/` (global, user-level)
-3. `themes/` (project-local, relative to CWD)
-
-If `ZS_CONFIG_DIR` is set, it overrides the data directory for the config file
-location only (themes still use `ZS_DATA_DIR` / the default data
-dir). Set `ZS_CONFIG_DIR` when you want the config in a separate path from the
-data files.
+`ZS_CONFIG_DIR` overrides the configuration directory. Emacs faces control
+client appearance. The old Rust color, theme and status bar settings no longer
+apply. Worktrees no longer merge on exit.
 
 ## SSH hosts for the Emacs board
 
@@ -68,8 +61,9 @@ login must use the same session data and runtime directories as the daemons
 that you want to attach to (`ZS_DATA_DIR`, `ZS_RUNTIME_DIR`, or XDG defaults).
 
 The remote Linux host needs `sh`, `mktemp`, `sha256sum` and permission to
-run executables in the home directory. To launch sessions, it also needs
-`systemd-run` and an active systemd user manager.
+run executables in the home directory. With an active systemd user manager, the
+launcher uses `systemd-run`. Otherwise, it starts a separate process group.
+Host policy can stop these processes at logout.
 
 On x86-64 and ARM64 Linux, the repository's Nix development shell builds a
 static musl executable by default. If both machines use the same CPU
@@ -84,8 +78,7 @@ A project can override the global config with `.zerostack/config.toml` in the
 working directory. The file is optional. At startup it merges over the global
 config: keys it sets win, tables such as `quick_models` and `mcp_servers` merge
 per key, and keys it leaves out keep the global value. Every mode reads it, so
-`-p`, `--loop`, and Emacs session daemons apply the same override as the
-terminal UI.
+`-p`, `--loop`, and terminal and graphical Emacs sessions use the same rules.
 
 The override is trusted like the global config, so it can change the security
 mode or the permission rules. zerostack prints a note on stderr when it applies
@@ -144,7 +137,6 @@ Example (JSON):
   "deny_repeated_reads": false,
   "default_permission_mode": "standard",
   "permission-modes": ["guarded", "standard", "yolo"],
-  "show_tool_details": 3,
   "sandbox": false,
   "quick_models": {
     "fast": {
@@ -207,7 +199,6 @@ mid_turn_compact_threshold = 0.80
 edit_system = "hashedit"
 default_permission_mode = "standard"
 permission-modes = ["guarded", "standard", "yolo"]
-show_tool_details = 3
 
 [quick_models.fast]
 provider = "openai"
@@ -257,11 +248,8 @@ Accepted top-level keys:
 | `keep_recent_tokens`      | integer | Approximate recent-token budget kept verbatim during compaction. Default: `10000`.                                                                                          |
 | `max_text_file_size`      | integer | Maximum new-file content or supplied edit text in bytes. Text reads use bounded streaming windows instead of a file-size cap. Default: `1048576` (1 MB).                                                                               |
 | `deny_repeated_reads`     | boolean | Legacy name: show a short warning for a repeated, unchanged text window. Reads always remain permitted. Tracks successful reads by canonical path and file CRC. Default: `true`.                     |
-| `show_cost_always`        | boolean | Show the session cost in the status bar even when it is `$0.0000` (for example when the model has no per-token pricing configured). Default: `false`, which hides the cost until it is above zero. |
 | `compact_enabled`         | boolean | Master switch for all automatic conversation compaction (both between-turn and mid-turn). Default: `true`. When `false`, nothing is ever compacted automatically.            |
 | `mid_turn_compact_threshold` | number | Mid-turn compaction threshold as a fraction of the context window. Defaults to `0.80`. Honored only when `compact_enabled` is `true`. See Mid-turn compaction below. |
-| `always_show_welcome`     | boolean | Always show the welcome banner on startup, bypassing the one-shot marker file. Default: `false`.                                                                               |
-| `auto-update-themes`      | boolean | When `true`, always regenerate themes on version change without asking. When `false`, never regenerate. When unset, asks interactively.                                         |
 | `edit_system`             | string  | Edit system: `"hashedit"` (default and only mode). Legacy `"similarity"` settings select hashedit.                     |
 | `custom_providers`        | object  | Map of provider aliases to `{ "provider_type", "base_url", "api_key_env", "api_style", "headers", "danger_accept_invalid_certs", "timeout_secs" }`. `provider_type` must resolve to a built-in provider type; `api_key_env` is optional. For OpenAI providers, `api_style` selects `"responses"` or `"completions"`, `headers` sets custom HTTP headers (values support `${ENV_VAR}` expansion), and `timeout_secs` overrides the HTTP timeout. `danger_accept_invalid_certs` disables TLS verification. See the OpenAI API styles section below. |
 | `permission`              | object  | Permission rules using glob patterns; see the permission config notes below.                                |
@@ -275,13 +263,9 @@ Accepted top-level keys:
 | `permission-modes`        | array   | List of mode names that apply config-based rules. Default: `["guarded", "standard", "yolo"]`. Modes excluded from this list skip config rule matching entirely.             |
 | `sandbox`                 | boolean | Run bash commands in the bubblewrap sandbox. Default: `false`.                                                                                                              |
 | `default_permission_mode` | string  | Permission mode when no mode boolean/CLI flag is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`.                                          |
-| `show_tool_details`       | boolean or integer | Show tool-result previews in the TUI. `false` hides output, `true` shows all lines, an integer limits to that many lines (e.g. `3`). Default: `3`. |
-| `show_reasoning`          | boolean | Show streamed reasoning text in the TUI. Can still be toggled at runtime with `Ctrl+R` or `/reasoning`. Default: `false`. |
-| `statusline`              | table   | Configurable status bar (up to 3 lines of colored segments). When absent, a built-in default layout is used. See Status bar below. |
-| `chat_left_margin`        | integer | Left padding (columns) for the chat area only; input and status rows are unaffected. Default: `0`. |
 | `editor`                  | string  | Editor command for `Ctrl+G` (default: `$EDITOR` env var, then `editor`, then `nano`).                                                                                        |
 | `api_keys`                | object  | Map of provider names to API keys (e.g. `"openai": "sk-..."`). Used as fallback when the corresponding env var is not set.                                                   |
-| `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "input_token_cost"?, "output_token_cost"?, "temperature"?, "extra_body"? }`. Can be switched with `/models <name>` or `--quick-model=<name>`. See Provider-specific request body parameters below for `extra_body`. |
+| `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "input_token_cost"?, "output_token_cost"?, "temperature"?, "extra_body"? }`. Use `--quick-model=<name>` at startup. See Provider-specific request body parameters below for `extra_body`. |
 | `subagent_models`         | array of strings | Permitted model IDs or quick-model aliases exposed as `task.model` options. The first is the default. Unknown selections are rejected. |
 | `subagent_provider`       | string | Provider used for raw IDs in `subagent_models`; quick-model aliases use their own provider. |
 | `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. When omitted, recommended MCPs are auto-configured (see below).                                                   |
@@ -289,10 +273,6 @@ Accepted top-level keys:
 | `enable-context7-mcp`     | boolean | Auto-configure the Context7 MCP server. Default: `false`.                                                                                                              |
 | `enable-grepapp-mcp`      | boolean | Auto-configure the Grep.app MCP server. Default: `false`.                                                                                                              |
 | `allow_all_mcp_calls`     | boolean | When `true`, permission checks are skipped for all MCP tool calls. Default: `false`.                                                                                   |
-| `acp_servers`             | object  | ACP server config map when compiled with the `acp` feature. See the ACP section below.                                                                                       |
-| `acp_host`                | string  | TCP bind host for ACP server mode (equivalent to `--acp-host`).                                                                                                              |
-| `acp_port`                | integer | TCP bind port for ACP server mode (equivalent to `--acp-port`, default: 7243).                                                                                               |
-| `colors`                  | object  | Background color overrides for the TUI. See the colors section below.                                                                                                       |
 
 RTK bash wrapping is controlled by the `rtk` Cargo feature, not by runtime
 configuration. Builds compiled with `--features rtk` execute every bash tool
@@ -303,7 +283,7 @@ boolean so the agent can bypass RTK for commands that need raw output.
 
 ## Mid-turn compaction
 
-Auto-compaction protects long tool-call sequences in both the TUI and Emacs.
+Auto-compaction protects long tool-call sequences in Emacs.
 After each provider call, zerostack compares the provider-reported input tokens
 with `context_window`. When the ratio exceeds `mid_turn_compact_threshold`, it
 stops the current run, saves its progress, compacts the history, and resumes the
@@ -322,8 +302,7 @@ zerostack reports the error instead of retrying without limit. Compaction
 failures do not discard the saved conversation.
 
 - **Master switch.** `compact_enabled = false` disables automatic compaction,
-  including context-limit recovery. `--no-session` also disables it. The TUI
-  `/loop` mode uses its own loop controls and does not use these checks.
+  including context-limit recovery. `--no-session` also disables it.
 - **Range.** Set a fraction in `(0.0, 1.0]`. An invalid explicit value disables
   the pressure check. Context-limit recovery still applies when automatic
   compaction is enabled.
@@ -442,7 +421,7 @@ a routing strategy:
 shallow-merged (top-level keys win on collision) and works for **every**
 provider — OpenAI, Anthropic, Gemini, Ollama, OpenRouter, and any custom
 provider — not just OpenRouter. The same value is applied to the main agent and
-the isolated `/btw` agent so they behave identically.
+the isolated `btw` agent so they behave identically.
 
 It can be set at two levels, resolved most-specific first:
 
@@ -509,15 +488,10 @@ otherwise overrides the config setting. Interactive changes then override the
 startup setting. The preference is saved with the session unless `--no-session`
 is set. Old sessions without a preference use the config setting.
 
-Use `/fast on`, `/fast off`, or `/fast status` in the TUI or Emacs. `/fast` without
-an argument toggles the setting. Changes require an idle session. Fast mode
-controls require the `openai-codex` or `codex` subscription provider. The saved
-preference survives model/provider switches but does not affect other providers.
-Model and account eligibility are enforced by the backend; an unsupported request
-can fail rather than silently changing to another model or reasoning effort.
+Select `fast` in the Emacs command menu to switch processing tiers while idle.
 
-The default TUI status bar and Emacs prompt show `fast (requested)` when enabled.
-Custom TUI layouts can add `{ item = "fast" }`. Emacs also offers
+The Emacs prompt show `fast (requested)` when enabled.
+Emacs also offers
 `M-x zerostack-fast-mode` and `C-c /` → `fast` (Hydra key `f`). These indicators
 report the requested mode, not a tier confirmed by the backend. Cost estimates do
 not apply a Fast mode billing multiplier.
@@ -528,160 +502,11 @@ existing `extra_body` behavior remains unchanged. There is no per-quick-model
 typed tier setting.
 
 Fast mode applies to main-agent turns, including print and loop turns.
-This typed setting does not affect compaction, explore agents, or `/btw`.
+This typed setting does not affect compaction, explore agents, or `btw`.
 Process-isolated task subagents explicitly use standard processing, even when the parent or global
 config selects Fast mode. This avoids an implicit increase in their credit use.
 
-## Status bar
-
-The status bar at the bottom is configurable through `[statusline]`: up to 3
-lines, each an ordered list of segments. When `[statusline]` is absent, a
-built-in single-line layout is used.
-
-```toml
-# Line 1
-[[statusline.lines]]
-segments = [
-  { item = "cwd", color = "blue" },
-  { item = "separator", text = " " },
-  { item = "git_branch", color = "magenta" },
-  { item = "git_changes", color = "yellow" },
-  { item = "flex_separator" },          # fills the row, pushing the rest right
-  { item = "context_used", color = "green" },
-  { item = "separator", text = "/" },
-  { item = "context_max", color = "green" },
-  { item = "separator", text = " " },
-  { item = "context_percentage", color = "green" },
-]
-
-# Line 2 (optional)
-[[statusline.lines]]
-segments = [
-  { item = "session_name" },
-  { item = "separator", text = "  " },
-  { item = "session_id", color = "dark_grey" },
-  { item = "flex_separator" },
-  { item = "tokens_input", color = "cyan" },
-  { item = "separator", text = " " },
-  { item = "tokens_output", color = "cyan" },
-  { item = "separator", text = " " },
-  { item = "tokens_reasoning", color = "dark_magenta" },
-  { item = "separator", text = " " },
-  { item = "cost", color = "green" },
-]
-
-# Line 3 (optional)
-[[statusline.lines]]
-segments = [{ item = "prompt", color = "white", bg = "#202020" }]
-```
-
-Each segment has:
-
-| Field   | Description |
-| ------- | ----------- |
-| `item`  | The element to show (required). See the list below. |
-| `color` | Foreground color: a name (`red`, `dark_cyan`, `light_blue`, ...) or `#rrggbb`. Optional. |
-| `bg`    | Background color, same format. Optional. |
-| `text`  | Literal text for the `separator` item. Optional (defaults to a space). |
-| `left`  | Powerline cap glyph drawn before the item. A name (see below) or any literal string. Optional. |
-| `right` | Powerline cap glyph drawn after the item. Optional. |
-| `icon`  | Glyph shown before the value. `true` uses the item's built-in icon; a string sets a custom one (a named icon or a literal glyph). Optional. Needs a Nerd Font. |
-| `always` | Force a numeric item (`tokens_input`, `tokens_output`, `tokens_reasoning`, `cost`) to show even when its value is `0` (normally hidden until non-zero). Optional. |
-
-Items with a built-in icon (used by `icon = true`): `git_branch`, `git_changes`,
-`git_status`, `cwd`, `model`, `cost`, `context_used`/`context_max`/
-`context_percentage`, `session_name`/`session_id`, `prompt`, `mode`, `loop`,
-`btw`, `compaction`. Named custom icons for `icon = "<name>"`: `branch`,
-`folder`, `chip`, `dollar`, `database`, `hash`, `terminal`, `lock`, `pencil`,
-`sync`. Any other value is used literally, so a raw codepoint works too.
-
-```toml
-[[statusline.lines]]
-segments = [
-  { item = "git_branch", color = "magenta", icon = true },
-  { item = "cwd", color = "light_blue", icon = "folder" },
-]
-```
-
-`left`/`right` caps are drawn in the segment's `bg` color (falling back to its
-`color`) over the status-bar background, so they read as the segment's edge.
-They render only when the item is shown, and need a Nerd Font / Powerline font.
-Named caps: `pl_right` (), `pl_left` (), `pl_right_thin` (),
-`pl_left_thin` (), `pl_round_right` (), `pl_round_left` (),
-`pl_flame_right`, `pl_flame_left`. Any other value is used as-is, so a raw
-codepoint like `""` also works. Example:
-
-```toml
-[[statusline.lines]]
-segments = [
-  { item = "model", color = "white", bg = "#3b4252", left = "pl_round_left", right = "pl_round_right" },
-]
-```
-
-Available items:
-
-| Item                  | Shows |
-| --------------------- | ----- |
-| `session_name`        | The session name (hidden when empty). |
-| `session_id`          | The first 8 characters of the session id. |
-| `cwd`                 | The working directory name (folder only). |
-| `cwd_full`            | The full working directory path, with `$HOME` shortened to `~`. |
-| `worktree`            | Linked git worktree name (hidden when not in a linked worktree). |
-| `git_branch`          | Current git branch (or short commit on detached HEAD). |
-| `git_changes`         | Working-tree changes: `+staged ~modified -deleted ?untracked` (non-zero parts only; hidden when clean). |
-| `git_status`          | Upstream sync and dirty marker: `↑ahead ↓behind *`, or `✓` when clean and in sync. |
-| `model`               | The active model id. |
-| `model_short`         | The model id without its provider prefix (e.g. `deepseek-v4-pro`). |
-| `provider`            | The active provider name. |
-| `tokens_input`        | Total input tokens this session. |
-| `tokens_output`       | Total output tokens this session. |
-| `tokens_reasoning`    | Total provider-reported reasoning tokens this session (`thinking:<n>`). |
-| `context_used`        | Current context size in tokens. |
-| `context_max`         | The model's context window. |
-| `context_percentage`  | Context used as a percentage of the max. |
-| `cost`                | Session cost (hidden at `$0.0000` unless `show_cost_always` is set). |
-| `mode`                | Security mode when not `standard` (`mode:<name>`). |
-| `loop`                | Active loop label. |
-| `compaction`          | Number of compactions (`cmp:<n>`). |
-| `btw`                 | `/btw` side-question token/cost usage. |
-| `reasoning`           | Shows `reasoning` when reasoning is enabled (hidden when off). |
-| `fast` | Shows `fast (requested)` when the session selects Codex Fast mode. Hidden for standard mode and other providers. |
-| `message_count`       | Number of messages in the session. |
-| `session_age`         | Time since the session was created (e.g. `5m`, `2h10m`). |
-| `session_updated`     | Time since the last message (same format). |
-| `clock`               | Current local time (`HH:MM`). |
-| `host`                | Machine hostname. |
-| `user`                | Current username. |
-| `separator`           | Literal text from `text` (default a space). Trimmed around hidden items. |
-| `flex_separator`      | Expands to fill the remaining width; several split the space evenly. |
-
-The `git_changes` and `git_status` items run `git status` once a second (only
-when one of them is used). All other items are read from the session.
-
-## Colors
-
-The `colors` object accepts three optional string fields, each of which can be a
-named color or hex color (e.g. `"#1e1e2e"`). Named colors are case-insensitive.
-Accepted values:
-
-- `chat_background` — background color for the main conversation buffer.
-- `input_background` — background color for the text input area.
-- `status_background` — background color for the status bar (lowest line).
-
-Supported named colors: `reset`, `black`, `red`, `green`, `yellow`, `blue`,
-`magenta`, `cyan`, `white`, `grey`, `dark_grey`, `dark_red`, `dark_green`,
-`dark_yellow`, `dark_blue`, `dark_magenta`, `dark_cyan`.
-
-Example:
-```json
-{
-  "colors": {
-    "chat_background": "#1e1e2e",
-    "input_background": "#181825",
-    "status_background": "#11111b"
-  }
-}
-```
+## Permissions
 
 Permission actions are lowercase strings: `allow`, `ask`, or `deny`. Each tool
 rule can be a single action or an object mapping patterns to actions. Supported
@@ -871,15 +696,12 @@ OAuth fields (all optional):
 | `client_id`     | dynamic registration           | Pre-registered client id. When omitted, the client registers on the fly. |
 | `redirect_port` | `8970`                         | Loopback port for the redirect URI `http://127.0.0.1:<port>/callback`.   |
 
-The first time you connect, run `/mcp login <server>` inside the TUI. zerostack
-prints an authorization URL and copies it to your clipboard; open it in a
-browser, approve access, and the redirect is caught on the loopback port. The
-browser wait runs in the background, so the TUI stays responsive (you can keep
-working or select the URL with the mouse to copy it). The token is saved to
+Select `mcp-login` from the command menu, enter the server name and open
+the authorization URL in a browser on the daemon host. The token is saved to
 `<data_dir>/mcp-oauth/<server>.json` (mode 0600 on unix), and the server
 reconnects automatically once authorization completes. Later sessions reuse the
 stored refresh token and reconnect without a browser. Use
-`/mcp logout <server>` to remove a stored token. A server with OAuth enabled but
+`mcp-logout` to remove a stored token. A server with OAuth enabled but
 no stored token fails to connect until you log in. OAuth callbacks preserve the
 RFC 9207 `iss` parameter for issuer validation, including servers such as Linear
 that require it.
@@ -911,34 +733,6 @@ that Unix domain socket. The message set, ordering guarantees, and listener
 rules are in [STATUS_SIGNALS.md](STATUS_SIGNALS.md). There is no config-file key
 for this: the socket path is per process, and the flag is the only way to set
 it.
-
-## ACP (Agent Communication Protocol) configuration
-
-When compiled with the `acp` feature, zerostack can act as an ACP agent server.
-The following config keys are available:
-
-| Key           | Type    | Description                                            |
-| ------------- | ------- | ------------------------------------------------------ |
-| `acp_servers` | object  | Named ACP server configurations (see below)            |
-| `acp_host`    | string  | TCP bind host for ACP server (default: stdio mode)     |
-| `acp_port`    | integer | TCP bind port for ACP server (default: 7243)           |
-
-ACP server configs (in `acp_servers`) support two transport types:
-
-```json
-{
-  "acp_servers": {
-    "tcp-server": {
-      "host": "127.0.0.1",
-      "port": 7243,
-      "api_key": "optional-key"
-    }
-  }
-}
-```
-
-When `--acp` is passed without `--acp-host`, zerostack runs in stdio mode
-(the editor spawns it as a subprocess). With `--acp-host`, it listens on TCP.
 
 ## TOML configuration
 
@@ -1086,75 +880,7 @@ Shell commands, formatters, and external editors do not acquire the tool lock.
 An external write can still race the final check and replacement. There are no
 multi-file transaction or power-loss durability guarantees.
 
-`--edit-system hashedit`, `/editsys`, and `/editsys hashedit` remain available.
-
-## Advisor
-
-The advisor tool lets the agent consult a stronger reviewer model (or the
-user, in human-handoff mode) for strategic guidance before making important
-decisions. This follows the [advisor strategy](https://claude.com/blog/the-advisor-strategy):
-a cheaper "executor" model drives the task and escalates to a more capable
-model only when needed.
-
-### TOML
-
-```toml
-[advisor]
-enabled = true
-model = "deepseek/deepseek-v4-pro"
-# provider = "openrouter"         # defaults to main provider
-# max_uses = 3                    # max advisor calls per request (nil = unlimited)
-# human_handoff = false           # route advisor calls to the user instead
-# advisor_kilobytes_limit = 256   # max KB of conversation context (split half head / half tail)
-```
-
-### JSON
-
-```json
-{
-  "advisor": {
-    "enabled": true,
-    "model": "deepseek/deepseek-v4-pro",
-    "max_uses": 3,
-    "human_handoff": false,
-    "advisor_kilobytes_limit": 256
-  }
-}
-```
-
-### CLI flags
-
-| Flag | Description |
-|------|-------------|
-| `--advisor` | Enable the advisor tool |
-| `--advisor-model <name>` | Advisor model name |
-| `--advisor-provider <name>` | Provider for the advisor model |
-| `--advisor-max-uses <n>` | Max advisor calls per request |
-| `--advisor-human-handoff` | Route advisor calls to the user |
-| `--advisor-kilobytes-limit <n>` | Max KB of conversation context sent to advisor (default: 256) |
-
-### Human handoff mode
-
-When `human_handoff = true`, the agent's advisor calls are redirected to the
-user instead of a second model. The agent pauses, shows its question, and the
-user types a response. This is useful for:
-
-- Reviewing the agent's approach before it writes code
-- Stepping in when the agent is stuck or uncertain
-- Teaching the agent your preferences interactively
-
-### Runtime control
-
-The `/advisor` slash command provides runtime control:
-
-```
-/advisor                    Show current advisor status
-/advisor on|off             Enable or disable the advisor
-/advisor handoff [on|off]   Toggle human handoff mode
-/advisor model <name>       Change the advisor model
-/advisor max-uses <n>       Set max advisor calls per request (0 = unlimited)
-/advisor context-limit <n>  Set max kilobytes of conversation context
-```
+Use `--edit-system hashedit` to select this system explicitly.
 
 ## Persistent mode
 

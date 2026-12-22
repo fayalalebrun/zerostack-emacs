@@ -138,7 +138,7 @@ pub struct PrintRunResult {
     pub provider_calls: Vec<ProviderCall>,
 }
 
-/// Handle to an in-flight `/btw` side-question task. The `abort_handle` lets the
+/// Handle to an in-flight `btw` side-question task. The `abort_handle` lets the
 /// UI cancel the side question (e.g. on Ctrl-C) without touching the main agent.
 pub struct BtwRunner {
     pub abort_handle: tokio::task::AbortHandle,
@@ -839,7 +839,7 @@ async fn continue_prompt_injector(
         .stream()
 }
 
-/// Builds the forked context for a `/btw` side question: the committed
+/// Builds the forked context for a `btw` side question: the committed
 /// conversation history, plus — when the main agent is mid-task — a synthesized
 /// note describing the in-flight turn so the side question can see what the
 /// agent is doing right now. The returned messages are a by-value snapshot; the

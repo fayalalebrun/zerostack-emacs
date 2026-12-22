@@ -5,7 +5,7 @@
 # zerostack
 Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/latest/usage) and [opencode](https://opencode.ai/).
 
-*blogposts:* [what we built in 2 weeks](https://rocketup.pages.dev/posts/what_we_built_in_2_weeks/) [memory design](https://rocketup.pages.dev/posts/how-zerostack-memory-works/) [subagents design](https://rocketup.pages.dev/posts/how-zerostack-subagents-work/) [xavier's memory analysis](https://xavierforge.dev/en/posts/zerostack-memory-design/)
+*blogposts:* [what we built in 2 weeks](https://rocketup.pages.dev/posts/what_we_built_in_2_weeks/) [subagents design](https://rocketup.pages.dev/posts/how-zerostack-subagents-work/)
 
 <a href="https://www.producthunt.com/products/zerostack-coding-agent/reviews/new?utm_source=badge-product_review&utm_medium=badge&utm_source=badge-zerostack&#0045;coding&#0045;agent" target="_blank"><img src="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1236867&theme=light" alt="Zerostack&#0032;Coding&#0032;Agent - A&#0032;minimal&#0032;coding&#0032;agent&#0044;&#0032;with&#0032;a&#0032;bundle&#0032;of&#0032;innovative&#0032;features | Product Hunt" style="width: 250px; height: 54px;" width="250" height="54" /></a>
 
@@ -15,34 +15,25 @@ Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/lates
 
 - **Multi-provider**: OpenRouter, OpenAI, Anthropic, Gemini, Ollama, plus custom providers
 - **Standard tools**: all of the standard tools exposed to coding agents, as described by the opencode documentation.
-- **Permission system**: five configurable modes with per-tool patterns, session allowlists, and configurable mode-to-rule application policies
+- **Permission system**: configurable modes with per-tool patterns, session allowlists, and configurable mode-to-rule application policies
 - **Session management**: save/load/resume sessions, auto-compaction to stay within context windows
-- **Terminal UI**: crossterm-based, markdown rendering, mouse selection/copy, scrollback, reasoning visibility toggle
+- **Terminal and graphical Emacs**: one client for both displays. The terminal launcher includes the matching Lisp code.
 - **Native Emacs client/protocol**: ERC-style Emacs client, project/worktree/session board, per-session Unix sockets, rendered markdown S-expression events, ephemeral artifacts, and Rust-rendered inline LaTeX SVGs
 - **MCP support**: connect MCP servers for extended tooling (exposed as an optional compile-time feature)
 - **Integrated Exa search**: allows for WebFetch and WebSearch tools
 - **Integrated Ralph Wiggum loops**: looping capabilities for long-horizon tasks
-- **Integrated Git Worktrees integration**: Use `/worktree` to move the agent from one worktree to another.
-- **ACP support** (gated): Agent Communication Protocol server — lets editors (Zed, etc.) connect to zerostack as an ACP agent
-- **Persistent memory** (gated): plain-Markdown memory across sessions: a global MEMORY.md plus per-project daily logs, scratchpad, and notes, injected into the system prompt each session
+- **Git worktrees**: create isolated workspaces from the board or `--worktree NAME`.
 - **Subagents**: Parallel and fast, used for exploring the codebase
 - **ARCHITECTURE.md**: Our own companion file for AGENTS.md, it allows to offer a shared core knowledge for all agents working on the same codebase
-- **Named sessions**: `--name` and `/rename` label a session; listings and the Emacs board show the label, and `--session` accepts it
+- **Named sessions**: `--name` and `M-x zerostack-rename` label a session; listings and the Emacs board show the label, and `--session` accepts it
 - **Project-local config**: `.zerostack/config.toml` overrides global settings per repository; unknown keys warn at startup
-- **Status signals**: run-state events (`start`, `stop`, `git-conflict`, permission waits) over a Unix socket ([docs/STATUS_SIGNALS.md](docs/STATUS_SIGNALS.md))
-
-**NOTE**: Windows support is not tested is any way, but feel free to try and open an issue if you encounter any bugs!
-
-## Performance
-
-_zerostack_ is one of the smallest and most performant coding agents on the market.
-
-- Lines of code: ~17k LoC
-- Binary size: 26MB
-- RAM footprint: ~16MB on average, with peaks at ~24MB (vs ~300MB with peaks at ~700MB for opencode or other JS-based coding agents)
-- CPU usage: 0.0% on idle, ~1.5% when using tools (measured on an Intel i5 7th gen, vs ~2% on idle and ~20% when working for opencode)
+- **Status signals**: run-state events (`start`, `stop`, permission waits) over a Unix socket ([docs/STATUS_SIGNALS.md](docs/STATUS_SIGNALS.md))
 
 ## Installation
+
+For interactive sessions, install Emacs on `PATH` on a Unix system. A terminal-only
+Emacs build works. The standalone client needs no init file or third-party packages.
+Headless commands do not start Emacs.
 
 ### Homebrew (recommended)
 
@@ -113,15 +104,14 @@ its usual target. An explicit `--target` overrides the shell default.
 
 ### Cargo
 
+The default build includes all Zerostack features. To select a subset, use
+`--no-default-features` with `--features`.
+
 ```bash
-# Default: loop, git-worktree, mcp, subagents, archmd
 cargo install zerostack
 
-# With all features
-cargo install zerostack --all-features
-
-# With specific features
-cargo install zerostack --features acp,memory,multithread,rtk
+# Example subset with loops, MCP, subagents, and ARCHITECTURE.md support
+cargo install zerostack --no-default-features --features loop,mcp,subagents,archmd
 ```
 
 The `rtk` feature wraps all bash tool commands through `rtk bash -lc <command>`
@@ -160,10 +150,13 @@ There is also support for zerobox as an alternative sandbox backend.
 # Set your API key (OpenRouter is default)
 export OPENROUTER_API_KEY="[api_key]"
 
-# Interactive session
+# Terminal Emacs, using the current directory
 zerostack
 
-# Monochrome TUI
+# Start with a prompt
+zerostack "Explain this project"
+
+# Monochrome terminal
 zerostack --no-color
 
 # One-shot mode
@@ -193,7 +186,15 @@ TeX/dvisvgm.
 
 ## Native Emacs Client
 
-The checkout includes an ERC-style Emacs client in `emacs/zerostack.el`.
+Running `zerostack` starts `emacs -Q -nw` with the client embedded in the binary.
+Use `RET` to send, `M-RET` for a newline, `C-c /` for commands and `C-c z` for
+the project board. `C-c C-c` aborts work. `C-x C-c` exits the standalone Emacs
+and **detaches**: it does not stop the daemon or merge a worktree. Return with
+`zerostack -c` or `zerostack --session NAME`. To stop a daemon, use `s` on the board.
+Graphical clients with WebKit can also display interactive HTML.
+
+To use your own Emacs instead, load the same client from the checkout:
+
 
 ```elisp
 (add-to-list 'load-path "/path/to/zerostack/emacs")
@@ -202,10 +203,9 @@ The checkout includes an ERC-style Emacs client in `emacs/zerostack.el`.
 
 Use `M-x zerostack` to start and connect to `zerostack --emacs`, or
 `M-x zerostack-connect` to attach to an existing Unix socket. Normal input sends
-prompts. The small Hydra command menu on `C-c C-m` or `C-c /` contains only the
-actions that need an explicit client UI: skills, attaching files/clipboard
-content, provider/model switching, compaction, loop control, render width, and
-latest artifact. Permission requests render as inline buttons below the input
+prompts. The command menu on `C-c C-m` or `C-c /` uses standard completion without
+Hydra. With Hydra installed, use `/` in the menu to see the full list.
+Permission requests render as inline buttons below the input
 prompt. Chat buffers are named from the session title and worktree directory, and
 the client reuses the existing chat buffer when the same session is opened again
 from the board, socket, or `--session` startup path. The chat transcript only contains server-rendered conversation lines; routine
@@ -305,7 +305,7 @@ in `auth.json` under the zerostack config directory. `zerostack auth login codex
 stored, and `zerostack auth logout codex` removes it.
 
 Run subscription-backed requests with `--provider openai-codex`. Codex requests
-read and refresh `auth.json` at request time, so a long-lived Emacs/TUI session
+read and refresh `auth.json` at request time, so a long-lived Emacs session
 can pick up a relogin performed by a separate `zerostack auth login codex`
 invocation on the next provider request.
 
@@ -333,19 +333,20 @@ instructions for project policy, and `SUFFIX.md` for personal instructions.
 Security modes remain separately configurable.
 
 The agent automatically loads `AGENTS.md` or `CLAUDE.md` from the
-project root or any ancestor directory, injecting their contents into the
-system prompt. When enabled (feature `archmd`), `ARCHITECTURE.md` is also loaded
+project root or any ancestor directory. It includes the files as versioned
+session context or in the one-shot system prompt. When enabled (feature `archmd`), `ARCHITECTURE.md` is also loaded
 the same way, providing high-level design context to speed up exploration.
 Use `-n` / `--no-context-files` to disable all context file loading.
 
 ## Permission system
 
-zerostack has five permission modes:
+Select a permission mode with a startup flag or `mode` in the command menu:
 
 | Mode | CLI flag | Behavior |
 |------|----------|----------|
 | **restrictive** | `-R` / `--restrictive` | Ask for every operation. Config rules are ignored by default (can be enabled via `permission-modes`). |
 | **readonly** | `--read-only` | Allow read/grep/find_files/list_dir. Deny writes, edits, bash, and everything else. Config rules ignored by default. |
+| **planwrite** | `mode` menu | Allow reads and changes to plan files. Deny other writes by default. |
 | **guarded** | `--guarded` | Allow read tools. Ask for writes, edits, bash, and everything else. Config rules apply. |
 | **standard** | (default) | Allow path tools (read/write/edit/list_dir) within CWD and subdirectories. Safe bash commands (ls, cat, git log, cargo check) auto-allowed. Ask for external paths and unrecognized commands. Config rules apply and override mode defaults. |
 | **yolo** | `--yolo` | Allow everything, but prompt for destructive bash commands (rm, dd, mkfs, etc.). Config rules apply. |
@@ -365,107 +366,26 @@ session, so you don't have to repeatedly confirm the same operation.
 warning prompt (or denial depending on your config), preventing runaway agents
 from spamming destructive operations.
 
-## Slash commands
+## Session commands
 
-This is a list of the most important slash commands:
+Use `C-c /` or `M-x zerostack-…`. The prompt accepts text literally, even if it
+starts with `/` or `!`. Select `shell` to run a command and record the result.
+`M-p` recalls an earlier prompt. `@` followed by a path and `TAB` completes a
+file name. Select **attach** to send file contents.
 
-- `/model` — Switch model
-- `/thinking` — Set thinking level
-- `/clear` — Clear conversation
-- `/session` — List/save/load sessions
-- `/loop` — Schedule recurring prompts
-- `/mode` — Set the permission system's mode
-- `/queue` — Manage input queued while the agent is busy
-- `/btw` — Ask a quick side question in parallel without interrupting the agent
+While the agent is busy, `RET` queues an ordinary follow-up in the daemon.
+`C-c C-q` lists the queue, pops the last item into the draft, or clears it.
+`C-c C-b` asks a read-only side question. Its answer and token usage appear
+in a separate buffer, outside the main conversation. See [Commands](docs/COMMANDS.md).
 
-To see all of the commands, use `/help`.
+Saved sessions live under `$XDG_DATA_HOME/zerostack/sessions/`. `-r` lists
+sessions. `-c` opens the latest, and `--session` accepts an ID prefix or name.
+The launcher uses a systemd user service when available and a separate process
+group otherwise. Without a service manager, logging out can still stop processes.
 
-## Input queue
+## Loops
 
-You can keep typing while the agent is running. Plain text is not sent right
-away and never starts a second concurrent run; it is queued and replayed as the
-next prompt once the current run finishes. Each queued line is shown as
-`queued: <text>`.
-
-Manage the queue with `/queue`, which works even while a run is active:
-
-- `/queue ls` lists the pending inputs (bare `/queue` does the same)
-- `/queue clear` empties the queue
-- `/queue pop` removes the last queued input, to undo a mis-typed line
-
-Selecting `/queue` in the command picker opens a second-level menu with these
-three subcommands, so you do not need to remember them.
-
-Commands (input starting with `/` or `!`) are not queued while a run is
-active: wait for it to finish, or press Ctrl-C. Ctrl-C cancels the running agent
-for real, including any child processes it spawned, and clears the queue.
-
-## Side questions (`/btw`)
-
-`/btw <message>` asks a quick "by the way" question in parallel with the main
-agent, without interrupting it. Like `/queue`, it works even while the agent is
-busy. It forks the current context (including a trace of the agent's in-flight
-turn, when one is running) and answers using four read-only tools (`read`,
-`grep`, `find_files`, `list_dir`); it cannot write files or run commands. It then
-prints the reply inline.
-Nothing is written to conversation history, and its token usage is tracked
-separately in the status bar as `btw:…`. Press Ctrl-C to cancel an in-flight
-`/btw` without disturbing the main agent.
-
-You can point a question at a specific file with `@`: pick `/btw` from the
-command menu, then type `@` to open the file picker (for example `/btw` then
-`@src/main.rs` then "how does this work?"), and `/btw` reads the file you
-reference.
-
-## Session management
-
-Sessions are saved to `$XDG_DATA_HOME/zerostack/sessions/`. Use `-c` to
-resume the most recent session, `-r` to browse and select one, or
-`--session <id>` to load a specific session.
-
-## Memory
-
-**NOTE:** Memory is gated behind the `memory` feature and is not included in the
-default build. Install with `cargo install zerostack --features memory`.
-
-With the `memory` feature, zerostack keeps plain-Markdown notes on disk and
-injects the relevant ones into the system prompt at the start of every session,
-so it remembers your preferences and recent context across runs.
-
-Global memory files are stored in `$XDG_DATA_HOME/zerostack/agent/memory/`.
-
-## Parallel Agent
-
-If you want to make multiple agents work on the same repository without having to work with git worktrees,
-zerostack now ships with `--parallel`, which enables full management of a temporary git worktree that will
-be merged and removed before exiting the agent.
-
-## Loop system
-
-_zerostack_ includes an iterative coding loop for long-horizon tasks. The agent repeatedly reads the task, picks an item from the plan, works on it, runs tests, updates the plan, and loops until the task is complete or the iteration limit is reached.
-
-**NOTE** The loop system is an _experimental_ feature.
-
-### Loop usage
-
-```
-/loop Implement the user authentication system
-/loop stop
-/loop status
-```
-
-- `/loop <prompt>` — Start a loop with the given prompt
-- `/loop stop` — Stop the active loop
-- `/loop status` — Show current loop state
-
-Each iteration includes the original task, the evolving `LOOP_PLAN.md`, a summary of the previous iteration, and any validation output. Non-slash input is blocked while a loop is active.
-
-In the native Emacs client, open `C-c /` and choose `loop` to start or stop the
-same loop system over the socket protocol. Starting a loop prompts for the loop
-objective, optional max iteration count, and optional validation command. While a
-loop is active the prompt shows `zs loop>` / `zs loop thinking>`, one-off prompts
-are rejected by the worker, and `C-c C-c` aborts the current turn and stops the
-loop.
+Select `loop` from the command menu to start, inspect or stop a loop.
 
 ### Headless loops via CLI
 
@@ -481,52 +401,17 @@ zerostack --loop --loop-prompt "Refactor the API" --loop-max 10 --loop-run "carg
 | `--loop-max <N>`       | Maximum iterations (default: unlimited)         |
 | `--loop-run <cmd>`     | Validation command to run after each iteration  |
 
-## Git worktrees integration
+## Git worktrees
 
-_zerostack_ provides a branch-per-task workflow using git worktrees. You can create, work in, merge, and exit worktrees entirely from the chat UI.
+`zerostack --worktree topic` opens a session in a new branch and directory.
+Use `--wt-base-dir DIR` for its parent directory or `--parallel` to generate
+a branch name. You can also create worktrees with `c` on a project in the board.
 
-**NOTE** The git worktrees integration is an _experimental_ feature.
-
-### Git worktree usage
-
-The worktrees integrations offers 3 slash commands:
-
-| Command              | Description                                                                                                       |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `/worktree <name>`   | Create a git worktree on branch `<name>` and move into it (skips creating it if it already exists)                |
-| `/wt-merge [branch]` | Merge the worktree branch into `[branch]` (default: `main`/`master`), push, clean up, and return to the main repo |
-| `/wt-exit`           | Return to the main repo without merging                                                                           |
-
-### Example workflow for git worktrees
-
-1. **Create** — `/worktree feature-x` creates a new branch and worktree directory and moves you there.
-2. **Work** — Use zerostack normally; changes stay on the feature branch.
-3. **Merge** — `/wt-merge` tells the agent to merge the branch, push, clean up, and return to the main repo.
-4. **Exit** — `/wt-exit` immediately returns to the main repo without merging.
-
-### Auto-merge on exit
-
-When you quit zerostack while in a worktree, the `--wt-auto-merge` flag
-(or `--parallel`, which implies it) causes zerostack to attempt merging the
-worktree branch before exiting.
-
-- **Clean merge**: completes silently (merge, push, remove worktree, delete branch).
-- **Merge conflicts**: zerostack lists conflicting files and prompts:
-  ```
-  [a]bort  [l]eave for manual resolution  [h]elp (agent resolves)
-  ```
-  - `a` – abort the merge, restore clean state, do not delete the worktree.
-  - `l` – leave the conflict state in the main repo for manual `git mergetool`.
-  - `h` – abort the merge, then spawn the agent to redo the merge with
-  interactive conflict-resolution guidance (same as `/wt-merge`).
-
-| Flag | Description |
-|------|-------------|
-| `--worktree <name>` | Create a worktree on branch `<name>` and `cd` into it. |
-| `--wt-auto-merge`   | Auto-merge worktree branch on exit. |
-| `--parallel`        | Create a timestamped worktree with auto-merge on exit. |
-| `--wt-force`        | Force worktree remove and branch delete (`-D`) even if dirty. |
-| `--wt-base-dir <dir>` | Base directory for worktrees (default: parent of repo). |
+`worktree-merge` checks both local checkouts for uncommitted changes and asks
+for confirmation before merging into the branch checked out in the main
+worktree. On conflict, abort or resolve in the main checkout. `worktree-exit`
+opens a chat in the main checkout. Neither command pushes, deletes a branch,
+or removes the worktree. Closing the terminal never performs Git operations.
 
 ### Local workspace hooks
 
@@ -558,44 +443,6 @@ Both functions receive `ZEROSTACK_WORKSPACE_PHASE`, `ZEROSTACK_WORKTREE_NAME`,
 all its worktrees, and is not committed. Emacs board creation runs `prepare`
 synchronously, then starts `hydrate` without blocking in a visible
 `*zerostack hydrate: <branch>*` asynchronous shell-command buffer.
-
-## ACP (Agent Communication Protocol) support
-
-**ACP** is a JSON-RPC based protocol that standardizes communication between code editors
-(IDEs, text-editors, etc.) and coding agents. With the `acp` feature enabled, zerostack
-acts as an ACP **Agent** server, allowing editors like **Zed** to connect to it as a
-coding agent backend.
-
-**NOTE:** ACP support is gated behind the `acp` feature and is not included in the
-default build.
-
-### ACP usage
-
-```bash
-# Start zerostack in ACP stdio mode (editor spawns this as a subprocess)
-zerostack --acp
-
-# Start zerostack in ACP TCP mode (listen on 0.0.0.0:7243)
-zerostack --acp --acp-host 0.0.0.0 --acp-port 7243
-```
-
-### ACP config
-
-In `~/.local/share/zerostack/config.json`:
-
-```json
-{
-  "acp_servers": {
-    "my-editor": {
-      "host": "127.0.0.1",
-      "port": 7243
-    }
-  }
-}
-```
-
-ACP mode requires setting up an LLM provider (the standard `--provider`, `--model`,
-and API key env vars apply). Without it, zerostack cannot process prompts.
 
 ## Supported providers
 

@@ -117,7 +117,7 @@ API client is created at startup. The subagent client is independent from the
 main agent's client and can be switched at runtime.
 
 Set the default for new sessions with `zerostack config set-subagents true|false`.
-Each session stores its own value; `/subagents on|off` changes that session only.
+Each session stores its own value; the `subagents` command changes that session only.
 Disabling subagents removes the agent-facing `task` tool. Internal uses of the
 subagent runtime, such as automatic goal completion evaluation, remain enabled.
 
@@ -155,22 +155,9 @@ only one goal and the claimed evidence. It must return `PASS`, `FAIL`, or
 `INSUFFICIENT` with citations; it does not infer broad intent from the full
 transcript.
 
-## Slash Commands
+## Session commands
 
-| Command                            | Description                                |
-|------------------------------------|--------------------------------------------|
-| `/subagents [on|off]`              | Show or set `task` tool availability for this session |
-| `/model-subagent [name]`           | Show or switch to one permitted runtime model |
-| `/models-subagent [name]`          | List quick models or switch to a one-item runtime allowlist |
-
-- **`/model-subagent`** with no arguments shows the current subagent provider
-  and model. With a model name, it switches the subagent to that model (using
-  the same provider).
-- **`/models-subagent`** with no arguments lists quick models. With a quick
-  model name, it switches the subagent to that quick model's provider + model.
-  If the quick model uses a different provider, a new API client is created.
-
-These legacy TUI commands reduce the runtime allowlist to the selected model.
+Use `subagents` and `subagent-provider` in the command menu.
 In Emacs, Hydra `S` opens a multi-select **subagent models** picker and updates
 the runtime allowlist. The board's `models […]` control persists the default
 allowlist for future sessions.

@@ -37,11 +37,6 @@ catalog for your ChatGPT account. OpenCode Go queries its live catalog and
 applies Console overrides when OAuth is active. Custom OpenAI-compatible
 providers use their configured `/models` endpoint.
 
-The TUI shows the last successful cached list immediately and refreshes stale
-lists in the background. With no cache, the provider group starts empty and
-updates when discovery completes, including an open model picker. Quick models
-and manual model IDs remain usable while discovery runs.
-
 Successful lists are cached for six hours under
 `$XDG_CACHE_HOME/zerostack/model-discovery/` (normally `~/.cache/zerostack/`).
 Each cache scope includes the provider, endpoint, authentication identity, and
@@ -49,12 +44,12 @@ custom headers. API keys, account/workspace identifiers, and header values are
 hashed into the filename; they are not stored in the cache record. OAuth token
 rotation does not invalidate a cache for the same account and workspace.
 
-Use `/models refresh` or `zerostack config models [provider] --refresh` to force
+Use `M-x zerostack-refresh-models` or `zerostack config models [provider] --refresh` to force
 a query. Normal CLI queries reuse fresh cached lists and wait for discovery
 when the list is stale or missing. This is also the source for Emacs completion.
 Queries time out after 15 seconds. Failed refreshes keep the last successful
-list. Explicit refresh failures report an error. Automatic background retries
-have a one-minute cooldown. Successful empty lists replace older results.
+list. Explicit refresh failures report an error.
+Successful empty lists replace older results.
 
 If the provider has no usable model-list endpoint and there is no successful
 cache, discovery reports an error; model IDs can still be entered manually.
@@ -135,7 +130,7 @@ ceiling. zerostack uses the smaller value for budgeting: Luna's total window is
 The configured response reserve is still subtracted before auto-compaction.
 An explicit `context_window` configuration overrides catalog lookup.
 
-`/models refresh` retains these limits for known models; unknown IDs still use
+`M-x zerostack-refresh-models` retains these limits for known models; unknown IDs still use
 the 128,000-token fallback unless configured explicitly. Restart and resume
 an existing Go session to replace its old fallback with the catalog limit.
 `scripts/gen-models-catalog.sh` refreshes Go IDs from the live endpoint and

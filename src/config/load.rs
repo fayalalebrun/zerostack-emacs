@@ -98,8 +98,8 @@ pub fn save_quick_model(
     let mut cfg: Config = if path.exists() {
         let content = std::fs::read_to_string(&path).unwrap_or_default();
         match path.extension().and_then(|e| e.to_str()) {
-            Some("toml") => toml::from_str(&content).unwrap_or_default(),
-            _ => serde_json::from_str(&content).unwrap_or_default(),
+            Some("toml") => toml::from_str(&content).map_err(std::io::Error::other)?,
+            _ => serde_json::from_str(&content).map_err(std::io::Error::other)?,
         }
     } else {
         Config::default()
@@ -144,15 +144,12 @@ fn rich_default_config() -> Config {
         max_text_file_size: Some(1_048_576),
         edit_system: Some(EditSystem::Hashedit),
         default_permission_mode: Some("standard".to_string()),
-        show_tool_details: None,
         #[cfg(feature = "subagents")]
         subagent_max_read_lines: Some(2000),
         #[cfg(feature = "subagents")]
         subagent_max_grep_results: Some(200),
         #[cfg(feature = "subagents")]
         subagent_max_find_results: Some(200),
-        #[cfg(feature = "advisor")]
-        advisor: Some(crate::config::types::AdvisorConfig::default()),
         ..Default::default()
     }
 }

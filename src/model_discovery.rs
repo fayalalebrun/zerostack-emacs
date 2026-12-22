@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::auth::{AuthResolver, ProviderKind, StoredCredential};
 use crate::config::Config;
@@ -15,7 +15,6 @@ use crate::provider::{ModelEntry, is_agent_model};
 
 const CACHE_VERSION: u32 = 4;
 const TTL: u64 = 6 * 60 * 60;
-const RETRY_DELAY: u64 = 60;
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -26,19 +25,11 @@ struct Record {
     models: Vec<ModelEntry>,
 }
 
-#[derive(Default)]
-struct Slot {
-    record: Option<Record>,
-    retry_after: u64,
-    refreshing: bool,
-}
-
 struct Cache {
     directory: PathBuf,
     codex_scope: Mutex<Option<String>>,
-    slots: Mutex<HashMap<String, Slot>>,
+    slots: Mutex<HashMap<String, Option<Record>>>,
     gates: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
-    updates: watch::Sender<u64>,
 }
 
 static CACHE: LazyLock<Cache> = LazyLock::new(|| {
@@ -235,34 +226,15 @@ impl Cache {
             codex_scope: Mutex::default(),
             slots: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
-            updates: watch::channel(0).0,
         }
     }
 
     fn snapshot(&self, key: &str) -> Option<Record> {
         let mut slots = self.slots.lock().unwrap();
-        let slot = slots.entry(key.to_string()).or_insert_with(|| Slot {
-            record: read_record(&self.directory.join(format!("{key}.json"))),
-            ..Slot::default()
-        });
-        slot.record.clone()
-    }
-
-    fn reserve(&self, key: &str) -> bool {
-        self.snapshot(key);
-        let mut slots = self.slots.lock().unwrap();
-        let slot = slots.get_mut(key).unwrap();
-        if slot.refreshing
-            || slot.retry_after > now()
-            || slot
-                .record
-                .as_ref()
-                .is_some_and(|record| now().saturating_sub(record.fetched_at) < TTL)
-        {
-            return false;
-        }
-        slot.refreshing = true;
-        true
+        slots
+            .entry(key.to_string())
+            .or_insert_with(|| read_record(&self.directory.join(format!("{key}.json"))))
+            .clone()
     }
 
     async fn refresh<F, Fut>(
@@ -287,36 +259,23 @@ impl Cache {
             && let Some(record) = self.snapshot(key)
             && now().saturating_sub(record.fetched_at) < TTL
         {
-            self.slots.lock().unwrap().get_mut(key).unwrap().refreshing = false;
             return Ok(Arc::from(record.models));
         }
-        let result = fetch().await;
-        let mut slots = self.slots.lock().unwrap();
-        let slot = slots.entry(key.to_string()).or_default();
-        slot.refreshing = false;
-        match result {
-            Ok(models) => {
-                let record = Record {
-                    version: CACHE_VERSION,
-                    fetched_at: now(),
-                    models,
-                };
-                if let Err(error) = write_record(&self.directory, key, &record) {
-                    tracing::warn!("could not persist model discovery cache: {error}");
-                }
-                let models = Arc::from(record.models.clone());
-                slot.record = Some(record);
-                slot.retry_after = 0;
-                drop(slots);
-                self.updates
-                    .send_modify(|revision| *revision = revision.wrapping_add(1));
-                Ok(models)
-            }
-            Err(error) => {
-                slot.retry_after = now().saturating_add(RETRY_DELAY);
-                Err(error)
-            }
+        let models = fetch().await?;
+        let record = Record {
+            version: CACHE_VERSION,
+            fetched_at: now(),
+            models,
+        };
+        if let Err(error) = write_record(&self.directory, key, &record) {
+            tracing::warn!("could not persist model discovery cache: {error}");
         }
+        let models = Arc::from(record.models.clone());
+        self.slots
+            .lock()
+            .unwrap()
+            .insert(key.to_string(), Some(record));
+        Ok(models)
     }
 }
 
@@ -364,39 +323,6 @@ fn write_record(directory: &Path, key: &str, record: &Record) -> anyhow::Result<
     result
 }
 
-pub fn subscribe() -> watch::Receiver<u64> {
-    CACHE.updates.subscribe()
-}
-
-/// Immediate snapshot for TUI startup. Cold caches are empty; manual entry remains valid.
-pub fn warm(
-    provider: &str,
-    cli_key: Option<&str>,
-    cfg: &Config,
-) -> anyhow::Result<Arc<[ModelEntry]>> {
-    let query = Query::new(provider, cli_key, cfg)?;
-    let snapshot = CACHE
-        .snapshot(&query.key)
-        .map(|record| Arc::from(record.models))
-        .unwrap_or_else(|| Arc::from([]));
-    if CACHE.reserve(&query.key) {
-        tokio::spawn(async move {
-            if let Err(error) = CACHE.refresh(&query.key, false, || query.fetch()).await {
-                tracing::debug!("background model discovery failed: {error}");
-            }
-        });
-    }
-    Ok(snapshot)
-}
-
-pub fn cached_ids(provider: &str, cli_key: Option<&str>, cfg: &Config) -> Vec<String> {
-    Query::new(provider, cli_key, cfg)
-        .ok()
-        .and_then(|query| CACHE.snapshot(&query.key))
-        .map(|record| record.models.into_iter().map(|model| model.id).collect())
-        .unwrap_or_default()
-}
-
 /// Bind synchronous consumers to the same account-scoped slot as discovery.
 /// Only Codex listings currently provide the extended capability fields.
 pub async fn prepare_capabilities(provider: &str, cli_key: Option<&str>, cfg: &Config) {
@@ -429,7 +355,6 @@ pub fn capabilities(
     let slots = CACHE.slots.lock().unwrap();
     slots
         .get(&key)?
-        .record
         .as_ref()?
         .models
         .iter()
@@ -488,12 +413,10 @@ pub(crate) fn seed_test_discovery() {
         models,
     };
     let record = serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
-    CACHE.slots.lock().unwrap().insert(
-        "fixture".into(),
-        Slot {
-            record: Some(record),
-            ..Default::default()
-        },
-    );
+    CACHE
+        .slots
+        .lock()
+        .unwrap()
+        .insert("fixture".into(), Some(record));
     *CACHE.codex_scope.lock().unwrap() = Some("fixture".into());
 }

@@ -6,7 +6,7 @@ description: Create isolated workspaces and launch or prompt persistent zerostac
 # Zerostack workspace and session automation
 
 Use the bash tool to invoke the installed `zerostack` binary. These commands do
-not require Emacs. Do not start an interactive TUI from a tool call.
+not require Emacs. Do not start an interactive Emacs client from a tool call.
 
 1. Inspect existing projects, worktrees, saved sessions and live sockets:
    Start with `zerostack board list --summary` to avoid large session records.

@@ -1,90 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use crate::session::storage;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use include_dir::Dir;
 use smallvec::SmallVec;
 
-use crate::session::storage;
-
 pub mod skills;
-pub mod themes;
-
-pub(crate) fn load_embedded_files(embedded: &Dir, ext: &str) -> Vec<(String, String)> {
-    let mut results = Vec::new();
-    for file in embedded.files() {
-        if file.path().extension().is_some_and(|e| e == ext)
-            && let Some(name) = file.path().file_stem().and_then(|s| s.to_str())
-            && let Some(content) = file.contents_utf8()
-        {
-            results.push((name.to_string(), content.to_string()));
-        }
-    }
-    results
-}
-
-pub(crate) fn load_dir_files(dir: &Path, ext: &str) -> Vec<(String, String)> {
-    let mut results = Vec::new();
-    if dir.exists()
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == ext)
-                && let Some(name) = path.file_stem().and_then(|s| s.to_str())
-                && let Ok(content) = std::fs::read_to_string(&path)
-            {
-                results.push((name.to_string(), content));
-            }
-        }
-    }
-    results
-}
-
-pub(crate) fn copy_embedded_to(embedded: &Dir, dest: &Path) -> anyhow::Result<()> {
-    std::fs::create_dir_all(dest)?;
-    for file in embedded.files() {
-        if let Some(name) = file.path().file_name().and_then(|s| s.to_str()) {
-            let dest_path = dest.join(name);
-            if let Some(content) = file.contents_utf8() {
-                std::fs::write(&dest_path, content)?;
-            }
-        }
-    }
-    Ok(())
-}
 
 #[derive(Clone)]
 pub struct ContextFiles {
     pub agents: Option<String>,
-    pub themes: HashMap<String, String>,
     pub skills: Vec<skills::Skill>,
-    pub current_theme_name: Option<String>,
     pub extra_files: Vec<std::path::PathBuf>,
-    #[cfg(feature = "memory")]
-    pub memory: Option<String>,
     #[cfg(feature = "archmd")]
     pub architecture: Option<String>,
 }
 
-impl ContextFiles {
-    pub fn reload(&mut self) {
-        self.agents = walk_context_files().0;
-        #[cfg(feature = "archmd")]
-        {
-            self.architecture = walk_context_files().1;
-        }
-        self.themes = themes::load();
-        self.skills = skills::load();
-        self.current_theme_name = crate::session::storage::load_theme_name();
-        #[cfg(feature = "memory")]
-        {
-            self.memory = crate::extras::memory::Mem::open().context_block();
-        }
-    }
-}
-
 pub fn load(no_context_files: bool) -> ContextFiles {
-    let _ = themes::ensure_global();
     let (agents, arch_candidate) = if no_context_files {
         (None, None)
     } else {
@@ -94,19 +25,11 @@ pub fn load(no_context_files: bool) -> ContextFiles {
     let architecture = arch_candidate;
     #[cfg(not(feature = "archmd"))]
     let _ = arch_candidate;
-    let theme_map = themes::load();
     let skills = skills::load();
-    let theme_name = crate::session::storage::load_theme_name();
-    #[cfg(feature = "memory")]
-    let memory = crate::extras::memory::Mem::open().context_block();
     ContextFiles {
         agents,
-        themes: theme_map,
         skills,
-        current_theme_name: theme_name,
         extra_files: Vec::new(),
-        #[cfg(feature = "memory")]
-        memory,
         #[cfg(feature = "archmd")]
         architecture,
     }
@@ -184,11 +107,6 @@ fn walk_context_files() -> (Option<String>, Option<String>) {
         Some(arch_parts.join("\n\n"))
     };
     (agents, architecture)
-}
-
-#[cfg(feature = "archmd")]
-pub(crate) fn load_architecture() -> Option<String> {
-    walk_context_files().1
 }
 
 pub(crate) fn nested_agents_for_read(

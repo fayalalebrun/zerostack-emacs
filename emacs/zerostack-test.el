@@ -2019,7 +2019,7 @@ postMessage({zsControl:steps.shift()},'*');
        (should (equal (nth 11 forms) '(list-tools :request 12)))
        (should (equal (nth 12 forms) '(mcp :request 13)))
        (should (equal (nth 13 forms) '(thinking :request 14 :level "off")))
-       (should (equal (nth 14 forms) '(prompt :request 15 :text "hello\nworld")))
+       (should (equal (nth 14 forms) '(prompt :request 15 :text "hello\nworld" :queue t)))
        (should (equal (nth 15 forms) '(compact :request 16)))
        (should (equal (nth 16 forms)
                       '(compact :request 17 :instructions "keep recent tool output")))
@@ -2480,7 +2480,7 @@ postMessage({zsControl:steps.shift()},'*');
      (insert "normal prompt")
      (zerostack-send-input)
      (should (equal (car (zerostack-test--sent-forms sent))
-                    '(prompt :request 1 :text "normal prompt")))
+                    '(prompt :request 1 :text "normal prompt" :queue t)))
      (should (string-empty-p
               (buffer-substring-no-properties
                (marker-position zerostack--input-marker)
@@ -2491,7 +2491,7 @@ postMessage({zsControl:steps.shift()},'*');
      (zerostack-send-input)
      (let ((forms (zerostack-test--sent-forms sent)))
        (should (equal (cadr forms)
-                      '(prompt :request 2 :text "/compact now")))))))
+                      '(prompt :request 2 :text "/compact now" :queue t)))))))
 
 (ert-deftest zerostack-test-reasoning-efforts-use-server-metadata ()
   (zerostack-test--with-buffer
@@ -3217,7 +3217,7 @@ postMessage({zsControl:steps.shift()},'*');
      (zerostack--insert-input "next prompt")
      (zerostack-send-input)
      (let ((forms (zerostack-test--sent-forms sent)))
-       (should (equal (car forms) '(prompt :request 1 :text "next prompt"))))
+       (should (equal (car forms) '(prompt :request 1 :text "next prompt" :queue t))))
      (goto-char (point-min))
      (search-forward "allow always")
      (let ((button (button-at (1- (point)))))
@@ -3244,7 +3244,7 @@ postMessage({zsControl:steps.shift()},'*');
      (should-not zerostack--thinking)
      (should-not (string-match-p "permission #8" (buffer-string)))
      (let ((forms (zerostack-test--sent-forms sent)))
-       (should (equal (car forms) '(prompt :request 1 :text "hello")))
+       (should (equal (car forms) '(prompt :request 1 :text "hello" :queue t)))
        (should (equal (cadr forms) '(abort :request 2)))))))
 
 (ert-deftest zerostack-test-latex-preview-is-strictly-inline ()
@@ -3630,7 +3630,7 @@ postMessage({zsControl:steps.shift()},'*');
                (should (equal (mapcar #'car forms)
                               '(hello attach status render set-view prompt compact abort
                                       permission-answer list-sessions status)))
-               (should (equal (nth 5 forms) '(prompt :request 6 :text "hi")))
+               (should (equal (nth 5 forms) '(prompt :request 6 :text "hi" :queue t)))
                (should (equal (nth 6 forms)
                               '(compact :request 7 :instructions "keep details")))
                (should (equal (nth 8 forms)
@@ -3688,18 +3688,6 @@ postMessage({zsControl:steps.shift()},'*');
      (should-error (zerostack-fast-mode "invalid") :type 'user-error)
      (should (= (length sent) 4)))))
 
-(ert-deftest zerostack-test-fast-slash-dispatch-and-argument-validation ()
-  (zerostack-test--with-buffer
-   (let (sent)
-     (setq zerostack--send-function (lambda (line) (push line sent)))
-     (dolist (command '("/fast" "/fast on" "/fast off" "/fast status"))
-       (zerostack--dispatch-slash command))
-     (should (equal (mapcar (lambda (form) (plist-get (cdr form) :state))
-                           (zerostack-test--sent-forms (copy-sequence sent)))
-                    '("toggle" "on" "off" "status")))
-     (should-error (zerostack--dispatch-slash "/fast on extra") :type 'user-error)
-     (should (= (length sent) 4)))))
-
 (ert-deftest zerostack-test-fast-mode-status-reconnect-and-events-update-prompt ()
   (zerostack-test--with-buffer
    (zerostack--handle-status '(:session (:provider "openai-codex" :model "gpt-5.5"
@@ -3723,18 +3711,16 @@ postMessage({zsControl:steps.shift()},'*');
    (zerostack--handle-ok '(:fast-mode-available t :fast-mode t :message "Fast mode: on"))
    (should zerostack--thinking)))
 
-(ert-deftest zerostack-test-fork-index-and-slash-validation ()
+(ert-deftest zerostack-test-fork-index-validation ()
   (zerostack-test--with-buffer
    (let (sent)
      (setq zerostack--send-function (lambda (line) (push line sent)))
-     (zerostack--dispatch-slash "/fork")
-     (zerostack--dispatch-slash "/fork 0")
+     (zerostack-fork)
+     (zerostack-fork 0)
      (zerostack-fork 7)
      (let ((forms (zerostack-test--sent-forms (copy-sequence sent))))
        (should (equal (mapcar (lambda (form) (plist-get (cdr form) :index)) forms)
                       '(nil 0 7))))
-     (dolist (text '("/fork bad" "/fork -1" "/fork 1 extra" "/fork 1.2"))
-       (should-error (zerostack--dispatch-slash text) :type 'user-error))
      (dolist (index '(-1 "2" 1.5))
        (should-error (zerostack-fork index) :type 'user-error))
      (should (= (length sent) 3)))))
@@ -3779,6 +3765,105 @@ postMessage({zsControl:steps.shift()},'*');
        (should (eq (caar forms) 'file-add))
        (should (equal (plist-get (cdar forms) :path) "/tmp/draft.png")))
      (should-not zerostack--fork-files))))
+
+(ert-deftest zerostack-standalone-menu-is-usable-without-packages ()
+  (dolist (entry zerostack--commands) (should (commandp (cdr entry))))
+  (dolist (name '("queue" "btw" "shell" "mode" "rename" "history" "retry" "worktree-merge"))
+    (should (assoc name zerostack--commands)))
+  (dolist (name '("init" "review" "advisor" "memory"))
+    (should-not (assoc name zerostack--commands))))
+
+(ert-deftest zerostack-retains-unaccepted-input-and-recovers-rejected-prompts ()
+  (zerostack-test--with-buffer
+   (goto-char (point-max))
+   (insert "original")
+   (setq zerostack--send-function nil)
+   (should-error (zerostack-send-input) :type 'user-error)
+   (should (string-match-p "original" (buffer-string)))
+   (setq zerostack--send-function #'ignore)
+   (zerostack-send-input)
+   (let ((id zerostack--request-counter))
+     (zerostack--handle-error (list :request id :message "busy"))
+     (should (string-match-p "original" (buffer-string)))
+     (zerostack-send-input)
+     (zerostack--handle-ok (list :request zerostack--request-counter :queued 1))
+     (should-not zerostack--unacknowledged))))
+
+(ert-deftest zerostack-rejected-followup-does-not-dismiss-active-work ()
+  (zerostack-test--with-buffer
+   (setq zerostack--send-function #'ignore zerostack--loop-active t)
+   (zerostack--handle-event '(:type permission-request :request 8 :tool "bash" :input "pwd"))
+   (zerostack-send-prompt "deferred")
+   (zerostack--handle-error (list :request zerostack--request-counter :message "busy"))
+   (should zerostack--loop-active)
+   (should (zerostack--pending-permissions-p))
+   (should (string-match-p "deferred" (buffer-string)))))
+
+(ert-deftest zerostack-disconnect-recovers-only-unacknowledged-prompts-in-order ()
+  (zerostack-test--with-buffer
+   (setq zerostack--send-function #'ignore)
+   (zerostack-send-prompt "accepted")
+   (zerostack--handle-ok (list :request zerostack--request-counter :turn 1))
+   (zerostack-send-prompt "one")
+   (zerostack--handle-ok (list :request zerostack--request-counter :decision 'allow-once))
+   (zerostack-send-prompt "two")
+   (zerostack--insert-input "draft")
+   (zerostack-disconnect)
+   (should (equal (buffer-substring-no-properties zerostack--input-marker
+                                                 zerostack--controls-start-marker)
+                  "draft one\ntwo"))
+   (should-not zerostack--unacknowledged)))
+
+(ert-deftest zerostack-terminal-resize-follows-window-and-bounds-very-narrow-columns ()
+  (zerostack-test--with-buffer
+   (save-window-excursion
+     (switch-to-buffer (current-buffer))
+     (dolist (columns '(80 132 14))
+       (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) columns)))
+         (zerostack--terminal-resize (selected-frame))
+         (should (= zerostack--cols (max 20 (1- columns)))))))))
+
+(ert-deftest zerostack-worktree-merge-requires-clean-checkouts-and-explicit-confirmation ()
+  (zerostack-test--with-buffer
+   (let ((dirty "/main") confirm merged)
+     (cl-letf (((symbol-function 'zerostack--worktree-pair) (lambda () '("/topic" "/main")))
+               ((symbol-function 'yes-or-no-p) (lambda (&rest _) confirm))
+               ((symbol-function 'zerostack-board--call-git)
+                (lambda (dir action &rest args)
+                  (pcase action
+                    ("branch" (file-name-nondirectory dir))
+                    ("status" (if (equal dirty dir) " M changed" ""))
+                    ("merge" (setq merged (cons dir args)) "merged")
+                    (_ (ert-fail action))))))
+       (should-error (zerostack-worktree-merge) :type 'user-error)
+       (setq dirty "/topic")
+       (should-error (zerostack-worktree-merge) :type 'user-error)
+       (setq dirty nil)
+       (zerostack-worktree-merge)
+       (should-not merged)
+       (setq confirm t)
+       (zerostack-worktree-merge)
+       (should (equal merged '("/main" "--no-edit" "--" "topic")))))))
+
+(ert-deftest zerostack-standalone-initial-prompt-is-sent-once-after-attach ()
+  (zerostack-test--with-buffer
+   (let (sent)
+     (setq zerostack--initial-prompt "!literal\n--eval"
+           zerostack--metadata-status-request 42
+           zerostack--send-function (lambda (line) (push line sent)))
+     (dotimes (_ 2) (zerostack--handle-status '(:request 42 :session (:activity "idle"))))
+     (should (= (length sent) 1))
+     (should (equal (plist-get (cdar (zerostack-test--sent-forms sent)) :text) "!literal\n--eval")))))
+
+(ert-deftest zerostack-file-completion-uses-only-draft-and-keeps-at-sign ()
+  (zerostack-test--with-buffer
+   (goto-char (point-max))
+   (insert "@src/")
+   (pcase-let ((`(,start ,end ,table . ,_) (zerostack--file-completion)))
+     (should (eq table #'completion-file-name-table))
+     (should (equal (buffer-substring-no-properties start end) "src/")))
+   (insert " name@example")
+   (should-not (zerostack--file-completion))))
 
 (ert-deftest zerostack-test-fork-menu-offers-command ()
   (zerostack-test--with-buffer

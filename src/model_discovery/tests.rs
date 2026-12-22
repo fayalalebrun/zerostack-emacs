@@ -87,23 +87,26 @@ fn scopes_separate_provider_endpoint_account_workspace_keys_and_headers_without_
 }
 
 #[tokio::test]
-async fn persists_successful_lists_and_notifies_subscribers() {
+async fn persists_successful_lists_for_the_next_client() {
     let directory = TestDirectory::new();
     let cache = directory.cache();
-    let mut updates = cache.updates.subscribe();
     assert!(cache.snapshot("scope").is_none());
     let models = cache
         .refresh("scope", false, || async { Ok(vec![model("new-model")]) })
         .await
         .unwrap();
     assert_eq!(models[0].id, "new-model");
-    assert!(updates.has_changed().unwrap());
-    updates.borrow_and_update();
     let second_process = directory.cache();
     let record = second_process.snapshot("scope").unwrap();
     assert_eq!(record.models[0].id, "new-model");
     assert_eq!(record.models[0].context_length, Some(12345));
-    assert!(!second_process.reserve("scope"));
+    let cached = second_process
+        .refresh("scope", false, || async {
+            panic!("a fresh cache entry must not refetch")
+        })
+        .await
+        .unwrap();
+    assert_eq!(cached[0].id, "new-model");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -119,7 +122,7 @@ async fn persists_successful_lists_and_notifies_subscribers() {
 }
 
 #[tokio::test]
-async fn failed_refresh_preserves_memory_and_disk_and_applies_retry_cooldown() {
+async fn failed_refresh_preserves_memory_and_disk() {
     let directory = TestDirectory::new();
     let cache = directory.cache();
     cache
@@ -143,17 +146,6 @@ async fn failed_refresh_preserves_memory_and_disk_and_applies_retry_cooldown() {
         std::fs::read(directory.0.join("scope.json")).unwrap(),
         before
     );
-    cache
-        .slots
-        .lock()
-        .unwrap()
-        .get_mut("scope")
-        .unwrap()
-        .record
-        .as_mut()
-        .unwrap()
-        .fetched_at = 0;
-    assert!(!cache.reserve("scope"));
     assert!(cache.snapshot("other-account").is_none());
 }
 
@@ -184,8 +176,7 @@ async fn empty_success_replaces_stale_models_without_filling_from_static_catalog
 async fn automatic_refreshes_deduplicate_and_cold_reads_do_not_wait() {
     let directory = TestDirectory::new();
     let cache = directory.cache();
-    assert!(cache.reserve("scope"));
-    assert!(!cache.reserve("scope"));
+    assert!(cache.snapshot("scope").is_none());
     let calls = AtomicUsize::new(0);
     let fetch = || async {
         calls.fetch_add(1, Ordering::SeqCst);

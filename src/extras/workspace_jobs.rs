@@ -238,7 +238,7 @@ pub fn run(id: &str) -> anyhow::Result<()> {
         true,
     );
     match result {
-        Ok((path, _)) => {
+        Ok(path) => {
             job.path = path;
             job.transition("ready", now_ms());
         }

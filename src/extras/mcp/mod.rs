@@ -79,8 +79,7 @@ async fn wait_with_pending_reports<T>(
 pub struct McpClientManager {
     pub handles: Vec<client::McpClientHandle>,
     /// Connection failures collected during `connect_all`, to be surfaced by the
-    /// TUI via the renderer. We do NOT log these at `warn` because that writes to
-    /// stderr, which corrupts the alt-screen TUI (overlapping the input box).
+    /// client instead of interleaving diagnostics with protocol messages.
     pub notices: Vec<CompactString>,
 }
 

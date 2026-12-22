@@ -10,20 +10,8 @@ pub mod workspace_jobs;
 #[cfg(feature = "mcp")]
 pub mod mcp;
 
-#[cfg(feature = "acp")]
-pub mod acp;
-
-#[cfg(feature = "memory")]
-pub mod memory;
-
 #[cfg(feature = "subagents")]
 pub mod subagents;
-
-#[cfg(feature = "archmd")]
-pub mod archmd;
-
-#[cfg(feature = "advisor")]
-pub mod advisor;
 
 pub mod emacs;
 

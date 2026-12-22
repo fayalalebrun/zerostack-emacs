@@ -20,9 +20,6 @@ a:hover{color:var(--accent-dim)}
 /* hero banner */
 .hero{background:var(--surface);border-bottom:1px solid var(--border);overflow:hidden}
 .hero img{display:block;width:100%;max-width:1000px;margin:0 auto;height:auto;image-rendering:pixelated}
-/* screenshot */
-.screenshot-wrap{background:var(--surface);border:1px solid var(--border);border-radius:6px;overflow:hidden;margin-bottom:24px}
-.screenshot-wrap img{display:block;width:100%;height:auto}
 /* header */
 header{padding:48px 0 32px;border-bottom:1px solid var(--border)}
 .header-inner{display:flex;align-items:center;gap:20px;flex-wrap:wrap}
@@ -41,10 +38,6 @@ h2::before{content:'## ';color:var(--accent)}
 h3{font-size:.95rem;font-weight:500;color:var(--heading);margin-bottom:8px;margin-top:24px}
 p{margin-bottom:16px}
 /* perf grid */
-.perf-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:24px}
-.perf-card{background:var(--surface);border:1px solid var(--border);border-radius:6px;padding:16px}
-.perf-card .value{font-size:1.3rem;font-weight:700;color:var(--accent)}
-.perf-card .label{font-size:.75rem;color:var(--text-dim);margin-top:4px}
 /* callout */
 .callouts{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-bottom:32px;margin-top:-8px}
 .callout{background:var(--surface);border:1px solid var(--accent);border-radius:6px;padding:16px}
@@ -115,42 +108,31 @@ footer{padding:32px 0;text-align:center;font-size:.78rem;color:var(--text-dim)}
 <a href="https://www.producthunt.com/products/zerostack-coding-agent/reviews/new?utm_source=badge-product_review&utm_medium=badge&utm_source=badge-zerostack&#0045;coding&#0045;agent" target="_blank"><img src="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1236867&theme=light" alt="Zerostack&#0032;Coding&#0032;Agent - A&#0032;minimal&#0032;coding&#0032;agent&#0044;&#0032;with&#0032;a&#0032;bundle&#0032;of&#0032;innovative&#0032;features | Product Hunt" style="width: 250px; height: 54px;" width="250" height="54" /></a>
 <h2>Overview</h2>
 <p>
-Minimal coding agent written in Rust — ~16k LoC, 26MB binary, ~16 MB RAM (avg), ~24 MB (peak).
-Peak RAM ~24 MB vs ~700 MB for JS-based agents. CPU: 0.0% idle, ~1.5% under load.
+Zerostack runs the coding agent in Rust and uses Emacs for both terminal and graphical sessions.
+Install Emacs on your PATH for interactive use. The executable includes the terminal client.
 </p>
-<div class="perf-grid">
-<div class="perf-card"><div class="value">~16k</div><div class="label">Lines of Code</div></div>
-<div class="perf-card"><div class="value">26MB</div><div class="label">Binary Size</div></div>
-<div class="perf-card"><div class="value">~16 MB</div><div class="label">RAM (avg)</div></div>
-<div class="perf-card"><div class="value">0.0%</div><div class="label">CPU (idle)</div></div>
-</div>
 <ul class="features">
 <li><strong>Multi-provider</strong> — OpenRouter, OpenAI, Anthropic, Gemini, Ollama, plus custom providers</li>
 <li><strong>Standard tools</strong> — all tools exposed to coding agents (as described by opencode)</li>
-<li><strong>Permission system</strong> — 5 modes, per-tool patterns, session allowlists</li>
-<li><strong>Terminal UI</strong> — crossterm, markdown rendering, mouse support, scrollback</li>
+<li><strong>Permission system</strong> — Configurable modes, per-tool patterns, session allowlists</li>
+<li><strong>Terminal UI</strong> — bundled client in minimal terminal Emacs</li>
 <li><strong>Core system prompt</strong> — one task-aware prompt, with skills for specialized workflows</li>
 <li><strong>Session management</strong> — save/load/resume, auto-compaction</li>
 <li><strong>MCP support</strong> — connect external tool servers</li>
 <li><strong>Ralph Wiggum loops</strong> — iterative coding for long-horizon tasks</li>
 <li><strong>Git Worktrees</strong> — branch-per-task workflow</li>
-<li><strong>ACP support</strong> (gated) — editor integration (Zed, etc.)</li>
-<li><strong>Persistent memory</strong> (gated) — plain-Markdown memory across sessions</li>
 <li><strong>Subagents</strong> — parallel, fast codebase exploration</li>
 <li><strong>ARCHITECTURE.md</strong> — shared core knowledge for all agents on the same codebase</li>
 <li><strong>Sandbox mode</strong> — bubblewrap / zerobox isolation</li>
 <li><strong>Exa search</strong> — WebFetch &amp; WebSearch tools</li>
 </ul>
-<div class="screenshot-wrap">
-<img src="https://raw.githubusercontent.com/gi-dellav/zerostack/main/assets/tui_screenshot0.png" alt="zerostack TUI screenshot">
-</div>
 </section>
 
 <!-- callouts -->
 <div class="callouts">
 <div class="callout">
 <div class="callout-title">--parallel</div>
-<div class="callout-desc">Run multiple agents on the same repo. Each gets a temporary git worktree, merged &amp; cleaned up on exit.</div>
+<div class="callout-desc">Run multiple agents on the same repo. Each agent gets a separate Git worktree. Merge it explicitly when ready.</div>
 </div>
 <div class="callout">
 <div class="callout-title">Matrix chatroom</div>
@@ -174,39 +156,11 @@ Peak RAM ~24 MB vs ~700 MB for JS-based agents. CPU: 0.0% idle, ~1.5% under load
 <p>Per-tool granular glob patterns, session allowlists, and doom-loop detection prevent runaway agents. The <code>--dangerously-skip-permissions</code> flag bypasses all checks.</p>
 </section>
 
-<!-- slash commands -->
+<!-- Emacs commands -->
 <section id="commands">
-<h2>Commands</h2>
-<div class="cmd">
-<div class="cmd-header"><strong>/model</strong> — Switch model</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/thinking</strong> — Set thinking level</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/clear</strong> — Clear conversation</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/session</strong> — List/save/load sessions</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/loop</strong> — Schedule recurring prompts</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/mode</strong> — Set permission mode</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/worktree</strong> — Create git worktree and move into it</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/wt-merge</strong> — Merge worktree branch, push, clean up, return</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/wt-exit</strong> — Return to main repo without merging</div>
-</div>
-<div class="cmd">
-<div class="cmd-header"><strong>/help</strong> — Show all commands</div>
-</div>
+<h2>Emacs commands</h2>
+<p>Use <kbd>C-c /</kbd> for commands, <kbd>C-c z</kbd> for the session board, and <kbd>C-c C-c</kbd> to abort a turn.
+Exit terminal Emacs with <kbd>C-x C-c</kbd> and reattach with <code>zerostack -c</code>.</p>
 </section>
 
 <!-- documentation -->
@@ -214,10 +168,9 @@ Peak RAM ~24 MB vs ~700 MB for JS-based agents. CPU: 0.0% idle, ~1.5% under load
 <h2>Documentation</h2>
 <ul class="features">
 <li><a href="ARCHITECTURE.html">ARCHITECTURE.md</a> — Project architecture and design decisions</li>
-<li><a href="COMMANDS.html">COMMANDS.md</a> — Slash commands reference</li>
+<li><a href="COMMANDS.html">COMMANDS.md</a> — Emacs and CLI commands</li>
 <li><a href="CONFIG.html">CONFIG.md</a> — Full configuration guide (TOML/JSON)</li>
 <li><a href="HASHEDIT.html">HASHEDIT.md</a> — Hashedit edit system reference</li>
-<li><a href="MEMORY.html">MEMORY.md</a> — Persistent memory across sessions</li>
 <li><a href="PROVIDERS.html">PROVIDERS.md</a> — Provider setup and API keys</li>
 <li><a href="SUBAGENTS.html">SUBAGENTS.md</a> — Parallel subagent delegation</li>
 </ul>
@@ -232,7 +185,7 @@ export OPENROUTER_API_KEY="[api_key]"
 # Interactive session
 zerostack
 
-# Monochrome TUI
+# Monochrome terminal
 zerostack --no-color
 
 # One-shot mode
@@ -249,17 +202,11 @@ zerostack --provider openrouter --model deepseek/deepseek-v4-flash</code></pre>
 <section id="install">
 <h2>Installation</h2>
 <p>Requires <a href="https://rustup.rs/" target="_blank" rel="noopener">Cargo</a> and git:</p>
-<pre><code># Default — MCP, loop, git-worktree, and subagents
+<pre><code># Install all features (default)
 cargo install zerostack
 
-# With ACP (Agent Communication Protocol) support for editor integration
-cargo install zerostack --features acp
-
-# With Memory support
-cargo install zerostack --features memory
-
-# With experimental multi-threaded subagents
-cargo install zerostack --features multithread</code></pre>
+# Example subset with loops, MCP, subagents, and ARCHITECTURE.md support
+cargo install zerostack --no-default-features --features loop,mcp,subagents,archmd</code></pre>
 <p>Pre-built binaries are also available on <a href="https://github.com/gi-dellav/zerostack/releases" target="_blank" rel="noopener">GitHub Releases</a>.</p>
 
 <h3>Optional: Sandbox</h3>
@@ -278,18 +225,7 @@ pacman -S bubblewrap</code></pre>
 <h2>Parallel Agent</h2>
 <p>Run multiple zerostack agents on the same repository simultaneously without manual git worktree management.</p>
 <pre><code>zerostack --parallel</code></pre>
-<p>Each parallel agent operates in a temporary git worktree. Changes are merged and the worktree is removed when the agent exits.</p>
-</section>
-
-<!-- acp -->
-<section id="acp">
-<h2>ACP (Agent Communication Protocol)</h2>
-<p>With the <code>acp</code> feature, zerostack acts as an ACP Agent server, allowing editors like <strong>Zed</strong> to connect to it as a coding agent backend:</p>
-<pre><code># Stdio mode (editor spawns as subprocess)
-zerostack --acp
-
-# TCP mode
-zerostack --acp --acp-host 0.0.0.0 --acp-port 7243</code></pre>
+<p>Select <code>worktree-merge</code> to merge committed work. Exiting Emacs does not merge or remove a worktree.</p>
 </section>
 
 <!-- supported providers -->

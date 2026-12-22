@@ -37,8 +37,7 @@ own connect-write-close.
 | --- | --- | --- |
 | `start` | v1.0 | A turn has begun. |
 | `stop` | v1.0 | A turn has ended. |
-| `git-conflict` | v1.0 | A worktree merge hit a conflict and is prompting the user. Emitted at two worktree-merge prompts; there is no matching "left this wait" signal. |
-| `blocked:permission` | v1.1 | The interactive permission prompt is on screen and zerostack waits for a human decision. |
+| `blocked:permission` | v1.1 | The daemon has a pending permission request. |
 | `state:working` | v1.1 | A wait reported by a `blocked:<reason>` message has ended and zerostack works again. |
 
 `blocked:<reason>` and `state:<state>` are lowercase ASCII tokens with no
@@ -55,28 +54,12 @@ A permission wait is bracketed in this exact order:
 start -> blocked:permission -> state:working -> ... -> stop
 ```
 
-`blocked:permission` is sent only after the prompt is visible on screen, and
-`state:working` is sent only after the user's decision is taken, before that
-decision goes back to the waiting tool. This holds for every decision the
-prompt accepts: allow once, allow always, deny, and Esc. If the prompt path
-fails with an error after reporting `blocked:permission`, the listener still
-receives `state:working` before the prompt path returns, so the pair is always
-balanced.
+The daemon sends `blocked:permission` for the first pending permission request.
+It sends `state:working` when the last permission wait ends or the turn stops.
+A client does not have to be attached. A permission wait does not start a new
+turn. Each queued follow-up starts its own turn, with its own `start` and `stop`.
 
-`state:<state>` reports the state zerostack is in after a wait ends. It is not
-an event with pairing or nesting semantics. Waits are serialized today (one
-prompt at a time), so a consumer must not build a stack on `blocked:` /
-`state:` pairs. `git-conflict` stays a v1.0 attention event without a release
-signal in this version.
-
-## Run-boundary invariant
-
-A `blocked:<reason>` or `state:<state>` message never adds an extra `start` or
-`stop`, and never removes one. Across a whole turn, the subsequence made of
-only `start`, `stop`, and `git-conflict` messages is byte-for-byte identical,
-in the same relative order, to what protocol v1.0 emitted for that turn. Filter
-out every line that is not `start`, `stop`, or `git-conflict`, and what remains
-is exactly the v1.0 stream.
+Worktree merges now run in Emacs. They do not emit the old `git-conflict` signal.
 
 ## Listener rules
 
@@ -111,23 +94,14 @@ reasons must keep that property.
 
 ## Per-mode matrix
 
-| Mode | Emits v1.0 messages (`start`/`stop`/`git-conflict`) | Emits `blocked:permission` / `state:working` |
+| Mode | `start` / `stop` | `blocked:permission` / `state:working` |
 | --- | --- | --- |
-| Interactive terminal UI | Yes | Yes |
+| Terminal and graphical Emacs sessions | Yes | Yes |
 | Headless `-p` | Yes | No |
 | Headless `--loop` | Yes | No |
-| Emacs session daemon | No | No |
 
-Non-interactive modes (`-p` and `--loop`) pass no ask channel to the permission
-checker, so an Ask verdict is denied before any prompt is drawn. There is no
-permission wait to report, so these modes never emit `blocked:permission` or the
-paired `state:working`. A consumer that runs zerostack headlessly should not
-wait for either line.
-
-Emacs session daemons report permission waits over the Emacs protocol instead:
-the board marks the session as waiting for permission and the attention list
-names the request. The status socket stays a terminal-UI feature because the
-Emacs launcher owns its own event channel.
+Headless commands do not wait for an interactive permission decision.
+Emacs daemons also send pending requests and answers over the session protocol.
 
 ## Version history
 

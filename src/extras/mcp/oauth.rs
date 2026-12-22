@@ -2,7 +2,7 @@
 //!
 //! Tokens are persisted per server under `<data_dir>/mcp-oauth/<server>.json`
 //! (mode 0600 on unix) via a file-backed [`CredentialStore`]. The interactive
-//! login is driven from the `/mcp login <server>` slash command; afterwards the
+//! login is driven from the `mcp-login` command in Emacs; afterwards the
 //! stored refresh token lets startup reconnect without a browser.
 
 use std::future::Future;
@@ -166,7 +166,7 @@ async fn auth_manager(url: &str) -> anyhow::Result<AuthorizationManager> {
 /// Build an [`AuthClient`] for a server that already has stored credentials.
 ///
 /// Returns an error (without prompting) when no usable token is stored, so the
-/// caller can tell the user to run `/mcp login`.
+/// caller can tell the user to select `mcp-login`.
 pub async fn build_auth_client(
     server_name: &str,
     url: &str,
@@ -180,7 +180,7 @@ pub async fn build_auth_client(
         .await
         .map_err(|e| anyhow::anyhow!("OAuth restore failed: {e}"))?;
     if !restored {
-        anyhow::bail!("no OAuth token stored; run `/mcp login {server_name}`");
+        anyhow::bail!("no OAuth token stored; select `mcp-login` in Emacs for {server_name}");
     }
 
     Ok(AuthClient::new(reqwest::Client::new(), manager))

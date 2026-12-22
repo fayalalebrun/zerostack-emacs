@@ -40,8 +40,6 @@ rustPlatform.buildRustPackage {
   ];
 
   buildFeatures = [
-    "acp"
-    "memory"
     "multithread"
     "veles"
   ];

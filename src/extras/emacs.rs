@@ -1,5 +1,6 @@
 #[cfg(unix)]
 mod imp {
+    mod commands;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -30,10 +31,10 @@ mod imp {
     use crate::permission::checker::PermCheck;
     use crate::provider::{AnyClient, build_agent};
     use crate::sandbox::Sandbox;
+    use crate::session::format::word_wrap;
+    use crate::session::format::{display_width, format_tool_call_summary, suggest_pattern};
+    use crate::session::format::{format_time, sanitize_output};
     use crate::session::{MessageRole, PermissionAllowEntry, Session};
-    use crate::ui::events::{format_time, sanitize_output};
-    use crate::ui::markdown::word_wrap;
-    use crate::ui::utils::{display_width, format_tool_call_summary, suggest_pattern};
 
     const PROTOCOL_VERSION: u32 = 1;
     const DEFAULT_COLS: usize = 100;
@@ -42,7 +43,6 @@ mod imp {
     /// How often a streaming reasoning segment refreshes its activity entry.
     const THINKING_RECORD_INTERVAL: Duration = Duration::from_millis(400);
 
-    const THINKING_ROW_INDEX_BASE: usize = 1_000_000;
     const STREAM_RENDER_INTERVAL: Duration = Duration::from_millis(33);
     const SUBAGENT_FINALIZE_PROMPT: &str = "The soft deadline has been reached. Stop all new work now. Use this one tool-free final turn only to summarize the work already completed, what was verified, and what remains. Do not start additional tasks or broad investigations.";
 
@@ -116,6 +116,11 @@ mod imp {
     }
 
     struct MutableState {
+        // Only ordinary prompts accept follow-ups. Compaction, loops, and
+        // subagent finalization have their own drivers and must never queue.
+        queue: Option<std::collections::VecDeque<String>>,
+        side_question: Option<tokio::task::AbortHandle>,
+
         seq: u64,
         cols: usize,
         line_count: usize,
@@ -130,6 +135,7 @@ mod imp {
         next_artifact_id: u64,
         next_permission_id: u64,
         pending_permissions: HashMap<u64, AskRequest>,
+        permission_wait: Option<crate::extras::status_signals::BlockedScope>,
         last_event_at: Option<String>,
         active_live_output: HashMap<String, ActiveLiveOutput>,
         active_response: Option<(u64, String)>,
@@ -186,17 +192,11 @@ mod imp {
         message: String,
     }
 
-    fn should_auto_compact(session: &Session, cfg: &Config, _memory: Option<&str>) -> bool {
+    fn should_auto_compact(session: &Session, cfg: &Config) -> bool {
         if !cfg.resolve_compact_enabled() || session.context_window == 0 {
             return false;
         }
         let qm = crate::config::quick_models_map(cfg);
-        #[cfg(feature = "memory")]
-        let reserve = crate::extras::memory::effective_reserve(
-            cfg.resolve_reserve_tokens(&session.model, &qm),
-            _memory,
-        );
-        #[cfg(not(feature = "memory"))]
         let reserve = cfg.resolve_reserve_tokens(&session.model, &qm);
         session.needs_compaction(reserve)
     }
@@ -909,6 +909,8 @@ mod imp {
             mcp_manager: Mutex::new(None),
             events: broadcast::channel(EVENT_BUFFER).0,
             mutable: Mutex::new(MutableState {
+                queue: None,
+                side_question: None,
                 seq: 0,
                 cols: DEFAULT_COLS,
                 line_count: 0,
@@ -923,6 +925,7 @@ mod imp {
                 next_artifact_id: 1,
                 next_permission_id: 1,
                 pending_permissions: HashMap::new(),
+                permission_wait: None,
                 last_event_at: None,
                 active_live_output: HashMap::new(),
                 active_response: None,
@@ -1504,6 +1507,10 @@ mod imp {
             "file-drop" => handle_file_drop(&server, &cmd, out).await,
             "file-drop-all" => handle_file_drop_all(&server, &cmd, out).await,
             "file-list" => handle_file_list(&server, &cmd, out).await,
+            "queue" | "rename" | "clear" | "undo" | "retry" | "history" | "mode" | "btw"
+            | "btw-cancel" | "shell-command" | "mcp-login" | "mcp-logout" => {
+                commands::handle(&server, &cmd, out).await
+            }
             "prompt" => handle_prompt(server.clone(), &cmd, out).await,
             "compact" => handle_compact(&server, &cmd, out).await,
             "rewind" => handle_rewind(&server, &cmd, out).await,
@@ -2022,7 +2029,7 @@ mod imp {
             send_ok(
                 out,
                 request_arg(cmd),
-                format!(" :active nil :message {}", sexp_quote("goal cleared")),
+                format!(" :goal-active nil :message {}", sexp_quote("goal cleared")),
             )
             .await;
             return Ok(());
@@ -2052,7 +2059,7 @@ mod imp {
         send_ok(
             out,
             request_arg(cmd),
-            format!(" :active t :message {}", sexp_quote(&message)),
+            format!(" :goal-active t :message {}", sexp_quote(&message)),
         )
         .await;
         Ok(())
@@ -2098,12 +2105,6 @@ mod imp {
         #[cfg(feature = "subagents")]
         if crate::extras::subagents::is_enabled() {
             tools.push("task");
-        }
-        #[cfg(feature = "memory")]
-        tools.extend(["memory_write", "memory_read", "memory_search"]);
-        #[cfg(feature = "advisor")]
-        if crate::extras::advisor::is_enabled() {
-            tools.push("advisor");
         }
         tools.sort_unstable();
         tools
@@ -2938,25 +2939,41 @@ mod imp {
         out: &mpsc::Sender<String>,
     ) -> anyhow::Result<()> {
         let text = string_arg(cmd, "text").context("prompt requires :text")?;
-        let turn = {
-            let mut mutable = server.mutable.lock().await;
-            if mutable.running {
-                anyhow::bail!("agent is already running");
+        anyhow::ensure!(!text.trim().is_empty(), "prompt must not be empty");
+        let mut state = server.mutable.lock().await;
+        if state.running {
+            // Prompt-only clients retain their original fail-if-busy contract.
+            if atom_arg(cmd, "queue").as_deref() == Some("t")
+                && let Some(queue) = &mut state.queue
+            {
+                anyhow::ensure!(queue.len() < 64, "prompt queue is full");
+                queue.push_back(text);
+                let size = queue.len();
+                drop(state);
+                send_ok(
+                    out,
+                    request_arg(cmd),
+                    format!(" :queued {size} :message \"queued #{size}\""),
+                )
+                .await;
+                return Ok(());
             }
-            #[cfg(feature = "loop")]
-            if mutable.loop_state.as_ref().is_some_and(|ls| ls.active) {
-                anyhow::bail!("loop is active; stop it before sending a one-off prompt");
-            }
-            mutable.running = true;
-            mutable.last_error = None;
-            mutable.turn = mutable.turn.saturating_add(1);
-            mutable.turn
-        };
+            anyhow::bail!("agent is already running");
+        }
+        #[cfg(feature = "loop")]
+        if state.loop_state.as_ref().is_some_and(|ls| ls.active) {
+            anyhow::bail!("loop is active; stop it before sending a one-off prompt");
+        }
+        state.running = true;
+        state.queue = Some(Default::default());
+        state.last_error = None;
+        state.turn = state.turn.saturating_add(1);
+        let turn = state.turn;
+        let task = tokio::spawn(run_prompt(server.clone(), text, turn));
+        state.driver_abort_handle = Some(task.abort_handle());
+        drop(state);
         server.update_meta_from_session().await;
         dismiss_attention_marker(&server).await;
-        let run_server = server.clone();
-        let task = tokio::spawn(run_prompt(run_server, text, turn));
-        set_driver_abort_handle(&server, turn, task.abort_handle()).await;
         send_ok(out, request_arg(cmd), format!(" :turn {}", turn)).await;
         Ok(())
     }
@@ -3244,7 +3261,7 @@ mod imp {
     ) -> anyhow::Result<CompactionOutcome> {
         let should_compact = {
             let session = server.session.lock().await;
-            should_auto_compact(&session, &server.cfg, None)
+            should_auto_compact(&session, &server.cfg)
         };
         if !should_compact || server.cli.no_session {
             let session = server.session.lock().await;
@@ -3296,6 +3313,15 @@ mod imp {
             .await;
     }
 
+    // Only session agents use a static preamble. Children keep their full preamble.
+    async fn session_sections(server: &Server) -> Option<Vec<crate::agent::world_state::Section>> {
+        if !server.cli.emacs {
+            return None;
+        }
+        let context = server.context.lock().await;
+        Some(crate::agent::builder::build_sections(&context))
+    }
+
     async fn compact_session(
         server: &Arc<Server>,
         instructions: Option<&str>,
@@ -3334,6 +3360,7 @@ mod imp {
             .compress_messages(&model, &messages, previous_summary.as_deref(), instructions)
             .await?;
 
+        let sections = session_sections(server).await;
         let (tokens, context_window) = {
             let mut session = server.session.lock().await;
             if let Some(call) = compression.provider_call {
@@ -3343,6 +3370,10 @@ mod imp {
                 crate::session::storage::archive_pre_compaction(&session)?;
             }
             session.compress(compression.summary, cut_idx, saved_tokens);
+            // A mid-turn retry goes straight to convert_history, without a new prompt.
+            if let Some(sections) = &sections {
+                session.apply_world_state(sections);
+            }
             if !server.cli.no_session {
                 crate::session::storage::save_session(&session)?;
             }
@@ -3471,6 +3502,8 @@ mod imp {
         let (aborted, abort_handle, driver_abort_handle, partial_response) = {
             let mut mutable = server.mutable.lock().await;
             let was_running = mutable.running;
+            mutable.queue = None;
+            mutable.permission_wait = None;
             let abort_handle = mutable.abort_handle.take();
             let driver_abort_handle = mutable.driver_abort_handle.take();
             mutable.running = false;
@@ -3551,6 +3584,7 @@ mod imp {
                 String::new()
             };
             if abort_running {
+                mutable.permission_wait = None;
                 mutable.running = false;
             }
             (
@@ -3615,7 +3649,15 @@ mod imp {
                     .is_some_and(|req| req.options.is_none()),
                 "unknown permission request"
             );
-            remove_pending_permission(&mut mutable.pending_permissions, request)
+            let removed = remove_pending_permission(&mut mutable.pending_permissions, request);
+            if !mutable
+                .pending_permissions
+                .values()
+                .any(|r| r.options.is_none() && !r.reply.is_closed())
+            {
+                mutable.permission_wait = None;
+            }
+            removed
         }
         .context("unknown permission request")?;
 
@@ -3742,32 +3784,43 @@ mod imp {
         loop {
             let (cleared_current_turn, response) =
                 run_prompt_once(server.clone(), prompt, current_turn, false).await;
-            if !cleared_current_turn || response.is_none() {
-                if cleared_current_turn {
-                    mark_session_attention(&server).await;
-                }
+            if !cleared_current_turn {
                 break;
             }
-            let Some(next_prompt) =
+            // Select the next turn atomically, before opening the idle gate.
+            // A submitted follow-up has priority over automatic goal nudges.
+            let mut state = server.mutable.lock().await;
+            if state.turn != current_turn || !state.running {
+                break;
+            }
+            let queued = state.queue.as_mut().and_then(|queue| queue.pop_front());
+            let is_nudge = queued.is_none();
+            let next = queued.or_else(|| {
+                response.as_ref()?;
                 crate::agent::tools::goal::next_goal_nudge(server.cfg.resolve_goal_max_nudges())
-            else {
+            });
+            let Some(next) = next else {
+                state.queue = None;
+                state.running = false;
+                state.driver_abort_handle = None;
+                drop(state);
                 mark_session_attention(&server).await;
                 break;
             };
+            state.turn += 1;
+            state.last_error = None;
+            current_turn = state.turn;
+            drop(state);
             clear_session_attention(&server).await;
-            server
-                .broadcast_event(
-                    "goal-nudge",
-                    format!(" :message {}", sexp_quote("goal still open; continuing...")),
-                )
-                .await;
-            current_turn = {
-                let mut mutable = server.mutable.lock().await;
-                mutable.turn += 1;
-                mutable.running = true;
-                mutable.turn
-            };
-            prompt = next_prompt;
+            if is_nudge {
+                server
+                    .broadcast_event(
+                        "goal-nudge",
+                        format!(" :message {}", sexp_quote("goal still open; continuing...")),
+                    )
+                    .await;
+            }
+            prompt = next;
         }
         finish_driver(&server, current_turn).await;
     }
@@ -3814,8 +3867,11 @@ mod imp {
         let cleared_current_turn = {
             let mut mutable = server.mutable.lock().await;
             if mutable.turn == turn {
-                mutable.running = false;
+                if mutable.queue.is_none() {
+                    mutable.running = false;
+                }
                 mutable.abort_handle = None;
+                mutable.permission_wait = None;
                 true
             } else {
                 false
@@ -3894,8 +3950,12 @@ mod imp {
         text: String,
         turn: u64,
     ) -> anyhow::Result<Option<String>> {
+        let sections = session_sections(&server).await;
         let (history, user_index, mut assistant_index, attachments, audio_note) = {
             let mut session = server.session.lock().await;
+            if let Some(sections) = &sections {
+                session.apply_world_state(sections);
+            }
             let user_index = session.messages.len();
             let audio_note = session.preflight_audio();
             let history = convert_history(&session);
@@ -4051,9 +4111,9 @@ mod imp {
         let mut stream_render = StreamRenderState::new(Instant::now());
         let mut reasoning_buf = String::new();
         let mut reasoning_segment = 0usize;
-        /// When the current segment last wrote its entry to the activity log.
-        /// Reasoning can stream for a long time, so the log gets an entry at once
-        /// and then at this cadence instead of only when the segment ends.
+        // When the current segment last wrote its entry to the activity log.
+        // Reasoning can stream for a long time, so the log gets an entry at once
+        // and then at this cadence instead of only when the segment ends.
         let mut thinking_recorded_at: Option<Instant> = None;
         let mut awaiting_compaction_relief = false;
         let mut continued_after_auto_compact = false;
@@ -5194,6 +5254,14 @@ mod imp {
                     .retain(|_, r| !r.reply.is_closed());
                 let id = mutable.next_permission_id;
                 mutable.next_permission_id = mutable.next_permission_id.saturating_add(1);
+                if req.reply.is_closed() {
+                    continue;
+                }
+                if req.options.is_none() && mutable.running && mutable.permission_wait.is_none() {
+                    use crate::extras::status_signals::{BlockedReason, blocked_scope};
+                    mutable.permission_wait =
+                        blocked_scope(server.status_signals.as_ref(), BlockedReason::Permission);
+                }
                 let event = ask_event(id, &req);
                 mutable.pending_permissions.insert(id, req);
                 event
@@ -5616,6 +5684,11 @@ mod imp {
         // The daemon counter restarts on resume. Use the same user index as live turns.
         let mut turn = 0usize;
         for (message_index, msg) in session.messages.iter().enumerate() {
+            if msg.role == MessageRole::System
+                && crate::agent::world_state::is_section(&msg.content)
+            {
+                continue;
+            }
             if let Some(row) = plans.remove(&message_index) {
                 if let Some(&pos) = plan_positions.get(&row.message_index) {
                     out[pos] = row;
@@ -6634,7 +6707,10 @@ mod imp {
 
     fn tool_duration_suffix(duration_ms: u64) -> String {
         if duration_ms > 0 {
-            format!(" [{}]", crate::ui::events::fmt_duration_ms(duration_ms))
+            format!(
+                " [{}]",
+                crate::session::format::fmt_duration_ms(duration_ms)
+            )
         } else {
             String::new()
         }
@@ -6757,7 +6833,7 @@ mod imp {
         cols: usize,
     ) -> Vec<WireLine> {
         let mut out = render_assistant_lines(text, cols, false);
-        if let Some(marker) = crate::ui::events::thinking_marker(provider_usage) {
+        if let Some(marker) = crate::session::format::thinking_marker(provider_usage) {
             out.push(WireLine::new(marker, "zs-reasoning"));
         }
         out.push(blank_line());
@@ -8568,10 +8644,11 @@ mod imp {
         }
 
         #[test]
-        fn builtin_tools_include_goal_update() {
+        fn builtin_tools_include_task_tracking_but_not_persistent_notes() {
             let tools = builtin_tool_names(&Config::default());
             assert!(tools.contains(&"goal_update"));
             assert!(tools.contains(&"todo_write"));
+            assert!(!tools.iter().any(|name| name.starts_with("memory_")));
             assert!(string_list_to_sexp(&["goal_update", "todo_write"]).contains("goal_update"));
         }
 
@@ -9382,6 +9459,8 @@ mod imp {
         #[test]
         fn agent_ended_error_is_only_for_current_running_turn() {
             let mutable = MutableState {
+                queue: None,
+                side_question: None,
                 seq: 0,
                 cols: DEFAULT_COLS,
                 line_count: 0,
@@ -9396,6 +9475,7 @@ mod imp {
                 next_artifact_id: 1,
                 next_permission_id: 1,
                 pending_permissions: HashMap::new(),
+                permission_wait: None,
                 last_event_at: None,
                 active_live_output: HashMap::new(),
                 active_response: None,
@@ -9418,7 +9498,7 @@ mod imp {
             let cfg = Config::default();
             let mut session = Session::new("openai", "gpt", 1_000);
             session.add_message(MessageRole::User, &"x".repeat(900 * 4));
-            assert!(should_auto_compact(&session, &cfg, None));
+            assert!(should_auto_compact(&session, &cfg));
         }
 
         #[test]
@@ -10178,6 +10258,154 @@ mod imp {
             assert!(task.await.unwrap_err().is_cancelled());
             assert!(!server.mutable.lock().await.running);
             let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
+        async fn followups_are_fifo_and_opt_in_and_pop_restores_draft() {
+            let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (mut server, _registration, _listener) = test_server(prompts.clone());
+            Arc::get_mut(&mut server).unwrap().cli.emacs = true;
+            server.context.lock().await.agents = Some("private repository instructions".into());
+            let (tx, mut rx) = mpsc::channel(20);
+            // Hold the agent builder until all prompts have reached the same driver.
+            let lock = server.context.lock().await;
+            for (i, text) in ["first", "second", "third", "draft"].iter().enumerate() {
+                let request =
+                    parse_command(&format!("(prompt :queue t :text \"{text}\")")).unwrap();
+                handle_prompt(server.clone(), &request, &tx).await.unwrap();
+                let reply = rx.recv().await.unwrap();
+                assert_eq!(reply.contains(":queued"), i > 0);
+            }
+            let plain = parse_command("(prompt :text \"no queue\")").unwrap();
+            assert!(handle_prompt(server.clone(), &plain, &tx).await.is_err());
+            handle_command(
+                server.clone(),
+                parse_command("(queue :action pop)").unwrap(),
+                &tx,
+            )
+            .await;
+            assert!(rx.recv().await.unwrap().contains(":draft \"draft\""));
+            drop(lock);
+            wait_for_prompt(&prompts, "third").await;
+            wait_for_not_running(&server).await;
+            assert_eq!(
+                prompts.lock().unwrap().as_slice(),
+                ["first", "second", "third"]
+            );
+            let session = server.session.lock().await;
+            assert_eq!(
+                session
+                    .messages
+                    .iter()
+                    .filter(|msg| msg.content.contains("private repository instructions"))
+                    .count(),
+                1
+            );
+            drop(session);
+            let lines = render_session_lines(&server, 80).await;
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| line.text.contains("private repository instructions"))
+            );
+        }
+
+        #[tokio::test]
+        async fn compact_restores_repository_context_before_a_mid_turn_retry() {
+            let (mut server, _registration, _listener) = test_server(Default::default());
+            let owner = Arc::get_mut(&mut server).unwrap();
+            owner.cli.emacs = true;
+            owner.cfg.keep_recent_tokens = Some(1);
+            server.context.lock().await.agents = Some("test context for continuation".into());
+            let sections = session_sections(&server).await.unwrap();
+            {
+                let mut session = server.session.lock().await;
+                session.apply_world_state(&sections);
+                session.add_message(MessageRole::User, "some earlier conversation");
+                session.add_message(MessageRole::Assistant, "last message");
+            }
+            assert!(compact_session(&server, None).await.unwrap().compacted);
+            let mut session = server.session.lock().await;
+            assert!(
+                session
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("test context for continuation"))
+            );
+            assert_eq!(session.apply_world_state(&sections), 0);
+        }
+
+        #[tokio::test]
+        async fn abort_discards_queue_and_never_queues_during_compaction() {
+            let (server, _registration, _listener) = test_server(Default::default());
+            let (tx, _rx) = mpsc::channel(10);
+            let cmd = parse_command("(prompt :queue t :text \"pending\")").unwrap();
+            server.mutable.lock().await.running = true;
+            assert!(handle_prompt(server.clone(), &cmd, &tx).await.is_err());
+            server.mutable.lock().await.queue = Some(Default::default());
+            handle_prompt(server.clone(), &cmd, &tx).await.unwrap();
+            interrupt_running_prompt(&server, false).await.unwrap();
+            assert!(server.mutable.lock().await.queue.is_none());
+        }
+
+        #[tokio::test]
+        async fn side_question_is_separate_from_running_turn_and_security_mode_changes_require_idle()
+         {
+            let (mut server, _registration, _listener) = test_server(Default::default());
+            let (permission, _, _) = crate::build_permission_checker(&server.cli, &server.cfg, &[]);
+            Arc::get_mut(&mut server).unwrap().permission = permission;
+            let (tx, mut rx) = mpsc::channel(10);
+            let mode = "(mode :request 1 :mode readonly)";
+            handle_command(server.clone(), parse_command(mode).unwrap(), &tx).await;
+            assert!(rx.recv().await.unwrap().starts_with("(ok "));
+            server.mutable.lock().await.running = true;
+            handle_command(
+                server.clone(),
+                parse_command("(mode :request 2 :mode standard)").unwrap(),
+                &tx,
+            )
+            .await;
+            assert!(rx.recv().await.unwrap().starts_with("(error "));
+            assert_eq!(
+                server.permission.as_ref().unwrap().lock().unwrap().mode(),
+                crate::permission::SecurityMode::ReadOnly
+            );
+            handle_command(
+                server.clone(),
+                parse_command(r#"(btw :request 3 :text "separate")"#).unwrap(),
+                &tx,
+            )
+            .await;
+            let responses = format!("{} {}", rx.recv().await.unwrap(), rx.recv().await.unwrap());
+            assert!(responses.contains(":report \"Side question\""));
+            assert!(responses.contains("separate") && responses.contains("1 input"));
+            assert!(server.mutable.lock().await.running);
+            assert!(server.session.lock().await.messages.is_empty());
+        }
+
+        #[tokio::test]
+        async fn session_actions_keep_drafts_out_of_history() {
+            let (server, _registration, _listener) = test_server(Default::default());
+            let (tx, mut rx) = mpsc::channel(10);
+            {
+                let mut s = server.session.lock().await;
+                s.add_message(MessageRole::User, "try again");
+                s.add_message(MessageRole::Assistant, "answer");
+            }
+            for (name, count) in [("retry", 2), ("undo", 0), ("redo", 2), ("clear", 0)] {
+                handle_command(
+                    server.clone(),
+                    parse_command(&format!("({name})")).unwrap(),
+                    &tx,
+                )
+                .await;
+                let reply = rx.recv().await.unwrap();
+                assert!(reply.starts_with("(ok "), "{reply}");
+                if name == "retry" {
+                    assert!(reply.contains(":draft \"try again\""));
+                }
+                assert_eq!(server.session.lock().await.messages.len(), count);
+            }
         }
 
         #[tokio::test]
@@ -11561,6 +11789,8 @@ mod imp {
                 mcp_manager: Mutex::new(None),
                 events: broadcast::channel(EVENT_BUFFER).0,
                 mutable: Mutex::new(MutableState {
+                    queue: None,
+                    side_question: None,
                     seq: 0,
                     cols: DEFAULT_COLS,
                     line_count: 0,
@@ -11575,6 +11805,7 @@ mod imp {
                     next_artifact_id: 1,
                     next_permission_id: 1,
                     pending_permissions: HashMap::new(),
+                    permission_wait: None,
                     last_event_at: None,
                     active_live_output: HashMap::new(),
                     active_response: None,

@@ -1,6 +1,7 @@
 pub(crate) mod audio;
 pub mod chat_history;
 pub mod fork;
+pub(crate) mod format;
 pub mod storage;
 pub mod timing;
 
@@ -499,9 +500,6 @@ pub struct Session {
     pub compactions: Vec<Compaction>,
     #[serde(skip)]
     pub rewind_undo: Option<RewindUndo>,
-    /// Retain the TUI turn clock across compaction and audio retries only.
-    #[serde(skip)]
-    pub persistent_turn: Option<crate::agent::persistent::Turn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalState>,
     pub created_at: CompactString,
@@ -537,18 +535,6 @@ pub struct Session {
     #[cfg(feature = "multimodal")]
     #[serde(skip)]
     pub pending_media: Vec<crate::extras::multimodal::MediaAttachment>,
-    /// Display preference (set from config at startup, not persisted): show the
-    /// session cost in the status bar even when it is $0.0000.
-    #[serde(skip)]
-    pub show_cost_always: bool,
-    /// Current git branch of `working_dir`, for the status bar. Refreshed at
-    /// runtime, not persisted.
-    #[serde(skip)]
-    pub git_branch: Option<CompactString>,
-    /// Working-tree change counts and upstream sync, for the status bar.
-    /// Computed only when the statusline uses a git change/status item. Not persisted.
-    #[serde(skip)]
-    pub git_status: Option<GitStatus>,
     /// Whether reasoning/thinking is enabled for this session.
     #[serde(default = "default_true")]
     pub reasoning_enabled: bool,
@@ -565,7 +551,7 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<crate::config::ServiceTier>,
     /// Estimated tokens for the fixed request overhead that never lives in
-    /// `messages` — system prompt, tool-use preamble, context files, memory.
+    /// `messages` — system prompt, tool-use preamble, and context files.
     /// Used only before the first real calibration (see
     /// [`effective_context_tokens`](Self::effective_context_tokens)); once the
     /// provider reports real usage, the calibration anchor already includes this
@@ -573,23 +559,6 @@ pub struct Session {
     /// persisted.
     #[serde(skip)]
     pub overhead_tokens: u64,
-}
-
-/// Working-tree summary parsed from `git status --porcelain=v2 --branch`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct GitStatus {
-    pub staged: u32,
-    pub modified: u32,
-    pub deleted: u32,
-    pub untracked: u32,
-    pub ahead: u32,
-    pub behind: u32,
-}
-
-impl GitStatus {
-    pub fn is_dirty(&self) -> bool {
-        self.staged + self.modified + self.deleted + self.untracked > 0
-    }
 }
 
 fn encode_url(value: &str) -> String {
@@ -649,7 +618,7 @@ impl Session {
             "on" => true,
             "off" => false,
             "toggle" => !self.fast_mode_requested(cfg),
-            _ => anyhow::bail!("usage: /fast [on|off|status]"),
+            _ => anyhow::bail!("expected fast mode on, off, toggle or status"),
         };
         self.service_tier = Some(if enabled {
             ServiceTier::Fast
@@ -710,7 +679,6 @@ impl Session {
             provider_calls: Vec::new(),
             compactions: Vec::new(),
             rewind_undo: None,
-            persistent_turn: None,
             goal: None,
             created_at: now.clone(),
             updated_at: now,
@@ -735,9 +703,6 @@ impl Session {
             permission_allowlist: Vec::new(),
             #[cfg(feature = "multimodal")]
             pending_media: Vec::new(),
-            show_cost_always: false,
-            git_branch: None,
-            git_status: None,
             reasoning_enabled: true,
             #[cfg(feature = "subagents")]
             subagents_enabled: None,
@@ -751,102 +716,6 @@ impl Session {
     #[cfg(feature = "subagents")]
     pub fn resolve_subagents_enabled(&self, _cfg: &crate::config::Config) -> bool {
         self.subagents_enabled.unwrap_or(true)
-    }
-
-    /// Read the current git branch for `dir`, or `None` outside a repo / on a
-    /// detached HEAD (then a short commit hash is returned instead). Reads
-    /// `.git/HEAD` directly (cheap) rather than spawning git, and follows the
-    /// `.git` file pointer used by worktrees and submodules.
-    pub fn detect_git_branch(dir: &str) -> Option<CompactString> {
-        use std::path::{Path, PathBuf};
-        let dir_path = Path::new(dir);
-        let dot_git = dir_path.join(".git");
-        let gitdir = if dot_git.is_dir() {
-            dot_git
-        } else if dot_git.is_file() {
-            let content = std::fs::read_to_string(&dot_git).ok()?;
-            let rel = content.strip_prefix("gitdir:")?.trim();
-            let p = PathBuf::from(rel);
-            if p.is_absolute() { p } else { dir_path.join(p) }
-        } else {
-            return None;
-        };
-        let head = std::fs::read_to_string(gitdir.join("HEAD")).ok()?;
-        let head = head.trim();
-        if let Some(rest) = head.strip_prefix("ref:") {
-            let r = rest.trim();
-            Some(CompactString::new(
-                r.strip_prefix("refs/heads/").unwrap_or(r),
-            ))
-        } else if !head.is_empty() {
-            // Detached HEAD: show a short commit hash.
-            Some(CompactString::new(&head[..head.len().min(8)]))
-        } else {
-            None
-        }
-    }
-
-    /// Refresh [`git_branch`](Self::git_branch) from the current `working_dir`.
-    pub fn refresh_git_branch(&mut self) {
-        self.git_branch = Self::detect_git_branch(&self.working_dir);
-    }
-
-    /// Refresh [`git_status`](Self::git_status) by running `git status` in
-    /// `working_dir`. Only call this when the statusline actually shows a git
-    /// change/status item: it spawns a subprocess (throttled by the caller).
-    pub fn refresh_git_status(&mut self) {
-        self.git_status = Self::detect_git_status(&self.working_dir);
-    }
-
-    fn detect_git_status(dir: &str) -> Option<GitStatus> {
-        let out = std::process::Command::new("git")
-            .args(["status", "--porcelain=v2", "--branch"])
-            .current_dir(dir)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(Self::parse_porcelain(&String::from_utf8_lossy(&out.stdout)))
-    }
-
-    /// Parse `git status --porcelain=v2 --branch` output into a [`GitStatus`].
-    pub fn parse_porcelain(text: &str) -> GitStatus {
-        let mut s = GitStatus::default();
-        for line in text.lines() {
-            if let Some(ab) = line.strip_prefix("# branch.ab ") {
-                // Format: "+<ahead> -<behind>"
-                for tok in ab.split_whitespace() {
-                    if let Some(n) = tok.strip_prefix('+') {
-                        s.ahead = n.parse().unwrap_or(0);
-                    } else if let Some(n) = tok.strip_prefix('-') {
-                        s.behind = n.parse().unwrap_or(0);
-                    }
-                }
-            } else if let Some(rest) = line.strip_prefix("1 ").or_else(|| line.strip_prefix("2 ")) {
-                // Changed/renamed entry. The XY field is the first token: index
-                // status (staged) then worktree status.
-                if let Some(xy) = rest.split_whitespace().next() {
-                    let mut chars = xy.chars();
-                    let x = chars.next().unwrap_or('.');
-                    let y = chars.next().unwrap_or('.');
-                    if x != '.' {
-                        s.staged += 1;
-                    }
-                    match y {
-                        'M' => s.modified += 1,
-                        'D' => s.deleted += 1,
-                        _ => {}
-                    }
-                }
-            } else if line.starts_with("u ") {
-                // Unmerged paths count as a working-tree modification.
-                s.modified += 1;
-            } else if line.starts_with("? ") {
-                s.untracked += 1;
-            }
-        }
-        s
     }
 
     pub fn add_message(&mut self, role: MessageRole, content: &str) {
@@ -988,7 +857,7 @@ impl Session {
         id: &str,
         call_id: Option<&str>,
     ) {
-        let content = crate::ui::utils::format_tool_call_summary(name, args);
+        let content = format::format_tool_call_summary(name, args);
         let tokens = Self::estimate_tokens(&content);
         self.messages.push(SessionMessage {
             role: MessageRole::ToolCall,
@@ -1109,6 +978,8 @@ impl Session {
         // path converts it into a user message and gates it on the model.
         #[cfg(feature = "multimodal")]
         let mut media_tokens = 0u64;
+        #[cfg(not(feature = "multimodal"))]
+        let media_tokens = 0u64;
         #[cfg(feature = "multimodal")]
         {
             let pending = crate::extras::multimodal::take_pending_media_for(&content);
@@ -1218,7 +1089,7 @@ impl Session {
         }
         self.add_message(
             MessageRole::SubagentToolCall,
-            &crate::ui::utils::format_tool_call_summary(name, args),
+            &format::format_tool_call_summary(name, args),
         );
     }
 
@@ -1333,6 +1204,14 @@ impl Session {
                 .sum();
             self.calibrated_tokens = self.calibrated_tokens.saturating_sub(removed);
             self.calibrated_msg_count = new_len;
+        }
+        // A fork or rewind may discard a replacement. Reissue the current
+        // sections instead of trusting a fingerprint for text no longer present.
+        if self.messages[new_len..]
+            .iter()
+            .any(|m| m.role == MessageRole::System)
+        {
+            self.world_state.clear();
         }
         self.messages.truncate(new_len);
         self.provider_calls

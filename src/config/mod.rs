@@ -15,9 +15,6 @@ use crate::permission::{PermissionConfig, PermissionConfigs};
 #[cfg(feature = "mcp")]
 use crate::extras::mcp::config::McpServerConfig;
 
-#[cfg(feature = "acp")]
-use crate::extras::acp::config::AcpServerConfig;
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -94,10 +91,6 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mid_turn_compact_threshold: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub always_show_welcome: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none", rename = "auto-update-themes")]
-    pub auto_update_themes: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub custom_providers: Option<HashMap<String, types::CustomProviderConfig>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission: Option<serde_json::Value>,
@@ -137,28 +130,10 @@ pub struct Config {
     pub default_permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "permission-modes")]
     pub permission_modes: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub show_tool_details: Option<ShowToolDetails>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub show_reasoning: Option<bool>,
-    /// Configurable status-bar (up to 3 lines). When absent, a built-in
-    /// default layout is used.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub statusline: Option<types::StatusLineConfig>,
-    /// Left padding (columns) for the chat area. Default: 0.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub chat_left_margin: Option<u16>,
-
-    #[cfg(feature = "git-worktree")]
-    #[serde(skip_serializing_if = "Option::is_none", rename = "wt-auto-merge")]
-    pub wt_auto_merge: Option<bool>,
     #[cfg(feature = "git-worktree")]
     #[serde(skip_serializing_if = "Option::is_none", rename = "wt-base-dir")]
     pub wt_base_dir: Option<String>,
 
-    #[cfg(feature = "git-worktree")]
-    #[serde(skip_serializing_if = "Option::is_none", rename = "wt-force")]
-    pub wt_force: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -170,15 +145,6 @@ pub struct Config {
     #[cfg(feature = "mcp")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, McpServerConfig>>,
-    #[cfg(feature = "acp")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acp_servers: Option<HashMap<String, AcpServerConfig>>,
-    #[cfg(feature = "acp")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acp_host: Option<String>,
-    #[cfg(feature = "acp")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub acp_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edit_system: Option<types::EditSystem>,
     #[cfg(feature = "subagents")]
@@ -188,8 +154,6 @@ pub struct Config {
     pub deny_repeated_reads: Option<bool>,
     /// Show the session cost in the status bar even when it is $0.0000 (e.g. when
     /// the model has no per-token pricing configured). Default: false.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub show_cost_always: Option<bool>,
     #[cfg(feature = "subagents")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_enabled: Option<bool>,
@@ -202,12 +166,6 @@ pub struct Config {
     #[cfg(feature = "subagents")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_provider: Option<CompactString>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub colors: Option<types::ColorsConfig>,
-
-    #[cfg(feature = "advisor")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub advisor: Option<types::AdvisorConfig>,
 }
 
 impl Config {
@@ -314,10 +272,6 @@ impl Config {
 
     pub fn resolve_keep_recent_tokens(&self) -> u64 {
         self.keep_recent_tokens.unwrap_or(10_000)
-    }
-
-    pub fn resolve_chat_left_margin(&self) -> u16 {
-        self.chat_left_margin.unwrap_or(0)
     }
 
     /// Resolves temperature: CLI `--temperature` > quick-model `temperature` >
@@ -455,22 +409,6 @@ impl Config {
         self.subagent_max_list_dir_entries
     }
 
-    pub fn resolve_always_show_welcome(&self) -> bool {
-        self.always_show_welcome.unwrap_or(false)
-    }
-
-    pub fn resolve_show_reasoning(&self) -> bool {
-        self.show_reasoning.unwrap_or(false)
-    }
-
-    pub fn resolve_auto_update_themes(&self) -> Option<bool> {
-        self.auto_update_themes
-    }
-
-    pub fn resolve_show_cost_always(&self) -> bool {
-        self.show_cost_always.unwrap_or(false)
-    }
-
     #[cfg(feature = "mcp")]
     pub fn resolve_enable_exa_mcp(&self) -> bool {
         self.enable_exa_mcp.unwrap_or(true)
@@ -515,26 +453,6 @@ impl Config {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ShowToolDetails {
-    Bool(bool),
-    Lines(usize),
-}
-
-impl Default for ShowToolDetails {
-    fn default() -> Self {
-        ShowToolDetails::Lines(1)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum ResolvedShowToolDetails {
-    Off,
-    Limited(usize),
-    Unlimited,
-}
-
 /// Convenience: resolves temperature with all sources (CLI, quick model, global config).
 pub fn resolve_temperature(cli: &crate::cli::Cli, cfg: &Config, model_id: &str) -> Option<f64> {
     let qm = quick_models_map(cfg);
@@ -554,14 +472,4 @@ pub fn resolve_reasoning_effort(
 ) -> Option<CompactString> {
     let qm = quick_models_map(cfg);
     cfg.resolve_reasoning_effort(cli, provider, model_id, &qm)
-}
-
-impl ShowToolDetails {
-    pub fn resolve(&self) -> ResolvedShowToolDetails {
-        match self {
-            ShowToolDetails::Bool(false) => ResolvedShowToolDetails::Off,
-            ShowToolDetails::Bool(true) => ResolvedShowToolDetails::Unlimited,
-            ShowToolDetails::Lines(n) => ResolvedShowToolDetails::Limited(*n),
-        }
-    }
 }

@@ -65,7 +65,7 @@ pub struct Cli {
     #[arg(short = 'r', long = "resume", help = "List recent sessions")]
     pub resume: bool,
 
-    #[arg(long = "session", help = "Load session by ID prefix")]
+    #[arg(long = "session", help = "Load session by ID prefix or exact name")]
     pub session: Option<String>,
 
     #[arg(
@@ -135,7 +135,7 @@ pub struct Cli {
     #[arg(long = "no-tools", help = "Disable all tools")]
     pub no_tools: bool,
 
-    #[arg(long = "no-color", help = "Disable colored TUI output")]
+    #[arg(long = "no-color", help = "Use a monochrome terminal")]
     pub no_color: bool,
 
     #[arg(long = "restrictive", short = 'R', help = "Ask for all operations")]
@@ -203,21 +203,6 @@ pub struct Cli {
     )]
     pub loop_mode: bool,
 
-    #[cfg(feature = "acp")]
-    #[arg(
-        long = "acp",
-        help = "Enable ACP (Agent Communication Protocol) support"
-    )]
-    pub acp_enabled: bool,
-
-    #[cfg(feature = "acp")]
-    #[arg(long = "acp-host", help = "ACP TCP bind host [default: stdio mode]")]
-    pub acp_host: Option<String>,
-
-    #[cfg(feature = "acp")]
-    #[arg(long = "acp-port", help = "ACP TCP bind port [default: 7243]")]
-    pub acp_port: Option<u16>,
-
     #[cfg(feature = "loop")]
     #[arg(long = "loop-prompt", help = "Prompt for each loop iteration")]
     pub loop_prompt: Option<String>,
@@ -238,17 +223,16 @@ pub struct Cli {
     pub loop_run: Option<String>,
 
     #[cfg(feature = "git-worktree")]
-    #[arg(long = "worktree", help = "Create a git worktree and cd into it")]
+    #[arg(
+        long = "worktree",
+        help = "Open a terminal session in a new Git worktree"
+    )]
     pub worktree: Option<String>,
-
-    #[cfg(feature = "git-worktree")]
-    #[arg(long = "wt-auto-merge", help = "Auto-merge worktree branch on exit")]
-    pub wt_auto_merge: bool,
 
     #[cfg(feature = "git-worktree")]
     #[arg(
         long = "parallel",
-        help = "Create a worktree with timestamp name and auto-merge on exit"
+        help = "Start a session in a new worktree with a generated name"
     )]
     pub parallel: bool,
 
@@ -258,53 +242,6 @@ pub struct Cli {
         help = "Base directory for worktrees (default: parent of current repo)"
     )]
     pub wt_base_dir: Option<String>,
-
-    #[cfg(feature = "git-worktree")]
-    #[arg(
-        long = "wt-force",
-        help = "Force worktree remove and branch delete even if dirty"
-    )]
-    pub wt_force: bool,
-
-    #[cfg(feature = "advisor")]
-    #[arg(
-        long = "advisor",
-        help = "Enable advisor tool (model can consult a stronger reviewer model)"
-    )]
-    pub advisor: bool,
-
-    #[cfg(feature = "advisor")]
-    #[arg(
-        long = "advisor-model",
-        help = "Advisor model name (e.g. 'claude-opus-4-8')"
-    )]
-    pub advisor_model: Option<String>,
-
-    #[cfg(feature = "advisor")]
-    #[arg(
-        long = "advisor-max-uses",
-        help = "Maximum advisor calls per request (default: 3)"
-    )]
-    pub advisor_max_uses: Option<usize>,
-
-    #[cfg(feature = "advisor")]
-    #[arg(
-        long = "advisor-human-handoff",
-        help = "Route advisor calls to the user instead of a model",
-        default_missing_value = "true",
-        num_args = 0..=1,
-        require_equals = true,
-        default_value = "false"
-    )]
-    pub advisor_human_handoff: Option<bool>,
-
-    #[cfg(feature = "advisor")]
-    #[arg(
-        long = "advisor-kilobytes-limit",
-        help = "Max total kilobytes of conversation context to send to the advisor (head: half, tail: half). Default: 256",
-        default_value = "256"
-    )]
-    pub advisor_kilobytes_limit: u32,
 
     #[cfg(feature = "status-signals")]
     #[arg(
@@ -539,6 +476,12 @@ pub enum ConfigCommand {
     },
     #[command(about = "List configured quick-model names")]
     QuickModels,
+    #[command(about = "Save a named quick model for --quick-model")]
+    SaveModel {
+        name: String,
+        provider: String,
+        model: String,
+    },
     #[command(about = "Persist the default provider and reset model to its default")]
     SetProvider {
         #[arg(help = "Provider name")]
@@ -855,6 +798,11 @@ mod tests {
 }
 
 impl Cli {
+    /// Called only after utility commands and daemon launch requests have returned.
+    pub fn terminal_client(&self) -> bool {
+        !self.print && !self.emacs && !self.subagent_live && !self.resolve_loop_mode()
+    }
+
     /// Whether headless loop mode was requested. `--loop` only exists when the
     /// `loop` feature is compiled in, so call sites must not read the field
     /// directly: this helper keeps non-default builds compiling.
@@ -961,70 +909,10 @@ impl Cli {
     }
 
     #[cfg(feature = "git-worktree")]
-    pub fn resolve_wt_auto_merge(&self, cfg: &config::Config) -> bool {
-        self.wt_auto_merge || self.parallel || cfg.wt_auto_merge.unwrap_or(false)
-    }
-
-    #[cfg(feature = "git-worktree")]
     pub fn resolve_wt_base_dir(&self, cfg: &config::Config) -> Option<std::path::PathBuf> {
         self.wt_base_dir
             .clone()
             .or_else(|| cfg.wt_base_dir.clone())
             .map(std::path::PathBuf::from)
-    }
-
-    #[cfg(feature = "git-worktree")]
-    pub fn resolve_wt_force(&self, cfg: &config::Config) -> bool {
-        self.wt_force || cfg.wt_force.unwrap_or(false)
-    }
-
-    #[cfg(feature = "advisor")]
-    pub fn resolve_advisor_enabled(&self, cfg: &config::Config) -> bool {
-        if let Some(ref ac) = cfg.advisor {
-            self.advisor || ac.enabled
-        } else {
-            self.advisor
-        }
-    }
-
-    #[cfg(feature = "advisor")]
-    pub fn resolve_advisor_model(&self, cfg: &config::Config) -> String {
-        self.advisor_model
-            .clone()
-            .or_else(|| {
-                cfg.advisor
-                    .as_ref()
-                    .and_then(|a| a.model.clone())
-                    .map(|m| m.to_string())
-            })
-            .unwrap_or_else(|| "deepseek-v4-pro".to_string())
-    }
-
-    #[cfg(feature = "advisor")]
-    pub fn resolve_advisor_max_uses(&self, cfg: &config::Config) -> Option<usize> {
-        self.advisor_max_uses
-            .or_else(|| cfg.advisor.as_ref().and_then(|a| a.max_uses))
-    }
-
-    #[cfg(feature = "advisor")]
-    pub fn resolve_advisor_human_handoff(&self, cfg: &config::Config) -> bool {
-        self.advisor_human_handoff.unwrap_or_else(|| {
-            cfg.advisor
-                .as_ref()
-                .map(|a| a.human_handoff)
-                .unwrap_or(false)
-        })
-    }
-
-    #[cfg(feature = "advisor")]
-    pub fn resolve_advisor_kilobytes_limit(&self, cfg: &config::Config) -> u32 {
-        if self.advisor_kilobytes_limit != 256 {
-            self.advisor_kilobytes_limit
-        } else {
-            cfg.advisor
-                .as_ref()
-                .map(|a| a.advisor_kilobytes_limit)
-                .unwrap_or(256)
-        }
     }
 }

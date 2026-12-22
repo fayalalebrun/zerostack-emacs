@@ -22,14 +22,11 @@ mcp = [
     "rmcp?/transport-streamable-http-client-reqwest",
     "rmcp?/auth",
 ]
-acp = ["dep:agent-client-protocol", "dep:blocking"]
-memory = []                              
 subagents = []
 archmd = []
 multithread = ["tokio/rt-multi-thread"]  
 multimodal = ["dep:png", "dep:zune-jpeg", "dep:zune-core", "dep:gif", "dep:image-webp"]
 pdf = ["multimodal", "rig/pdf"]   
-advisor = []
 rtk = []
 veles = ["dep:veles-core"]
 
@@ -41,7 +38,6 @@ rmcp = { version = "3.12", optional = true, default-features = false, features =
     "transport-streamable-http-client-reqwest",
 ] }
 clap = { version = "4", features = ["derive", "env"] }
-crossterm = "0.29"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
@@ -81,8 +77,6 @@ ignore = "0.4"
 pulldown-cmark = "0.13"
 include_dir = "0.7"
 http = "1"
-agent-client-protocol = { version = "0.12.0", optional = true }
-blocking = { version = "1", optional = true }
 mimalloc = { version = "0.1", default-features = false }
 veles-core = { version = "0.6", optional = true }
 

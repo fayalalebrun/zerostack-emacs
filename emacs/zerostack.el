@@ -200,6 +200,10 @@ math macros while keeping the original LaTeX source and artifact link intact."
 (defvar zerostack-mode-map
   (let ((map (make-sparse-keymap)))
     (define-key map (kbd "RET") #'zerostack-send-input)
+    (define-key map (kbd "M-p") #'zerostack-history)
+    (define-key map (kbd "C-c C-b") #'zerostack-btw)
+    (define-key map (kbd "C-c C-q") #'zerostack-queue)
+    (define-key map (kbd "TAB") #'completion-at-point)
     (define-key map (kbd "C-y") #'zerostack-yank)
     (define-key map [remap yank] #'zerostack-yank)
     (define-key map (kbd "C-RET") #'zerostack-insert-newline)
@@ -451,6 +455,7 @@ Keep SSH diagnostics separate from the machine-readable output."
 (define-derived-mode zerostack-mode fundamental-mode "zerostack"
   "Major mode for native zerostack sessions."
   (setq-local zerostack--host (zerostack--directory-host))
+  (add-hook 'completion-at-point-functions #'zerostack--file-completion nil t)
   (setq-local zerostack--cols zerostack-default-cols)
   (setq-local zerostack--session-title nil)
   (setq-local zerostack--cwd (zerostack--native-path zerostack--host default-directory))
@@ -1829,7 +1834,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
     (zerostack--format-token-usage tokens window)))
 
 (defun zerostack--format-token-usage (tokens window)
-  "Return TUI-style token usage for TOKENS and WINDOW."
+  "Return token usage for TOKENS and WINDOW."
   (when (and (numberp tokens) (numberp window) (> window 0))
     (format "(%s/%s%%)" (zerostack--format-token-count tokens) (/ (* tokens 100) window))))
 
@@ -2569,6 +2574,9 @@ Return non-nil when DIRECTORY was newly added."
   "Record zerostack socket PROCESS EVENT."
   (when (buffer-live-p (process-buffer process))
     (with-current-buffer (process-buffer process)
+      (when (and (eq process zerostack--process) (not (process-live-p process)))
+        (zerostack--restore-prompts)
+        (zerostack--reset-execution))
       (zerostack--append-local-line
        (format "connection %s" (string-trim event))
        (if (memq (process-status process) '(closed exit signal failed)) 'zs-error 'zs-muted)))))
@@ -3251,7 +3259,7 @@ Fast mode uses subscription credits at a higher rate.  A nil STATE toggles."
                           (if zerostack--fast-mode "off" "on"))))
   (let ((state (or state "toggle")))
     (unless (member state '("on" "off" "status" "toggle"))
-      (user-error "Usage: /fast [on|off|status]"))
+      (user-error "Expected fast mode on, off, toggle or status"))
     (zerostack--send-command 'fast :request (zerostack--next-request)
                              :state state)))
 
@@ -3267,13 +3275,214 @@ Fast mode uses subscription credits at a higher rate.  A nil STATE toggles."
                              :request (zerostack--next-request)
                              :level level)))
 
+(defvar-local zerostack--question-draft nil)
+(defvar-local zerostack--initial-prompt nil)
+(defvar-local zerostack--unacknowledged nil
+  "Request IDs and input saved until the daemon accepts each prompt.")
+
+(defun zerostack--restore-prompts (&optional request)
+  "Recover unacknowledged drafts for REQUEST or a lost connection."
+  (let (recovered)
+    (dolist (entry zerostack--unacknowledged)
+      (when (or (null request) (equal (car entry) request))
+        (push (cdr entry) recovered)
+        (setq zerostack--unacknowledged (delq entry zerostack--unacknowledged))))
+    (when recovered
+      (let ((text (string-join recovered "\n")))
+        ;; Never put rejected prompts in the answer to an agent question.
+        (if zerostack--questions
+            (setq zerostack--question-draft
+                  (string-join (delq nil (list zerostack--question-draft text)) "\n"))
+          (zerostack--insert-input text))))))
+
+(defun zerostack--terminal-resize (frame)
+  "Keep the transcript width in sync with the chat windows on FRAME."
+  (dolist (win (window-list frame 'no-minibuffer))
+    (with-current-buffer (window-buffer win)
+      (when (derived-mode-p 'zerostack-mode)
+        (let ((width (max 20 (1- (window-body-width win)))))
+          (unless (equal width zerostack--cols)
+            (if (process-live-p zerostack--process)
+                (zerostack-set-view width)
+              (setq zerostack--cols width))))))))
+
+(defun zerostack-terminal (executable options)
+  "Start an isolated terminal client using EXECUTABLE and parsed OPTIONS.
+This entry point is called only by the standalone launcher, never on load."
+  (setq zerostack-command executable
+        zerostack-default-cols (max 20 (1- (window-body-width)))
+        inhibit-startup-screen t
+        inhibit-startup-message t
+        initial-scratch-message nil
+        ring-bell-function #'ignore
+        use-short-answers t)
+  (menu-bar-mode -1)
+  (when (fboundp 'fido-vertical-mode) (fido-vertical-mode 1))
+  (zerostack-global-mode 1)
+  (add-hook 'window-size-change-functions #'zerostack--terminal-resize)
+  (add-hook 'zerostack-mode-hook
+            (lambda ()
+              (setq-local header-line-format
+                          " Zerostack   C-c / commands   C-c z board   C-c C-c abort   C-x C-c detach")))
+  (let ((chat (zerostack (plist-get options :args))))
+    (switch-to-buffer chat)
+    (delete-other-windows)
+    (setq zerostack--initial-prompt (plist-get options :prompt))))
+
+(defun zerostack--request (name &rest args)
+  (apply #'zerostack--send-command name :request (zerostack--next-request) args))
+
+(defun zerostack-queue (action)
+  "List pending prompts, recover the last one as a draft, or clear them."
+  (interactive (list (completing-read "Prompt queue: " '("list" "pop" "clear") nil t)))
+  (zerostack--request 'queue :action action))
+
+(defun zerostack-btw (question)
+  "Ask a read-only side QUESTION without changing the conversation."
+  (interactive "sSide question: ")
+  (zerostack--request 'btw :text question))
+
+(defun zerostack-btw-cancel ()
+  "Cancel only the side question."
+  (interactive)
+  (zerostack--request 'btw-cancel))
+
+(defun zerostack-security-mode (mode)
+  "Set session permission MODE."
+  (interactive (list (completing-read "Permission mode: "
+                                      '("standard" "guarded" "readonly" "planwrite" "restrictive" "yolo") nil t)))
+  (when (or (not (equal mode "yolo")) (yes-or-no-p "Allow operations outside the workspace too? "))
+    (zerostack--request 'mode :mode mode)))
+
+(defun zerostack-rename (title)
+  "Rename the saved session to TITLE."
+  (interactive (list (read-string "Session name: " zerostack--session-title)))
+  (zerostack--request 'rename :name title))
+
+(defun zerostack-clear ()
+  "Clear conversation history without changing any files in the workspace."
+  (interactive)
+  (when (yes-or-no-p "Clear this conversation, including its summaries? ")
+    (zerostack--request 'clear)))
+
+(defun zerostack-undo-turn ()
+  "Remove the last turn from the conversation.  Files are not changed."
+  (interactive)
+  (zerostack--request 'undo))
+
+(defun zerostack-history ()
+  "Choose a previous prompt on the session host for editing."
+  (interactive)
+  (zerostack--request 'history))
+
+(defun zerostack-retry ()
+  "Recall the last prompt as a draft."
+  (interactive)
+  (zerostack--request 'retry))
+
+(defun zerostack--choose-history (buffer history)
+  ;; Never enter a recursive minibuffer from a process filter.
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (if (null history) (message "No prompt history")
+        (zerostack--insert-input (completing-read "Recall prompt: " history nil t))))))
+
+(defun zerostack-shell-command (command)
+  "Run COMMAND in the session workspace.  Save the result in the chat."
+  (interactive (list (read-shell-command "Run in session and record output: ")))
+  (zerostack--request 'shell-command :command command))
+
+(defun zerostack-drop-file (index)
+  "Remove the attachment at zero-based INDEX."
+  (interactive "nAttachment index: ")
+  (zerostack--request 'file-drop :index index))
+
+(defun zerostack--file-completion ()
+  "Offer file completion after @ in editable input."
+  (when (and (markerp zerostack--input-marker) (>= (point) zerostack--input-marker))
+    (save-restriction
+      (narrow-to-region zerostack--input-marker (point))
+      (when (looking-back "\\(?:^\\|[[:space:]]\\)@\\([^[:space:]]*\\)" (point-min))
+        (list (match-beginning 1) (point) #'completion-file-name-table :exclusive 'no)))))
+
+(defun zerostack-mcp-login (name)
+  "Start OAuth for MCP server NAME."
+  (interactive "sMCP server: ")
+  (zerostack--request 'mcp-login :server name))
+
+(defun zerostack-mcp-logout (name)
+  "Forget the OAuth token for MCP server NAME."
+  (interactive "sMCP server: ")
+  (when (yes-or-no-p (format "Remove stored token for %s? " name))
+    (zerostack--request 'mcp-logout :server name)))
+
+(defun zerostack-save-model (name)
+  "Save the current provider and model as quick model NAME."
+  (interactive "sQuick model name: ")
+  (when zerostack--host (user-error "Use the remote host's config command"))
+  (message "%s" (zerostack--config-command "save-model" name zerostack--provider zerostack--model)))
+
+(defun zerostack-refresh-models ()
+  "Refresh the current provider's model catalog."
+  (interactive)
+  (when zerostack--host (user-error "Use the remote host's config command"))
+  (let ((models (zerostack--config-lines "models" zerostack--provider "--refresh")))
+    (zerostack-model-menu (completing-read "Model: " models nil nil nil nil zerostack--model))))
+
+(defun zerostack--show-report (title body)
+  (let ((buffer (get-buffer-create (format "*Zerostack %s: %s*" title zerostack--session))))
+    (with-current-buffer buffer
+      (let ((inhibit-read-only t))
+        (erase-buffer)
+        (insert body "\n")
+        (goto-char (point-min))
+        (special-mode)))
+    (display-buffer buffer)))
+
+(defun zerostack--worktree-pair ()
+  (when zerostack--host (user-error "Use Git on the remote host"))
+  (let* ((here (file-truename default-directory))
+         (root (string-trim (zerostack-board--call-git here "rev-parse" "--show-toplevel")))
+         (main (zerostack-board--main-worktree here)))
+    (when (file-equal-p main root) (user-error "Already in the main worktree"))
+    (list root main)))
+
+(defun zerostack-worktree-exit ()
+  "Open a session in the main worktree.  Leave this one intact."
+  (interactive)
+  (let ((default-directory (file-name-as-directory (cadr (zerostack--worktree-pair)))))
+    (zerostack)))
+
+(defun zerostack-worktree-merge ()
+  "Explicitly merge committed work into the main checkout.  Never push or delete."
+  (interactive)
+  (pcase-let* ((`(,root ,main) (zerostack--worktree-pair))
+               (branch (string-trim (zerostack-board--call-git root "branch" "--show-current")))
+               (target (string-trim (zerostack-board--call-git main "branch" "--show-current"))))
+    (when (or (string-empty-p branch) (string-empty-p target)) (user-error "Detached HEAD"))
+    (dolist (dir (list root main))
+      (unless (string-empty-p (zerostack-board--call-git dir "status" "--porcelain"))
+        (user-error "Commit or stash changes in %s first" dir)))
+    (when (yes-or-no-p (format "Merge %s into %s in %s? " branch target main))
+      (condition-case err
+          (message "%s" (zerostack-board--call-git main "merge" "--no-edit" "--" branch))
+        (user-error
+         (let ((files (zerostack-board--call-git main "diff" "--name-only" "--diff-filter=U")))
+           (if (string-empty-p files) (signal (car err) (cdr err))
+             (zerostack--show-report "Merge conflicts" files)
+             (if (yes-or-no-p (format "Abort this merge? No leaves conflicts in %s for resolution. " main))
+                 (zerostack-board--call-git main "merge" "--abort")
+               (let ((default-directory (file-name-as-directory main))) (vc-dir main))))))))))
+
 (defun zerostack-send-prompt (text)
-  "Send TEXT as a zerostack prompt."
+  "Submit TEXT, or queue it after the active prompt."
   (interactive "sPrompt: ")
-  (zerostack--set-thinking t)
-  (zerostack--send-command 'prompt
-                           :request (zerostack--next-request)
-                           :text text))
+  (unless (or zerostack--send-function (process-live-p zerostack--process))
+    (user-error "Not connected; input retained"))
+  (let ((request (zerostack--next-request)))
+    (zerostack--send-command 'prompt :request request :text text :queue t)
+    (push (cons request text) zerostack--unacknowledged)
+    (zerostack--set-thinking t)))
 
 (defun zerostack--message-index-at-point ()
   "Return rendered zerostack message index at point."
@@ -3313,7 +3522,7 @@ and daemon.  Leave the original session unchanged."
     (zerostack--send-command 'rewind :request request :index index)))
 
 (defun zerostack-redo ()
-  "Restore the last Emacs/TUI rewind or undo."
+  "Restore the last rewind or undo."
   (interactive)
   (zerostack--send-command 'redo :request (zerostack--next-request)))
 
@@ -3406,12 +3615,13 @@ LIMIT defaults to 50."
 (defun zerostack-attachment-menu ()
   "Choose an attachment action for the current zerostack session."
   (interactive)
-  (let* ((choices '("path" "clipboard" "list" "drop all"))
+  (let* ((choices '("path" "clipboard" "list" "drop" "drop all"))
          (choice (completing-read "Attach: " choices nil t)))
     (pcase choice
       ("path" (call-interactively #'zerostack-add-file))
       ("clipboard" (zerostack-add-clipboard))
       ("list" (zerostack-list-files))
+      ("drop" (call-interactively #'zerostack-drop-file))
       ("drop all" (zerostack-drop-all-files)))))
 
 (defun zerostack-add-file (path)
@@ -3670,7 +3880,6 @@ When BINARY is non-nil, DATA is written with binary coding."
     (insert "\n")))
 
 (defvar-local zerostack--questions nil)
-(defvar-local zerostack--question-draft nil)
 (defvar-local zerostack--choice nil)
 
 (defun zerostack--question-options ()
@@ -3786,8 +3995,8 @@ When BINARY is non-nil, DATA is written with binary coding."
      ((string-empty-p text)
       (zerostack--append-local-line "empty input" 'zs-muted))
      (t
-      (zerostack--clear-input)
-      (zerostack-send-prompt text)))))
+      (zerostack-send-prompt text)
+      (zerostack--clear-input)))))
 
 (when (featurep 'hydra)
   (defhydra zerostack-command-hydra (:hint nil :color blue)
@@ -3800,7 +4009,7 @@ _c_ compact     _i_ timing       _e_ subagents           _v_ view
 _g_ goal        _k_ skill        _P_ subagent provider   _h_ hydrate
 _G_ clear goal  _a_ attach       _S_ subagent models     _L_ log
 _o_ artifact    _f_ fast mode                             _R_ restart
-_F_ fork
+_F_ fork        _/_ all commands
 "
     ("k" zerostack-skill-menu)
     ("a" zerostack-attachment-menu)
@@ -3808,7 +4017,8 @@ _F_ fork
     ("w" zerostack-rewind)
     ("F" zerostack-fork)
     ("u" zerostack-redo)
-    ("g" zerostack-goal-set)
+    ("g" zerostack-goal)
+    ("/" zerostack--command-menu-fallback)
     ("G" zerostack-clear-goal)
     ("l" zerostack-loop)
     ("h" zerostack-rerun-hydrate)
@@ -3834,37 +4044,56 @@ _F_ fork
       (zerostack-command-hydra/body)
     (zerostack--command-menu-fallback)))
 
+(defconst zerostack--commands
+  '(("skill" . zerostack-skill-menu)
+    ("attach" . zerostack-attachment-menu)
+    ("compact" . zerostack-compact)
+    ("fork" . zerostack-fork)
+    ("rewind" . zerostack-rewind)
+    ("redo" . zerostack-redo)
+    ("loop" . zerostack-loop)
+    ("thinking" . zerostack-thinking-menu)
+    ("fast" . zerostack-fast-mode)
+    ("timing" . zerostack-timing)
+    ("provider" . zerostack-provider-menu)
+    ("model" . zerostack-model-menu)
+    ("subagents" . zerostack-subagents-menu)
+    ("subagent-provider" . zerostack-subagent-provider-menu)
+    ("subagent-model" . zerostack-subagent-models-menu)
+    ("goal" . zerostack-goal)
+    ("clear-goal" . zerostack-clear-goal)
+    ("hydrate" . zerostack-rerun-hydrate)
+    ("tools" . zerostack-list-tools)
+    ("mcp" . zerostack-mcp)
+    ("view" . zerostack-set-view)
+    ("artifact" . zerostack-open-last-artifact)
+    ("log" . zerostack-open-server-log)
+    ("restart" . zerostack-restart-daemon)
+    ("queue" . zerostack-queue)
+    ("btw" . zerostack-btw)
+    ("cancel-btw" . zerostack-btw-cancel)
+    ("mode" . zerostack-security-mode)
+    ("permission" . zerostack-permission-menu)
+    ("undo" . zerostack-undo-turn)
+    ("history" . zerostack-history)
+    ("retry" . zerostack-retry)
+    ("rename" . zerostack-rename)
+    ("clear" . zerostack-clear)
+    ("shell" . zerostack-shell-command)
+    ("save-model" . zerostack-save-model)
+    ("refresh-models" . zerostack-refresh-models)
+    ("mcp-login" . zerostack-mcp-login)
+    ("mcp-logout" . zerostack-mcp-logout)
+    ("worktree-merge" . zerostack-worktree-merge)
+    ("worktree-exit" . zerostack-worktree-exit)
+    ("board" . zerostack-board-add-current-directory)
+    ("disconnect" . zerostack-disconnect)))
+
 (defun zerostack--command-menu-fallback ()
-  "Fallback command menu used when Hydra is unavailable."
-  (let* ((commands '("skill" "attach" "compact" "fork" "rewind" "redo" "loop" "thinking" "fast" "timing"
-                    "provider" "model" "subagents" "subagent-provider" "subagent-model" "goal"
-                    "clear-goal" "hydrate" "tools" "mcp" "view" "artifact" "log" "restart"))
-         (choice (completing-read "Zerostack command: " commands nil t)))
-    (pcase choice
-      ("skill" (zerostack-skill-menu))
-      ("attach" (zerostack-attachment-menu))
-      ("compact" (call-interactively #'zerostack-compact))
-      ("fork" (call-interactively #'zerostack-fork))
-      ("rewind" (call-interactively #'zerostack-rewind))
-      ("redo" (call-interactively #'zerostack-redo))
-      ("loop" (call-interactively #'zerostack-loop))
-      ("thinking" (call-interactively #'zerostack-thinking-menu))
-      ("fast" (call-interactively #'zerostack-fast-mode))
-      ("timing" (zerostack-timing))
-      ("provider" (call-interactively #'zerostack-provider-menu))
-      ("model" (call-interactively #'zerostack-model-menu))
-      ("subagents" (call-interactively #'zerostack-subagents-menu))
-      ("subagent-provider" (call-interactively #'zerostack-subagent-provider-menu))
-       ("subagent-model" (call-interactively #'zerostack-subagent-models-menu))
-      ("goal" (call-interactively #'zerostack-goal))
-      ("clear-goal" (call-interactively #'zerostack-clear-goal))
-      ("hydrate" (call-interactively #'zerostack-rerun-hydrate))
-      ("tools" (call-interactively #'zerostack-list-tools))
-      ("mcp" (call-interactively #'zerostack-mcp))
-      ("view" (call-interactively #'zerostack-set-view))
-      ("artifact" (zerostack-open-last-artifact))
-      ("log" (zerostack-open-server-log))
-      ("restart" (zerostack-restart-daemon)))))
+  "Choose from all session commands using standard completion."
+  (interactive)
+  (let ((choice (completing-read "Zerostack command: " (mapcar #'car zerostack--commands) nil t)))
+    (call-interactively (cdr (assoc choice zerostack--commands)))))
 
 (defun zerostack-permission-menu ()
   "Select and answer a pending permission request."
@@ -3938,89 +4167,6 @@ _F_ fork
            (equal (plist-get session :id) zerostack--session))
       (and zerostack--socket
            (equal (plist-get session :socket) zerostack--socket))))
-
-(defun zerostack--dispatch-slash (text)
-  "Dispatch slash command TEXT in the current zerostack buffer."
-  (let* ((parts (split-string text "[ \t]+" t))
-         (cmd (car parts))
-         (args (cdr parts))
-         (rest (string-trim (or (string-remove-prefix cmd text) ""))))
-    (pcase cmd
-      ((or "/help" "/?") (zerostack--show-help))
-      ((or "/quit" "/exit") (zerostack-disconnect))
-      ("/attach" (zerostack-attach))
-      ("/render" (zerostack-render))
-      ("/status" (zerostack-request-status))
-      ("/sessions" (zerostack-request-sessions (and (car args) (string-to-number (car args)))))
-      ("/view"
-       (if (car args)
-           (zerostack-set-view (string-to-number (car args)))
-         (zerostack--append-local-line "usage: /view <cols>" 'zs-error)))
-      ("/abort" (zerostack-abort))
-      ((or "/compact" "/compress") (zerostack-compact rest))
-      ("/fork"
-       (unless (or (null args)
-                   (and (= (length args) 1)
-                        (string-match-p "\\`[0-9]+\\'" (car args))))
-         (user-error "Usage: /fork [message-index]"))
-       (zerostack-fork (and args (string-to-number (car args)))))
-      ("/rewind"
-       (if (car args)
-           (zerostack-rewind (string-to-number (car args)))
-         (zerostack-rewind)))
-      ("/redo" (zerostack-redo))
-      ("/permission" (zerostack--slash-permission args))
-      ("/allow" (zerostack--slash-permission
-                 (append (list (car args) "allow-once") (cdr args))))
-      ("/allow-always" (zerostack--slash-permission
-                        (append (list (car args) "allow-always") (cdr args))))
-      ("/deny" (zerostack--slash-permission
-                (append (list (car args) "deny") (cdr args))))
-      ("/artifact" (zerostack-open-last-artifact))
-      ("/latex" (zerostack-open-last-latex-artifact))
-      ("/goal" (zerostack-goal nil))
-      ((or "/tools" "/list-tools") (zerostack-list-tools))
-      ("/mcp" (zerostack-mcp))
-      ("/fast"
-       (when (cdr args) (user-error "Usage: /fast [on|off|status]"))
-       (zerostack-fast-mode (car args)))
-      ((or "/thinking" "/reasoning")
-       (if (car args)
-           (zerostack-thinking-menu (car args))
-         (call-interactively #'zerostack-thinking-menu)))
-      ("/loop"
-       (zerostack--append-local-line
-        "/loop is not implemented by the native Emacs protocol yet"
-        'zs-error))
-      (_
-       (zerostack--append-local-line
-        (format "unknown zerostack command: %s" cmd)
-        'zs-error)))))
-
-(defun zerostack--slash-permission (args)
-  "Handle permission slash ARGS."
-  (let* ((request (car args))
-         (decision (cadr args))
-         (pattern (string-join (cddr args) " ")))
-    (cond
-     ((or (null request) (string-empty-p request))
-      (zerostack--append-local-line
-       "usage: /permission <request> <allow-once|allow-always|deny> [pattern]"
-       'zs-error))
-     ((or (null decision) (string-empty-p decision))
-      (zerostack--append-local-line
-       "usage: /permission <request> <allow-once|allow-always|deny> [pattern]"
-       'zs-error))
-     (t
-      (zerostack-permission-answer
-       (string-to-number request)
-       (intern decision)
-       (unless (string-empty-p pattern) pattern))))))
-
-(defun zerostack--show-help ()
-  "Show concise command-menu help in the prompt status line."
-   (zerostack--set-notice
-    "commands: C-c / opens skill, attach, compact, fork, rewind, redo, loop, thinking, fast, provider, model, mcp, view, artifact, restart"))
 
 (defun zerostack--execution-active-p ()
   (or zerostack--thinking zerostack--loop-active (zerostack--needs-input-p)))
@@ -4167,6 +4313,8 @@ _F_ fork
   "Disconnect from zerostack without stopping its persistent daemon."
   (interactive)
   (zerostack--cleanup-clipboard-temp-files)
+  (zerostack--restore-prompts)
+  (zerostack--reset-execution)
   (zerostack--delete-current-processes)
   (zerostack--append-local-line "disconnected" 'zs-muted))
 
@@ -4201,6 +4349,17 @@ _F_ fork
 
 (defun zerostack--handle-ok (plist)
   "Handle ok PLIST."
+  ;; Permission answers use their own request numbers, which may coincide
+  ;; with a pending prompt.  Only a turn or queue receipt accepts the input.
+  (when (or (plist-member plist :turn) (plist-member plist :queued))
+    (setq zerostack--unacknowledged
+          (assq-delete-all (plist-get plist :request) zerostack--unacknowledged)))
+  (when-let ((name (plist-get plist :renamed))) (zerostack--set-session-metadata name))
+  (when-let ((text (plist-get plist :draft))) (zerostack--insert-input text))
+  (when (plist-member plist :history)
+    (run-at-time 0 nil #'zerostack--choose-history (current-buffer) (plist-get plist :history)))
+  (when-let ((title (plist-get plist :report)))
+    (zerostack--show-report title (plist-get plist :body)))
   (when-let ((cols (plist-get plist :cols)))
     (setq zerostack--cols cols))
   (zerostack--update-provider-model plist)
@@ -4270,11 +4429,16 @@ _F_ fork
 
 (defun zerostack--handle-error (plist)
   "Handle error PLIST."
-  (zerostack--clear-pending-permissions)
-  (setq zerostack--loop-active nil
-        zerostack--loop-label nil)
-  (zerostack--set-thinking nil)
-  (zerostack--set-status nil)
+  (let ((request (plist-get plist :request)))
+    (cond
+     ((assq request zerostack--unacknowledged)
+      (zerostack--restore-prompts request)
+      ;; A rejected follow-up does not terminate the active turn.  Ask for
+      ;; current activity instead of dismissing permissions or loop state.
+      (when (process-live-p zerostack--process) (zerostack--request-metadata)))
+     ((equal zerostack--status "compacting...")
+      (zerostack--set-thinking nil)
+      (zerostack--set-status nil))))
   (zerostack--append-local-line
    (format "error: %s" (or (plist-get plist :message) plist))
    'zs-error))
@@ -4316,7 +4480,10 @@ _F_ fork
        (zerostack--set-thinking t))
       ((or "waiting-permission" "waiting-input") (zerostack--set-thinking t)))
     (when internal
-      (setq zerostack--metadata-status-request nil))
+      (setq zerostack--metadata-status-request nil)
+      (when-let ((text zerostack--initial-prompt))
+        (setq zerostack--initial-prompt nil)
+        (unless (string-empty-p text) (zerostack-send-prompt text))))
     (unless internal
       (zerostack--set-notice
        (format "status: %s pid:%s"
@@ -4335,7 +4502,7 @@ _F_ fork
      (zerostack--queue-prepend-lines (or (plist-get plist :lines) nil)))
     ((or 'user-render 'assistant-render 'reasoning-render 'tool-render 'error-render 'retry-render)
      (when (memq (plist-get plist :type)
-                 '(assistant-render reasoning-render tool-render retry-render))
+                 '(user-render assistant-render reasoning-render tool-render retry-render))
        (zerostack--set-thinking t)
        (unless zerostack--status
          (zerostack--set-status "thinking...")))

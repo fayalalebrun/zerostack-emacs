@@ -18,7 +18,7 @@ fn build_explore_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>
     agents: Option<&str>,
     #[cfg(feature = "archmd")] architecture: Option<&str>,
 ) -> Agent {
-    let mut preamble = prompt::explore_prompt();
+    let mut preamble = prompt::EXPLORE_PROMPT.to_owned();
 
     if let Some(agents) = agents
         && !agents.is_empty()
@@ -60,16 +60,6 @@ fn build_explore_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>
             tools::ListDirTool::new(None, None, max_list_dir_entries)
                 .with_context_tracker(context_tracker.clone()),
         );
-
-    #[cfg(feature = "memory")]
-    {
-        builder = builder.tool(crate::extras::memory::MemoryRead::new(None, None));
-    }
-
-    #[cfg(feature = "memory")]
-    {
-        builder = builder.tool(crate::extras::memory::MemorySearch::new(None, None));
-    }
 
     if let Some(max_tokens) = max_tokens {
         builder = builder.max_tokens(max_tokens);

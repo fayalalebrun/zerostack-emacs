@@ -204,14 +204,6 @@ pub async fn control(id: &str, pid: u32, restart: bool, idle_only: bool) -> Resu
             Path::new(saved[0].working_dir.as_str()).canonicalize()? == cwd,
             "session directory changed; refresh the board"
         );
-        ensure!(
-            Command::new("systemctl")
-                .args(["--user", "show-environment"])
-                .stdout(Stdio::null())
-                .status()?
-                .success(),
-            "systemd user manager unavailable"
-        );
     }
     let peer = tokio::net::UnixStream::connect(&socket).await?;
     ensure!(

@@ -11,20 +11,6 @@ use crate::permission::ask::AskSender;
 use crate::permission::checker::PermCheck;
 use crate::sandbox::Sandbox;
 
-/// When true, repository context travels as versioned section messages instead
-/// of inside the system prompt. The session-based UIs enable this so a change
-/// is announced once rather than re-sent on every request.
-static SECTIONS_AS_MESSAGES: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_sections_as_messages(enabled: bool) {
-    SECTIONS_AS_MESSAGES.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn sections_as_messages() -> bool {
-    SECTIONS_AS_MESSAGES.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 /// The part of the preamble that never changes: the base prompt and tool guidance.
 pub fn build_static_preamble() -> String {
     let mut preamble = String::with_capacity(SYSTEM_PROMPT.len() + TODO_TOOLS_PROMPT.len() + 1);
@@ -33,8 +19,6 @@ pub fn build_static_preamble() -> String {
     preamble.push_str(TODO_TOOLS_PROMPT);
     #[cfg(feature = "veles")]
     preamble.push_str(crate::agent::prompt::CODE_SEARCH_PROMPT);
-    #[cfg(feature = "memory")]
-    preamble.push_str(crate::agent::prompt::MEMORY_TOOLS_PROMPT);
     preamble
 }
 
@@ -71,15 +55,6 @@ pub fn build_sections(context: &ContextFiles) -> Vec<crate::agent::world_state::
             ));
         }
     }
-    #[cfg(feature = "memory")]
-    {
-        let mut block = String::new();
-        crate::extras::memory::append_memory_block(&mut block, context.memory.as_deref());
-        let block = block.trim();
-        if !block.is_empty() {
-            sections.push(Section::new("memory", block));
-        }
-    }
     let mut extra = String::new();
     for path in &context.extra_files {
         if let Ok(content) = std::fs::read_to_string(path) {
@@ -101,7 +76,7 @@ pub fn build_sections(context: &ContextFiles) -> Vec<crate::agent::world_state::
 }
 
 /// Assemble the full system-prompt preamble: the static part plus repository
-/// context, working directory, `/add`ed files, memory, and `SUFFIX.md`.
+/// context, working directory, attached files, and `SUFFIX.md`.
 ///
 /// Used by one-shot modes (print, subagent children, loop) that have no session
 /// history to carry section messages. Session-based UIs instead call
@@ -143,11 +118,6 @@ pub fn build_preamble(context: &ContextFiles, _reasoning_enabled: bool) -> Strin
         } else {
             0
         };
-
-    #[cfg(feature = "memory")]
-    let total_len = total_len
-        + context.memory.as_deref().map_or(0, |m| m.len() + 8) // "\n\n---\n\n" + content
-        + crate::agent::prompt::MEMORY_TOOLS_PROMPT.len();
 
     let total_len = total_len + suffix.as_ref().map_or(0, |s| s.len() + 6); // "\n\n---\n\n"
 
@@ -192,11 +162,6 @@ pub fn build_preamble(context: &ContextFiles, _reasoning_enabled: bool) -> Strin
         preamble.push_str("\n\n---\n\n");
         preamble.push_str(content);
     }
-    #[cfg(feature = "memory")]
-    {
-        crate::extras::memory::append_memory_block(&mut preamble, context.memory.as_deref());
-        preamble.push_str(crate::agent::prompt::MEMORY_TOOLS_PROMPT);
-    }
     if let Some(s) = &suffix {
         preamble.push_str("\n\n---\n\n");
         preamble.push_str(s);
@@ -229,7 +194,7 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
     additional_params: Option<serde_json::Value>,
     #[cfg(feature = "mcp")] mcp_manager: Option<&McpClientManager>,
 ) -> Agent {
-    let preamble = if sections_as_messages() {
+    let preamble = if cli.emacs {
         build_static_preamble()
     } else {
         build_preamble(context, reasoning_enabled)
@@ -324,15 +289,6 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
             builder = builder.tool(TaskTool::new(permission.clone(), ask_tx.clone()));
         }
 
-        #[cfg(feature = "memory")]
-        {
-            use crate::extras::memory::{MemoryRead, MemorySearch, MemoryWrite};
-            builder = builder
-                .tool(MemoryWrite::new(permission.clone(), ask_tx.clone()))
-                .tool(MemoryRead::new(permission.clone(), ask_tx.clone()))
-                .tool(MemorySearch::new(permission.clone(), ask_tx.clone()));
-        }
-
         #[cfg(feature = "mcp")]
         let mut discovery_hook = None;
         #[cfg(feature = "mcp")]
@@ -353,12 +309,6 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
             }
         }
 
-        #[cfg(feature = "advisor")]
-        if crate::extras::advisor::with_config(|c| c.enabled) {
-            use crate::extras::advisor::AdvisorTool;
-            builder = builder.tool(AdvisorTool::new());
-        }
-
         #[cfg(feature = "veles")]
         {
             builder = builder.tool(tools::VelesTool::new(permission.clone(), ask_tx.clone()));
@@ -376,14 +326,14 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
     }
 }
 
-/// Dedicated system prompt for the `/btw` side-assistant. Deliberately NOT the
+/// Dedicated system prompt for the `btw` side-assistant. Deliberately NOT the
 /// main coding `SYSTEM_PROMPT`: that one is all about using read/write/bash
 /// tools, so pairing it with "you have no tools" made the model refuse and tell
-/// the user to wait for the main agent. This prompt frames `/btw` as a quick,
+/// the user to wait for the main agent. This prompt frames `btw` as a quick,
 /// read-only Q&A helper whose only job is to answer the user's question.
 const BTW_SYSTEM_PROMPT: &str = "\
 You are a fast side-assistant for quick \"by the way\" questions during a coding \
-session. The user pressed /btw to ask you something in parallel with the main \
+session. The user asked a side question in parallel with the main \
 assistant, WITHOUT interrupting it.
 
 Your only job: answer the user's question directly, briefly, and helpfully, using \
@@ -403,13 +353,12 @@ context, and keep it to what the question asks. Do NOT attempt or plan the main 
 task, and do NOT tell the user to wait for the main assistant; just answer what \
 they asked.";
 
-/// Max model turns for a `/btw` side question. Higher than 1 so it can read a
+/// Max model turns for a `btw` side question. Higher than 1 so it can read a
 /// file (or grep) and then answer, but small to keep side questions quick.
 const BTW_MAX_TURNS: usize = 8;
 
-/// Builds the isolated `/btw` agent: a lightweight read-only Q&A helper with the
-/// project context for reference, NO tools, and a single turn. Never mutates the
-/// session.
+/// Builds the isolated `btw` agent: a lightweight read-only Q&A helper with the
+/// project context for reference and read-only tools. Never mutates the session.
 #[allow(clippy::too_many_arguments)]
 pub fn build_btw_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>(
     model: M,
@@ -459,8 +408,6 @@ pub fn build_btw_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>
         preamble.push_str("\n\nCurrent working directory: ");
         preamble.push_str(&cwd);
     }
-    #[cfg(feature = "memory")]
-    crate::extras::memory::append_memory_block(&mut preamble, context.memory.as_deref());
 
     if let Some(s) = crate::session::storage::load_suffix() {
         preamble.push_str("\n\n---\n\n");
@@ -537,12 +484,8 @@ mod tests {
     fn empty_context() -> ContextFiles {
         ContextFiles {
             agents: None,
-            themes: Default::default(),
             skills: Vec::new(),
-            current_theme_name: None,
             extra_files: Vec::new(),
-            #[cfg(feature = "memory")]
-            memory: None,
             #[cfg(feature = "archmd")]
             architecture: None,
         }

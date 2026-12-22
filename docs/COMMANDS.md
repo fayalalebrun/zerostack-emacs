@@ -1,6 +1,42 @@
-# Slash Commands
+# Interactive commands
 
-All slash commands are available from the TUI input prompt.
+`zerostack` launches a clean terminal Emacs. `zerostack -c` or
+`zerostack --session NAME` reattaches to a live daemon or resumes saved history. Run
+`zerostack -r` to list sessions. `-p`, `--loop`, `--emacs`, and the
+management subcommands stay headless. A non-interactive caller must select
+one of these modes. Use `C-x C-c` to exit the standalone Emacs and leave
+work running. Use the board to stop sessions explicitly.
+
+The same commands work in graphical Emacs. Press `C-c /` for completion or
+`M-x zerostack-…`. If Hydra is installed, `/` in the menu shows all actions.
+`RET` sends literal prompt text. Neither slash-prefixed input nor pasted shell
+commands trigger actions. Use `M-RET` to insert a newline.
+
+| Action | Command menu or key |
+| --- | --- |
+| Browse workspaces, search or stop sessions | `C-c z` |
+| Model, reasoning effort and permissions | `provider`, `model`, `thinking`, `fast`, `mode`, `permission` |
+| Discover or save a model locally | `refresh-models`, `save-model` |
+| Recall a previous prompt without sending | `M-p` (history), `retry` (last prompt) |
+| Add context or remove one or all attachments | `attach` |
+| Complete a path in the prompt | `@` then a path and `TAB` |
+| Run and record a command with normal shell permissions | `shell` |
+| Manage the conversation | `rename`, `clear`, `undo`, `rewind`, `redo`, `fork`, `compact` |
+| Inspect the session | `C-c C-s`, `timing`, `tools`, `log`, `artifact` |
+| Set up MCP authorization | `mcp`, `mcp-login`, `mcp-logout` |
+| Monitor goals, start and stop loops | `goal`, `clear-goal`, `loop` |
+| Configure subagents | `subagents`, `subagent-provider`, `subagent-model` |
+| Switch or merge local worktrees explicitly | `worktree-exit`, `worktree-merge` |
+
+While an ordinary turn is running, further prompts enter a FIFO queue in that
+daemon (up to 64 prompts). `C-c C-q` lists it, clears it, or returns the last
+entry to the draft. Detaching preserves it. A daemon restart does not. `C-c C-c`
+interrupts the main turn and discards queued prompts. Loops and manual compaction
+do not take queued prompts. A rejected prompt returns to the input area.
+
+`C-c C-b` sends a read-only side question against a snapshot. The reply is
+separate from the transcript and shows its own token use. `cancel-btw`
+cancels this request without interrupting the main agent.
 
 ## Emacs questions
 
@@ -71,49 +107,11 @@ with `.txt` filenames remain unchanged; use `M-x diff-mode` to view those as dif
 Reload the updated Emacs client and restart idle daemons to enable this view;
 running sessions are not restarted automatically.
 
-## Session
-
-| Command | Description |
-| ------- | ----------- |
-| `/clear` | Clear the current session (all messages, tokens, compactions). |
-| `/undo` | Remove the last exchange (user message + assistant response). |
-| `/retry` | Load the last user message into the input editor for editing. |
-| `/quit` | Exit zerostack. |
-| `/sessions` | List recent saved sessions (up to 20). |
-| `/sessions <id-prefix-or-name>` | Load a session by its ID prefix or by name. |
-| `/sessions delete <id-prefix-or-name>` | Delete a session by its ID prefix or by name. |
-| `/rename <name>` | Name the current session. The name shows in listings and the Emacs board, and `--session` accepts it. |
-| `/timing` | Show individual command and text-generation block wait times, slowest first. |
-| `/history` | Show global chat history (last 10 entries across sessions). |
-| `/fork` | Copy the full retained conversation into a new session in the same directory. |
-| `/fork <message-index>` | Fork before that user message and load its prompt for editing. |
-
-Resuming an interrupted session preserves completed tool calls and results.
-Native tool calls without a recorded result are replayed as an interruption
-notice, not executed automatically: a command may already have had side effects.
-Empty assistant turns are omitted from provider history; the saved transcript
-is left unchanged.
-
 ### Conversation forks
 
-Run `/fork` to copy the full retained conversation into a new saved session.
-The TUI switches to the fork. Emacs starts a separate daemon and opens a separate
-buffer. The original session and its saved file stay unchanged. In the TUI,
-use `/sessions <original-id>` to return to the original session.
-
-Use `/fork <message-index>` to stop before a retained user message. Indexes are
-zero-based positions in the current message list. Assistant and tool messages
-also occupy positions, but they are not valid fork targets. The selected user
-message and all later messages are excluded from the new history. The client
-loads the selected prompt into the input editor and restores its media as draft
-attachments. Nothing is submitted automatically. Draft text and draft attachment
-selection are client state, not saved conversation messages.
-
-The TUI `/` picker offers `/fork`, followed by a full-conversation option and
-prior user messages. In Emacs, use `M-x zerostack-fork` or the `C-c /` command
-menu. Use `C-u M-x zerostack-fork` on a prior user message to fork before it.
-If point has no message index, Emacs asks for one. The menu supports the same
-prefix argument. Both clients also accept `/fork <message-index>` directly.
+`M-x zerostack-fork` opens a new buffer and daemon with a copy of the retained
+conversation. Use `C-u M-x zerostack-fork` on a user message to fork before it.
+The new draft includes its text and media. It is not sent automatically.
 
 Both sessions use the same working directory. A fork does not create a Git branch
 or worktree. It does not copy, change, or undo project files. Later edits from
@@ -128,38 +126,22 @@ are not copied.
 The new session starts with zero spending and usage counters. Its history still
 uses context tokens. It does not inherit the active goal, permission approvals,
 rewind undo state, or subagent identity. Existing unsent attachments are not
-copied. The TUI keeps its current configuration and runtime context. A new Emacs
+copied. A new Emacs
 daemon loads its normal configuration and repository context; runtime context
 files and CLI-only options from the original daemon are not copied.
 
 Forking is not available during a running turn or active loop, from a read-only
-subagent connection, or with `--no-session`. In the TUI, wait for any running
-`/btw` side question to finish too. Missing retained or selected-draft assets
-cause an error; no incomplete fork is published. Invalid indexes do not change
-the active session. If the TUI saves a fork but cannot create its provider client,
-the error includes the saved fork ID and the original session stays active.
-
-## Provider & Model
-
-| Command | Description |
-| ------- | ----------- |
-| `/provider` | Show the current provider. |
-| `/provider <name>` | Switch to a different provider. |
-| `/model` | Show the current model. |
-| `/model <name>` | Switch to a different model. |
-| `/models` | List quick models and cached provider models. Refresh stale lists in the background. |
-| `/models refresh` | Query the provider now and update the persistent model cache and picker. |
-| `/models <name>` | Switch to a named quick model. |
-| `/models-add <name> <provider> <model>` | Save a new quick model to the config file. |
+subagent connection, or with `--no-session`.
 
 ## Provider Configuration & Authentication
 
-These are top-level CLI commands, not slash commands:
+These are top-level CLI commands:
 
 | Command | Description |
 | ------- | ----------- |
 | `zerostack config providers` | List built-in and custom provider names. |
 | `zerostack config models [provider] [--refresh]` | List account-scoped provider model IDs. Reuse a fresh persistent cache, or query the provider when missing/stale. `--refresh` forces a query. |
+| `zerostack config save-model <name> <provider> <model>` | Save a new quick model without replacing an existing name. |
 | `zerostack config set-provider <provider>` | Persist the default provider in config and reset the default model to that provider's configured/default model. |
 | `zerostack config set-model <model>` | Persist the default model for the current default provider. |
 | `zerostack auth login codex` | Log in to ChatGPT Codex subscription auth with the browser/redirect flow. |
@@ -173,7 +155,7 @@ These are top-level CLI commands, not slash commands:
 Codex credentials are stored in `auth.json` under the zerostack config directory
 with private file permissions. Use them with `--provider openai-codex` and a Codex
 model such as `gpt-5.1-codex`. Provider requests reload and refresh the shared
-credentials while a long-lived Emacs/TUI session is running; the next request will
+credentials while a long-lived Emacs session is running; the next request will
 use the updated file.
 
 ### OpenCode Console OAuth
@@ -210,173 +192,6 @@ yet supported; requests stop rather than ignore those policies.
 After installing a new zerostack binary, restart existing persistent sessions to
 load OAuth support. A new login then takes effect on the next OAuth request.
 
-## Context Files
-
-| Command | Description |
-| ------- | ----------- |
-| `/add` | List files currently added to context (with sizes). |
-| `/add <path>` | Add a file to the agent's context (absolute or relative path). |
-| `/drop <path>` | Remove a file from the agent's context. |
-| `/drop-all` | Remove all added files from the agent's context. |
-
-Files added with `/add` are included alongside the conversation in each request,
-useful for giving the agent reference documentation or code without cluttering
-the chat directly.
-
-## Initialization
-
-| Command | Description |
-| ------- | ----------- |
-| `/init` | Create an AGENTS.md file for the current project by delegating to the agent. |
-| `/init force` | Overwrite the existing AGENTS.md if one already exists. |
-
-## Security
-
-| Command | Description |
-| ------- | ----------- |
-| `/mode` | Show the current security mode. |
-| `/mode standard` | Allow path tools within CWD, ask for external paths. Config rules apply. |
-| `/mode restrictive` | Ask for every operation. Config rules skipped. |
-| `/mode readonly` | Allow reads only; deny writes, edits, bash, and everything else. |
-| `/mode guarded` | Allow reads; ask for writes, edits, bash, and everything else. Config rules apply. |
-| `/mode yolo` | Allow everything; ask for destructive bash commands. Config rules apply. |
-
-## Themes
-
-| Command | Description |
-| ------- | ----------- |
-| `/theme` | List available themes. |
-| `/theme <name>` | Activate a named theme. |
-| `/theme default` | Clear the active theme (use config colors). |
-| `/regen-themes` | Restore built-in themes to the themes directory. |
-
-## Conversation
-
-| Command | Description |
-| ------- | ----------- |
-| `/compress [instructions]` | Compress conversation history to free context window space. |
-| `/compact` | Alias for `/compress`. |
-| `/editsys` | Show the edit system (hashedit only). |
-| `/editsys hashedit` | Confirm hashedit, the default and only edit system. |
-| `/btw <message>` | Ask a quick side question in parallel, without touching the main conversation. It forks the current context (including the main agent's in-flight turn, if any), answers using read-only tools (read/grep/find_files/list_dir, no writes or bash), and prints the answer inline. Works even while the main agent is running. Nothing is written to history; its token cost is shown separately as `btw:$…`. Ctrl-C cancels an in-flight `/btw` without disturbing the main agent. |
-| `/reasoning` | Toggle LLM reasoning on/off (requires model support). |
-| `/thinking` | Alias for `/reasoning`. |
-| `/fast [on\|off\|status]` | Set or inspect Codex Fast mode. With no argument, toggle it. Fast mode uses subscription credits at a higher rate. The preference persists with the session. |
-| `/review [msg]` | Run a one-shot code review. Submits a review message using the core system prompt, temporarily enforces readonly security mode, and restores the previous security mode afterward. Without a message, auto-generates one based on session and worktree context. |
-
-Before each successful compaction, zerostack archives the complete pre-compaction
-session under `<data-dir>/sessions/compacted/<session-id>/`.
-
-In Emacs, a compacted transcript starts with a **Previous session before
-compaction** link when its archive exists. Open the link to view the conversation
-immediately before the latest compaction in a separate, read-only buffer. Each
-archive has the same link to its previous snapshot, when available. Follow these
-links to view earlier history. The first snapshot has no previous-session link.
-Live transcripts and archives use the same compact renderer, including grouped
-activity rows and their detail links. Archive buffers use the current transcript
-width and display setup. There is no detailed transcript mode. Archive activity
-detail files are retained under `<data-dir>/archive-activity/` so their links
-remain available after the rendering command exits.
-Opening an archive does not start an agent or connect to a live session. If an
-archive is removed after its link appears, opening the link reports an error.
-Reload the updated Emacs client and restart idle daemons to enable these links.
-
-Session JSON also
-stores each provider call's token usage and `duration_ms`; tool results retain
-their existing `duration_ms`, allowing provider-wait and tool time analysis.
-| `/toggle` | Show available toggleable features. |
-| `/toggle todo [on\|off]` | Enable or disable todo-list tools. |
-
-## Memory (feature-gated)
-
-Requires building with `--features memory`.
-
-| Command | Description |
-| ------- | ----------- |
-| `/memory` | Show memory status (MEMORY.md, scratchpad, daily log). |
-| `/memory status` | Same as `/memory` (explicit status check). |
-| `/memory search <query>` | Search all memory files with case-insensitive keyword matching. |
-| `/memory read long_term` | Read the global MEMORY.md file. |
-| `/memory read scratchpad` | Read the project scratchpad (open checklist items). |
-| `/memory read daily [date]` | Read a daily log (defaults to today; use YYYY-MM-DD for past). |
-| `/memory read note <name>` | Read a named note. |
-| `/memory write long_term <content>` | Append to the global MEMORY.md. |
-| `/memory write scratchpad <content>` | Append to the project scratchpad. |
-| `/memory write daily <content>` | Append to today's daily log. |
-| `/memory write note:<name> <content>` | Append to a named note. |
-| `/memory editor` | Open MEMORY.md in your system `$EDITOR`. |
-| `/memory clear scratchpad` | Clear all scratchpad items. |
-| `/memory clear daily` | Clear all of today's entries. |
-
-Long-term memory (MEMORY.md) and open scratchpad items are automatically injected
-into every request. Daily logs (today + yesterday) are also included. Notes and
-older daily logs are accessible via `/memory read` and `memory_search`.
-
-## MCP (feature-gated)
-
-| Command | Description |
-| ------- | ----------- |
-| `/mcp` | List connected MCP servers and their tool counts. |
-| `/mcp <server>` | List tools of a specific MCP server. |
-| `/mcp login <server>` | Run the OAuth 2.0 login flow for a URL server, then reconnect it. |
-| `/mcp logout <server>` | Remove a server's stored OAuth token. |
-
-## Advisor (feature-gated)
-
-| Command | Description |
-| ------- | ----------- |
-| `/advisor` | Show current advisor status (enabled, mode, model, max uses). |
-| `/advisor on` | Enable the advisor tool. |
-| `/advisor off` | Disable the advisor tool. |
-| `/advisor handoff` | Toggle human handoff mode on. |
-| `/advisor handoff on` | Enable human handoff mode (route calls to the user). |
-| `/advisor handoff off` | Disable human handoff mode (use advisor model). |
-| `/advisor model <name>` | Change the advisor model. |
-| `/advisor max-uses <n>` | Set max advisor calls per request (0 = unlimited). |
-| `/advisor context-limit <n>` | Set max kilobytes of conversation context sent to advisor. |
-
-## Worktree (feature-gated)
-
-| Command | Description |
-| ------- | ----------- |
-| `/worktree <name>` | Create a git worktree on a new branch and `cd` into it. |
-| `/wt-merge [branch]` | Merge the worktree branch back into the target branch. |
-| `/wt-exit` | Exit the worktree and return to the main repo. |
-
-Worktree creation sources
-`$(git rev-parse --git-common-dir)/zerostack/workspace` when present. Optional
-`prepare` and `hydrate` shell functions run before and after creation. They
-receive `ZEROSTACK_WORKSPACE_PHASE`, `ZEROSTACK_WORKTREE_NAME`,
-`ZEROSTACK_WORKTREE_PATH`, `ZEROSTACK_REPO_ROOT`, and
-`ZEROSTACK_GIT_COMMON_DIR`. Emacs board creation runs `prepare` synchronously
-before Git creation and launches `hydrate` asynchronously in a visible shell
-command buffer after creation.
-
-## Loop (feature-gated)
-
-| Command | Description |
-| ------- | ----------- |
-| `/loop [prompt]` | Start the iterative coding loop. |
-| `/loop stop` | Stop the active loop. |
-| `/loop status` | Show current loop status. |
-
-## Shell Commands
-
-Prefix a message with `!` to run it as a shell command instead of sending it to
-the agent. The command's output is captured and stored in the session history as
-an Assistant message. Works in both TUI and `--print` mode.
-
-| Example | Description |
-| ------- | ----------- |
-| `!ls -la` | List files in the current directory. |
-| `!git status` | Check git status without involving the agent. |
-| `!cargo test` | Run tests and capture the output. |
-| `!` | Empty command shows an error. |
-
-If you want to run a command and then discuss the output with the agent, just
-type `!<command>` first (it stores the output as an Assistant message), then
-follow up with a normal message asking the agent about it.
-
 ## Native Emacs Protocol
 
 `M-x zerostack-restart-idle-sessions`, or `R` on the zerostack board, restarts
@@ -402,7 +217,14 @@ The socket protocol is one escaped S-expression per line. Core client commands:
 | ------- | ----------- |
 | `(hello :protocol 1 :cols 100)` | Negotiate protocol and set render width. |
 | `(attach :cols 100)` | Receive a full rendered session snapshot and pending permission requests. |
-| `(prompt :request 1 :text "...")` | Start one agent turn. |
+| `(prompt :request 1 :text "...")` | Start one agent turn. Add `:queue t` to accept a follow-up when busy. |
+| `(queue :action list)` | Manage pending prompts: `list`, `pop`, `clear`. |
+| `(btw :text "…")`, `(btw-cancel)` | Ask or cancel a read-only side question. |
+| `(history)`, `(retry)` | Recall prior user input. |
+| `(rename :name "…")`, `(undo)`, `(clear)` | Update a conversation while idle. |
+| `(mode :mode guarded)` | Change permission mode while idle. Omit the argument to query. |
+| `(shell-command :command "pwd")` | Execute a command with the daemon's permission checks and sandbox. |
+| `(mcp-login :server "…")`, `(mcp-logout :server "…")` | Authorize or disconnect an OAuth server. |
 | `(set-view :cols 120)` | Change markdown render width for later updates. |
 | `(provider :request 2 :provider "openai-codex")` | Switch this live Emacs session to another provider and reset the session model to that provider's configured/default model. Rejected while a prompt or loop is running. |
 | `(model :request 2 :model "gpt-5.5")` | Switch this live Emacs session to another model for the current provider. Rejected while a prompt or loop is running. |
@@ -439,7 +261,7 @@ iteration, and `loop-stopped` with `:reason stopped` or `:reason max`. Each loop
 iteration still emits normal render/tool/reasoning/permission/done events.
 
 Queued files are consumed by later agent starts. Context files remain in the
-server-side context until dropped, matching the TUI `/add` behavior. Submitted
+server-side context until dropped, until removed with the attachment menu. Submitted
 media is copied into `$ZS_DATA_DIR/media/<session-id>/`; its filename, MIME type,
 size, and stored filename are linked to the user message in session JSON so the
 attachment is displayed and restored into provider history after resume.
@@ -615,7 +437,7 @@ in place via an image overlay. If SVG rendering is missing or unavailable,
 `:svg-artifact` is nil and `:error` contains the command, timeout, or compilation
 failure; the client exposes that error in the overlay help and can fall back to
 the older off-screen AUCTeX/`TeX-fold-mode` string display. Source `.tex`
-artifact buffers are not displayed automatically; `/latex` or artifact actions
+artifact buffers are not displayed automatically; `M-x zerostack-open-last-latex-artifact` or artifact actions
 open them explicitly.
 
 ## Native Emacs Board Snapshot
@@ -795,7 +617,7 @@ Relative paths are resolved against the repository. The base defaults to
 `origin/HEAD`; use `--base HEAD` for repositories without that remote reference.
 Existing paths and invalid branch names are rejected. On non-Unix platforms,
 creation remains synchronous; detached status/log commands are Unix-only.
-Existing TUI worktree creation behavior is unchanged.
+Use `worktree-merge` to merge explicitly. Exiting a client does not modify Git.
 
 On Unix, optionally wait for setup and start a session in one command:
 
@@ -854,9 +676,8 @@ attention sessions after filtering. Each worktree/loose workspace has
 `session_count` and `alive_session_count`; worktrees keep branch/description
 metadata. Use a filtered non-summary query to get session IDs, sockets, and other
 session details. Summaries reduce output, not the underlying snapshot collection work.
-On Unix, `session start` uses the shared Rust daemon launcher to start a separate
-systemd user service and returns JSON with `session`, `pid`, `path`, `socket`,
-`log`, and `unit` after a readiness handshake. It accepts optional `--provider`,
+On Unix, `session start` launches a separate daemon and returns JSON with `session`, `pid`, `path`, `socket`,
+`log`, and `unit` after a readiness handshake. `unit` is null without systemd. It accepts optional `--provider`,
 `--model`, `--name`, and `--session ID-PREFIX` to resume a saved session; omit
 `--prompt` for an idle worker. A new session can be labeled with `--name`; the
 label shows in the Emacs board and in `board list` titles. An already-running session is rejected rather than duplicated.
@@ -905,9 +726,10 @@ Both Emacs and `zerostack session start` use the same Rust-owned launcher in
 `src/extras/session_cli.rs`. Emacs invokes `zerostack --emacs-launch` with its
 existing startup arguments, then connects to the reported socket; Lisp does not
 construct systemd commands or independently configure daemon processes.
-The shared launcher creates separate transient user services using
-`systemd-run --user` (requires systemd-run and an active user systemd manager).
-Each daemon has its own cgroup, so restarting `emacs.service` does not kill it.
+With an active systemd user manager, the launcher uses `systemd-run --user`.
+Each service has its own cgroup, so restarting `emacs.service` does not kill it.
+Without a user manager, the launcher starts the daemon in a separate process
+group. This survives closing the terminal, but not necessarily logout.
 The working directory and Emacs environment are preserved; environment values
 are inherited without placing credentials in launcher command-line arguments.
 Stdin is detached and stdout/stderr go to a private retained session log file.
@@ -1014,12 +836,12 @@ Command menu actions:
 | `restart` | Restart the current buffer's `zerostack --emacs` daemon and reconnect without closing the buffer, including externally attached sessions. If the session is busy, confirm before restarting. Restart preserves saved messages but interrupts the current turn. On attachment, the prompt uses the activity reported by the daemon. Attached daemon PIDs are verified against their socket's registration; restart waits up to five seconds for exit before launching a replacement. |
 | `hydrate` | Rerun the current worktree's local `hydrate` hook asynchronously in a visible shell-command buffer. |
 | `view` | Change server-side markdown render width. |
-| `attach` | Add a file by path, attach image data from the clipboard, list queued attachments, or drop all queued attachments. |
+| `attach` | Add a file by path, attach image data from the clipboard, list attachments, or remove one or all attachments. |
 | `provider` | Switch the live session provider. This is session-local and does not rewrite config. |
 | `model` | Switch the live session model for the current provider. This is session-local and does not rewrite config. |
 | `compact` | Ask zerostack to compact history, then rerender the buffer. |
 | `loop` | Start or stop the iterative loop. Starting prompts for objective, optional max iterations, and optional validation command. |
-| `fast` | Set Codex Fast mode to on/off or inspect status. Also available as `M-x zerostack-fast-mode`, `/fast [on\|off\|status]`, or Hydra key `f`. Fast mode increases subscription credit use. |
+| `fast` | Set Codex Fast mode to on/off or inspect status. Also available as `M-x zerostack-fast-mode` or Hydra key `f`. Fast mode increases subscription credit use. |
 | `skill` | Discover runtime skills from the same home/project skill roots and insert an explicit selected-skill directive into the input line. |
 | `artifact` | Open the most recent artifact. |
 | `log` | Open the stdout/stderr log file for a daemon launched by this buffer. |
@@ -1165,40 +987,3 @@ It also checks project and ancestor directories up to the Git root:
 
 Hidden directories and `node_modules` are skipped. Duplicate skill names keep the
 first discovered skill.
-
-## General
-
-With the `multimodal` feature enabled, the `read` tool fully decodes and validates
-PNG, JPEG, static GIF, and static WebP files before returning image tool results.
-Animated images are rejected. Encoded images are limited to 20 MB, dimensions to
-16,384 pixels per edge and 100 megapixels, and decoder allocation to 400 MB.
-Images are copied into session-owned media storage and revalidated when replaying
-saved tool history; invalid stored images become warning text instead of being
-resent. Image read results stay attached to their native tool result during live
-execution and session replay. The provider adapter selects the correct wire format.
-The selected provider and model must support image input.
-
-| Command | Description |
-| ------- | ----------- |
-| `/help` | Show the full help message listing all commands and keybindings. |
-
-## Keybindings
-
-| Shortcut | Action |
-| -------- | ------ |
-| `Enter` | Send message. |
-| `Shift+Enter` | Insert newline. |
-| `Ctrl+C` | Cancel current agent response or quit. |
-| `Ctrl+D` | Send message (alternative). |
-| `Ctrl+W` | Delete word backwards. |
-| `Ctrl+U` | Delete to beginning of line. |
-| `Ctrl+L` | Clear terminal. |
-| `Ctrl+G` | Open the current input in the system editor (`$EDITOR`). |
-| `Ctrl+H` | Launch `lazygit` (git TUI) in the project directory. |
-| `Ctrl+S` | Save session. |
-| `Tab` | Activate file picker / auto-complete paths. |
-| `Up / Down` | Navigate command history. |
-| `PageUp / PageDown` | Scroll viewport. |
-| `Home / End` | Jump to start/end of input. |
-| `Alt+Enter` | Retry last prompt. |
-| `Escape` | Close active picker / cancel. |

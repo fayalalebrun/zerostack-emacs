@@ -18,7 +18,6 @@ mod provider;
 mod sandbox;
 mod session;
 mod startup_profile;
-mod ui;
 
 #[cfg(test)]
 mod tests;
@@ -29,11 +28,7 @@ mod tests;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use clap::Parser;
-#[cfg(feature = "advisor")]
-use compact_str::CompactString;
 use session::MessageRole;
-#[cfg(feature = "advisor")]
-use session::{Session, SessionMessage};
 
 use crate::agent::tools;
 use crate::extras::status_signals::StatusSignals;
@@ -109,6 +104,11 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--veles-worker")) {
         return agent::tools::veles::run_worker();
     }
+    // Emit only the matching bundled client, without loading project configuration.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--emacs-client")) {
+        print!("{}", include_str!("../emacs/zerostack.el"));
+        return Ok(());
+    }
     crate::startup_profile::mark("main:start");
     let cli = cli::Cli::parse();
     // Reports go to the data directory; the hook chains to the default one so
@@ -122,7 +122,7 @@ async fn main() -> anyhow::Result<()> {
         return extras::remote::proxy(session);
     }
 
-    let (mut cfg, is_first_startup) = config::load();
+    let (mut cfg, _) = config::load();
     crate::startup_profile::mark("config:loaded");
 
     #[cfg(unix)]
@@ -150,7 +150,7 @@ async fn main() -> anyhow::Result<()> {
         if let Some(index) = args.iter().position(|arg| arg == "--emacs-launch") {
             args.remove(index);
         }
-        let metadata = extras::session_cli::launch(&std::env::current_dir()?, args).await?;
+        let metadata = extras::session_cli::open(&std::env::current_dir()?, args).await?;
         eprintln!("socket {}", metadata["socket"].as_str().unwrap_or_default());
         println!("{metadata}");
         return Ok(());
@@ -263,7 +263,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 #[cfg(not(unix))]
-                let (path, _) = extras::git_worktree::create_workspace(
+                let path = extras::git_worktree::create_workspace(
                     repo,
                     branch,
                     path,
@@ -374,22 +374,15 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let version_changed = docs::ensure_global()?;
-    let emacs_mode = cli.emacs;
+    if cli.terminal_client() {
+        #[cfg(unix)]
+        return extras::session_cli::terminal(&cli, &cfg);
+        #[cfg(not(unix))]
+        anyhow::bail!("interactive Zerostack requires Unix sockets; use -p for one-shot output");
+    }
+    docs::ensure_global()?;
     let allow_missing_startup_key = allow_missing_startup_key(&cli);
-    #[cfg(feature = "acp")]
-    let is_interactive = !cli.acp_enabled && !cli.print && !cli.resolve_loop_mode() && !emacs_mode;
-    #[cfg(not(feature = "acp"))]
-    let is_interactive = !cli.print && !cli.resolve_loop_mode() && !emacs_mode;
-
-    // Session-based UIs carry repository context as versioned section messages;
-    // one-shot modes keep it inside the preamble.
-    crate::agent::builder::set_sections_as_messages(is_interactive);
-
-    // Load context first so themes are available early.
-    // (Version-change / ARCHITECTURE.md prompts are deferred to right before
-    // the TUI to avoid blocking startup on stdin.)
-    let mut context = context::load(cli.resolve_no_context_files(&cfg));
+    let context = context::load(cli.resolve_no_context_files(&cfg));
     crate::startup_profile::mark("context:loaded");
 
     let mut provider = cli.resolve_provider(&cfg);
@@ -473,7 +466,7 @@ async fn main() -> anyhow::Result<()> {
                         truncated
                     })
                     .unwrap_or_default();
-                let time = crate::ui::events::format_time(&s.updated_at);
+                let time = crate::session::format::format_time(&s.updated_at);
                 let name = session_name_suffix(s);
                 eprintln!(
                     "  {}  {}  {}msgs  {}  {}{}",
@@ -591,11 +584,6 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    #[cfg(feature = "acp")]
-    if cli.acp_enabled {
-        return extras::acp::serve(cli, cfg, context).await;
-    }
-
     let sandbox = sandbox::Sandbox::new(
         cli.resolve_sandbox(&cfg),
         &cli.resolve_sandbox_backend(&cfg),
@@ -621,162 +609,7 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    #[cfg(feature = "advisor")]
-    let handoff_rx = {
-        let enabled = cli.resolve_advisor_enabled(&cfg);
-        let human_handoff = cli.resolve_advisor_human_handoff(&cfg);
-        let advisor_model_name = cli.resolve_advisor_model(&cfg);
-        let max_uses = cli.resolve_advisor_max_uses(&cfg);
-        let kilobytes_limit = cli.resolve_advisor_kilobytes_limit(&cfg);
-
-        let qm = config::quick_models_map(&cfg);
-        let (advisor_provider, advisor_model) = if let Some(q) = qm.get(advisor_model_name.as_str())
-        {
-            (q.provider.to_string(), q.model.to_string())
-        } else {
-            (provider.to_string(), advisor_model_name)
-        };
-
-        let advisor_client = if advisor_provider == provider {
-            Some(client.clone())
-        } else {
-            match crate::provider::create_client(
-                &advisor_provider,
-                cli.api_key.as_deref(),
-                &cfg.custom_providers_map(),
-                cfg.api_keys.as_ref(),
-                None,
-            ) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    tracing::warn!(
-                        "Could not create advisor client for provider '{}' ({}); \
-                         advisor disabled. Set `advisor.model` and API key in config.",
-                        advisor_provider,
-                        e
-                    );
-                    None
-                }
-            }
-        };
-
-        let (handoff_tx, handoff_rx) = if human_handoff && is_interactive {
-            let (tx, rx) = tokio::sync::mpsc::channel(8);
-            (Some(tx), Some(rx))
-        } else {
-            (None, None)
-        };
-
-        let config = crate::extras::advisor::AdvisorToolConfig {
-            client: advisor_client,
-            advisor_model,
-            human_handoff,
-            max_uses,
-            handoff_tx,
-            enabled,
-            kilobytes_limit,
-        };
-        crate::extras::advisor::init_config(config);
-
-        handoff_rx
-    };
     let completion_model = client.completion_model(model.to_string());
-
-    // ── Interactive prompts (last thing before TUI dispatch) ──
-
-    // Version-change prompts: defer to here so all heavy setup completes first.
-    if version_changed && is_interactive && !is_first_startup {
-        let themes_dir = context::themes::global_dir();
-        let mut regenerated = false;
-
-        // Themes: check config override, then fall back to asking or auto-regen
-        match cfg.resolve_auto_update_themes() {
-            Some(true) => {
-                let _ = context::themes::regen();
-                eprintln!("Themes regenerated.");
-                regenerated = true;
-            }
-            Some(false) => { /* skip: user explicitly denied */ }
-            None => {
-                if !themes_dir.exists() {
-                    let _ = context::themes::regen();
-                    eprintln!("Themes regenerated (first launch).");
-                    regenerated = true;
-                } else {
-                    let mut input = String::new();
-                    eprint!("Regenerate themes? [y/N] ");
-                    let _ = std::io::Write::flush(&mut std::io::stderr());
-                    std::io::stdin().read_line(&mut input)?;
-                    if matches!(input.trim().to_lowercase().as_str(), "y" | "yes") {
-                        let _ = context::themes::regen();
-                        eprintln!("Themes regenerated.");
-                        regenerated = true;
-                    }
-                }
-            }
-        }
-
-        if regenerated {
-            // Reload context to pick up freshly-regenerated themes
-            context = context::load(cli.resolve_no_context_files(&cfg));
-        }
-    }
-
-    // ── Recommended MCP prompts on first startup ──
-    #[cfg(feature = "mcp")]
-    if is_first_startup && is_interactive {
-        let prompted = cfg.enable_context7_mcp.is_none() || cfg.enable_grepapp_mcp.is_none();
-        if prompted {
-            if cfg.enable_context7_mcp.is_none() {
-                let mut input = String::new();
-                eprint!("Enable Context7 MCP (documentation and code context lookup)? [y/N] ");
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                std::io::stdin().read_line(&mut input)?;
-                let enable = matches!(input.trim().to_lowercase().as_str(), "y" | "yes");
-                cfg.enable_context7_mcp = Some(enable);
-                if enable {
-                    eprintln!("Context7 MCP enabled.");
-                }
-            }
-            if cfg.enable_grepapp_mcp.is_none() {
-                let mut input = String::new();
-                eprint!("Enable Grep.app MCP (semantic code search across repositories)? [y/N] ");
-                let _ = std::io::Write::flush(&mut std::io::stderr());
-                std::io::stdin().read_line(&mut input)?;
-                let enable = matches!(input.trim().to_lowercase().as_str(), "y" | "yes");
-                cfg.enable_grepapp_mcp = Some(enable);
-                if enable {
-                    eprintln!("Grep.app MCP enabled.");
-                }
-            }
-            config::inject_mcp_defaults(&mut cfg);
-            if let Err(e) = config::save_config(&cfg) {
-                tracing::warn!("Failed to save config with MCP choices: {e}");
-            }
-        }
-    }
-
-    // ARCHITECTURE.md prompt: defer to here so all heavy setup completes first.
-    #[cfg(feature = "archmd")]
-    let arch_created = if is_interactive && !cli.resolve_no_context_files(&cfg) {
-        let cwd = std::env::current_dir().ok();
-        if let Some(ref cwd) = cwd {
-            crate::extras::archmd::ask_and_create(cwd).unwrap_or_else(|e| {
-                tracing::warn!("Architecture.md prompt failed: {e}");
-                false
-            })
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-
-    // Reload context after potential ARCHITECTURE.md creation
-    #[cfg(feature = "archmd")]
-    if arch_created {
-        context.architecture = crate::context::load_architecture();
-    }
 
     if let Some(perm) = &permission {
         let allowlist: Vec<(String, String)> = session
@@ -825,29 +658,6 @@ async fn main() -> anyhow::Result<()> {
         )
         .await;
     }
-
-    // Build the auto-trigger message for ARCHITECTURE.md creation
-    #[cfg(feature = "archmd")]
-    let arch_msg: Option<String> = if arch_created {
-        Some(
-            "I've just created an empty ARCHITECTURE.md template at the project root. \
-             Explore the codebase thoroughly using the `task` tool (delegating parallel exploration to subagents) \
-             and fill ARCHITECTURE.md with a high-level architecture document covering:\n\
-             - Directory layout and module responsibilities\n\
-             - Key types, traits, and their relationships\n\
-             - Control flow (how requests/events flow through the system)\n\
-             - Data flow (how data is transformed from input to output)\n\
-             - Design decisions and rationale\n\
-             - External dependencies and how they are used\n\
-             - Entry points for different execution modes\n\n\
-             Keep the document under ~300 lines of code total. Keep entries concise and reference specific source files."
-                .to_string(),
-        )
-    } else {
-        None
-    };
-    #[cfg(not(feature = "archmd"))]
-    let arch_msg: Option<String> = None;
 
     if cli.print {
         let msg = cli.message.join(" ");
@@ -905,21 +715,6 @@ async fn main() -> anyhow::Result<()> {
                 None,
             )
             .await;
-            #[cfg(feature = "advisor")]
-            {
-                let mut msgs = session.messages.clone();
-                msgs.push(SessionMessage {
-                    role: MessageRole::User,
-                    content: CompactString::new(&msg),
-                    estimated_tokens: Session::estimate_tokens(&msg),
-                    provider_reasoning: Vec::new(),
-                    provider_usage: None,
-                    tool_call: None,
-                    tool_result: None,
-                    attachments: Vec::new(),
-                });
-                crate::extras::advisor::set_session_messages(msgs);
-            }
             if cli.subagent_parent_session.is_some() {
                 run_subagent_child(agent, &msg, &mut session).await?;
             } else {
@@ -996,37 +791,7 @@ async fn main() -> anyhow::Result<()> {
             return run_headless_loop(agent, &cli, &cfg, &context, status_signals).await;
         }
 
-        if !cli.resolve_no_tools(&cfg)
-            && let Some(perm) = &permission
-        {
-            let mode = resolve_mode(&cli, &cfg);
-            perm.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_mode(mode);
-        }
-
-        let initial_msg = cli.message.join(" ");
-        if !initial_msg.is_empty() {
-            session.add_message(MessageRole::User, &initial_msg);
-        }
-        crate::startup_profile::mark("ui:enter");
-        ui::run_interactive(
-            client,
-            None,
-            &cli,
-            &cfg,
-            &mut session,
-            &mut context,
-            permission,
-            ask_tx,
-            ask_rx,
-            sandbox,
-            arch_msg,
-            status_signals,
-            #[cfg(feature = "advisor")]
-            handoff_rx,
-        )
-        .await?;
+        anyhow::bail!("unrecognized non-interactive mode");
     }
 
     Ok(())
@@ -1180,6 +945,23 @@ async fn handle_config_command(
                 println!("{}", model.id);
             }
         }
+        cli::ConfigCommand::SaveModel {
+            name,
+            provider,
+            model,
+        } => {
+            config::commands::validate_provider(cfg, provider)?;
+            anyhow::ensure!(
+                !name.trim().is_empty() && !model.trim().is_empty(),
+                "name and model must not be empty"
+            );
+            anyhow::ensure!(
+                !config::quick_models_map(cfg).contains_key(name),
+                "quick model already exists: {name}"
+            );
+            config::save_quick_model(name, provider, model, 0.0, 0.0)?;
+            println!("Saved {name}: {provider}/{model}");
+        }
         cli::ConfigCommand::QuickModels => {
             let mut names = config::quick_models_map(cfg)
                 .into_keys()
@@ -1270,7 +1052,7 @@ fn print_sessions() {
                     format!("...{truncated}")
                 })
                 .unwrap_or_default();
-            let time = crate::ui::events::format_time(&s.updated_at);
+            let time = crate::session::format::format_time(&s.updated_at);
             println!(
                 "  {}  {}  {}msgs  {}  {}{}",
                 &s.id[..8],
@@ -1420,35 +1202,6 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
             ("compact", compact.to_string()),
         ],
     );
-
-    #[cfg(feature = "advisor")]
-    {
-        let advisor_enabled = cli.resolve_advisor_enabled(cfg);
-        let human_handoff = cli.resolve_advisor_human_handoff(cfg);
-        let advisor_model = cli.resolve_advisor_model(cfg);
-        let max_uses = cli
-            .resolve_advisor_max_uses(cfg)
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "unlimited".to_string());
-        print_section(
-            "Advisor",
-            &[
-                ("enabled", advisor_enabled.to_string()),
-                ("model", advisor_model),
-                ("human-handoff", human_handoff.to_string()),
-                ("max-uses", max_uses),
-                (
-                    "context-limit",
-                    format!(
-                        "{} KB ({} head / {} tail)",
-                        cli.resolve_advisor_kilobytes_limit(cfg),
-                        cli.resolve_advisor_kilobytes_limit(cfg) * 1024 / 2,
-                        cli.resolve_advisor_kilobytes_limit(cfg) * 1024 / 2,
-                    ),
-                ),
-            ],
-        );
-    }
 }
 
 #[cfg(feature = "loop")]

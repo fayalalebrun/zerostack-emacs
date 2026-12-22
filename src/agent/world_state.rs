@@ -1,6 +1,6 @@
 //! Versioned context sections.
 //!
-//! Repository context — `AGENTS.md`, skills, `ARCHITECTURE.md`, memory, the
+//! Repository context — `AGENTS.md`, skills, `ARCHITECTURE.md`, and the
 //! working directory — changes rarely but is re-sent often. Sending it inside
 //! the system prompt means every request repeats it whether or not it changed,
 //! and a change silently invalidates the cached prefix.
@@ -69,6 +69,16 @@ impl Section {
 /// Render that retires a section the model was previously given.
 pub fn render_removal(id: &str) -> String {
     format!("The previously provided <{id}> section no longer applies.")
+}
+
+/// Section messages are model input, not visible compaction summaries.
+pub fn is_section(text: &str) -> bool {
+    text.starts_with("This replaces the previously provided <")
+        || text.starts_with("The previously provided <")
+        || text
+            .strip_prefix('<')
+            .and_then(|s| s.split_once(">\n"))
+            .is_some_and(|(id, body)| body.ends_with(&format!("\n</{id}>")))
 }
 
 /// What the model has already been given: section id to content fingerprint.

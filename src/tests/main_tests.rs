@@ -66,3 +66,32 @@ fn presented_skill_files_are_readable_without_permission_requests() {
         CheckResult::Ask
     );
 }
+
+#[test]
+fn terminal_frontend_does_not_replace_headless_or_worker_modes() {
+    use clap::Parser;
+    for (arguments, expected) in [
+        (vec![], true),
+        (vec!["-c"], true),
+        (vec!["--session", "test"], true),
+        (vec!["message"], true),
+        (vec!["--emacs"], false),
+        (vec!["-p", "message"], false),
+        (vec!["--subagent-live"], false),
+    ] {
+        let cli =
+            crate::cli::Cli::try_parse_from(std::iter::once("zerostack").chain(arguments)).unwrap();
+        assert_eq!(cli.terminal_client(), expected);
+    }
+    #[cfg(feature = "loop")]
+    assert!(!crate::cli::Cli::parse_from(["zerostack", "--loop"]).terminal_client());
+}
+
+#[test]
+fn removed_server_options_are_not_treated_as_prompts() {
+    use clap::Parser;
+    for arg in ["--acp", "--acp-host=127.0.0.1", "--acp-port=7243"] {
+        let err = crate::cli::Cli::try_parse_from(["zerostack", arg]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument, "{arg}");
+    }
+}

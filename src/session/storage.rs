@@ -266,7 +266,7 @@ pub fn find_sessions_by_prefix(prefix: &str) -> anyhow::Result<Vec<Session>> {
             && let Ok(session) = serde_json::from_str::<Session>(&json)
         {
             // ID prefix or name substring, so `--session` and `/sessions` also
-            // accept a label set with `--name` or `/rename`.
+            // accept a label set with `--name` or `zerostack-rename`.
             if stem.starts_with(prefix) || session.name.to_lowercase().contains(&lower) {
                 sessions.push(session);
             }
@@ -377,30 +377,6 @@ pub fn load_suffix() -> Option<String> {
     } else {
         None
     }
-}
-
-fn theme_file_path() -> PathBuf {
-    data_dir().join("theme.json")
-}
-
-pub fn save_theme_name(name: Option<&str>) -> anyhow::Result<()> {
-    let path = theme_file_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let value = match name {
-        Some(n) => serde_json::json!({ "theme": n }),
-        None => serde_json::json!({ "theme": null }),
-    };
-    std::fs::write(&path, serde_json::to_string_pretty(&value)?)?;
-    Ok(())
-}
-
-pub fn load_theme_name() -> Option<String> {
-    let path = theme_file_path();
-    let content = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&content).ok()?;
-    value.get("theme")?.as_str().map(|s| s.to_string())
 }
 
 #[cfg(test)]

@@ -40,11 +40,11 @@ impl RunState {
 /// `state:working` on drop, keeping the pair balanced across every exit path
 /// (including early returns via `?`).
 #[must_use = "dropping the guard immediately sends state:working right after blocked:permission; bind it to a local"]
-pub struct BlockedScope<'a> {
-    signals: &'a StatusSignals,
+pub struct BlockedScope {
+    signals: StatusSignals,
 }
 
-impl Drop for BlockedScope<'_> {
+impl Drop for BlockedScope {
     fn drop(&mut self) {
         self.signals.send_state(RunState::Working);
     }
@@ -76,11 +76,6 @@ impl StatusSignals {
         self.send_line("stop\n");
     }
 
-    #[allow(dead_code)]
-    pub fn send_git_conflict(&self) {
-        self.send_line("git-conflict\n");
-    }
-
     /// Raw sender for `blocked:<reason>`. Callers must pair it with
     /// [`StatusSignals::send_state`]; prefer [`StatusSignals::blocked_scope`],
     /// which writes both lines for you.
@@ -96,9 +91,11 @@ impl StatusSignals {
 
     /// Permission waits always resume the same run, which is why the guard
     /// releases with `RunState::Working`.
-    pub fn blocked_scope(&self, reason: BlockedReason) -> BlockedScope<'_> {
+    pub fn blocked_scope(&self, reason: BlockedReason) -> BlockedScope {
         self.send_blocked(reason);
-        BlockedScope { signals: self }
+        BlockedScope {
+            signals: self.clone(),
+        }
     }
 }
 
@@ -107,6 +104,6 @@ impl StatusSignals {
 pub fn blocked_scope(
     signals: Option<&StatusSignals>,
     reason: BlockedReason,
-) -> Option<BlockedScope<'_>> {
+) -> Option<BlockedScope> {
     signals.map(|signals| signals.blocked_scope(reason))
 }
