@@ -314,17 +314,8 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
             ))
             .tool(tools::context_remaining::ContextRemainingTool::new());
         if let Ok(Some(client)) = tools::html::CLIENT.try_with(Clone::clone) {
-            builder = builder
-                .tool(tools::html::Html::<true> {
-                    client: client.clone(),
-                    permission: permission.clone(),
-                    ask_tx: ask_tx.clone(),
-                })
-                .tool(tools::html::Html::<false> {
-                    client,
-                    permission: permission.clone(),
-                    ask_tx: ask_tx.clone(),
-                });
+            let (preview, render) = tools::html::tools(client, permission.clone(), ask_tx.clone());
+            builder = builder.tool(preview).tool(render);
         }
 
         #[cfg(feature = "subagents")]
@@ -576,15 +567,23 @@ mod tests {
     }
 
     #[test]
-    fn core_prompt_applies_ste_to_prose_without_changing_technical_content() {
-        assert!(SYSTEM_PROMPT.contains("ASD-STE100 Simplified Technical English (STE) principles"));
-        assert!(SYSTEM_PROMPT.contains("approved meanings and parts of speech"));
+    fn core_prompt_guides_explanations_without_changing_technical_content() {
+        assert!(SYSTEM_PROMPT.contains("Default to the broad strokes"));
+        assert!(SYSTEM_PROMPT.contains("When the reader asks for depth"));
+        assert!(SYSTEM_PROMPT.contains("Choose the medium before drafting"));
+        assert!(SYSTEM_PROMPT.contains("html_preview and html_render"));
+        assert!(SYSTEM_PROMPT.contains("lose only styling, use Markdown"));
+        assert!(SYSTEM_PROMPT.contains("Prefer connected paragraphs"));
+        assert!(SYSTEM_PROMPT.contains("If the question is answered, stop"));
+        assert!(SYSTEM_PROMPT.contains("cause and effect"));
+        assert!(SYSTEM_PROMPT.contains("active voice"));
+        assert!(SYSTEM_PROMPT.contains("safety conditions"));
         assert!(
             SYSTEM_PROMPT
                 .contains("Do not change code, identifiers, commands, paths, or quoted text")
         );
-        assert!(SYSTEM_PROMPT.contains("keep the user's language"));
-        assert!(SYSTEM_PROMPT.contains("Do not claim full STE compliance without checking"));
+        assert!(SYSTEM_PROMPT.contains("Respond in the user's language"));
+        assert!(!SYSTEM_PROMPT.contains("ASD-STE100"));
     }
 
     #[test]

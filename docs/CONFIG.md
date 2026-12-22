@@ -19,14 +19,12 @@ and the user-provided `SUFFIX.md` remain part of the request context. There are
 no selectable prompt modes. Describe the desired task directly; use skills for
 specialized workflows. Security modes remain independent of the system prompt.
 
-English prose uses the principles of
-[ASD-STE100 Simplified Technical English (STE)](https://www.asd-ste100.org/about.html):
-short sentences, active voice, consistent terms, and one instruction per sentence.
-STE also controls word meanings and parts of speech, while permitting technical
-nouns and verbs. This guidance does not change code, identifiers, commands,
-paths, or quoted text. Other responses stay in the user's language and use the
-same clarity principles. This is style guidance, not a claim of full compliance
-with the STE writing rules and dictionary.
+The core prompt asks the agent to answer in your language and give the main
+idea first. It favors concrete observations over praise, active voice, and a
+few connected paragraphs over a tutorial. It reserves headings for substantial
+sections and tables for comparisons. Ask for a walkthrough when you want more
+depth. These preferences do not change code, identifiers, commands, paths,
+quoted text, or important qualifications and safety conditions.
 
 Legacy prompt settings and chain configuration are ignored when reading old
 config files and are omitted when saving. Existing user prompt files are left
@@ -1235,6 +1233,18 @@ Run `M-x zerostack-attach` after you change the setting. The next agent turn
 has both tools if a compatible client is attached. If several clients enable
 HTML, the last one to attach receives the requests.
 
+For explanations, the agent should use Markdown whenever it conveys the same
+information. Tables, lists of events, code, and equations belong in the chat,
+not in a widget. A different color, a grid of cards, or a button that reveals
+another row does not make a table a figure.
+
+Even a short answer can include a demonstration. For example, a list of start
+and end times belongs in Markdown. To show how two jobs overlap, the agent
+can draw them on a common time axis and let you move one job. A static drawing
+also works when its geometry conveys the idea. The agent should keep the prose
+outside the figure and skip publication if the preview adds only styling.
+These are instructions to the model, not restrictions on the HTML client.
+
 Emacs limits the page width to the conversation width in character columns
 or the available pane width, whichever is smaller. It uses the light or dark
 color scheme of the Emacs frame. In the conversation, press `C-c C-f` to expand
@@ -1253,14 +1263,20 @@ the inline widget. Press it again to restore the previous layout.
   for models that accept images. It does not capture your desktop. The PNG
   can differ from the live pane for animations and browser-specific controls.
   If export fails or the PNG exceeds 3 MiB, the agent still gets the report.
-- `html_render` takes the full `html` document with the same size limit.
+  A successful preview returns a `preview_id`. The agent can reuse the eight
+  most recent distinct documents in the current turn.
+- `html_render` takes the `preview_id` instead of asking the model to write the
+  same document twice. For example, `{"preview_id":"0123456789abcdef"}` publishes
+  that exact source. To change it, preview the revision and use its new ID.
+  Direct calls can still supply `html` instead (same size limit). Supply only
+  one of the two. Both paths check render permissions on the full source.
   Set `title` for the widget tooltip (optional, 1 to 200 characters).
   Each call loads a fresh document and inserts it inline at the left edge of the conversation.
   The widget grows and shrinks with the document without changing its width.
   Neomacs applies height changes on redisplay. Other Emacs builds also check
   the height every 250 ms while the conversation is visible.
   Documents taller than 4096 CSS pixels scroll inside the widget to limit memory use.
-  It does not depend on a preview or reuse its JavaScript state.
+  Only the source is reused, not the preview width, delay or JavaScript state.
   When you reopen a session, Emacs loads each completed render when its row
   becomes visible. It runs the saved HTML and JavaScript with the current
   theme and keyboard controls. It does not restore slider values or other

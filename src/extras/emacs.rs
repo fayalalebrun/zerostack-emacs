@@ -1424,11 +1424,10 @@ mod imp {
                                 let (_, req) = pending.take().unwrap();
                                 let result = match string_arg(&cmd, "result") {
                                     Some(text) if text.len() <= 32768 && !text.is_empty() => {
-                                        if req.name == "html_preview" {
-                                            Ok(html::preview_output(text, string_arg(&cmd, "png")))
-                                        } else {
-                                            Ok(rig::tool::ToolOutput::text(text))
-                                        }
+                                        Ok(html::Reply {
+                                            text,
+                                            png: string_arg(&cmd, "png"),
+                                        })
                                     }
                                     _ => Err(string_arg(&cmd, "error")
                                         .unwrap_or_else(|| "Invalid HTML reply".into())),
@@ -5309,6 +5308,42 @@ mod imp {
         })
     }
 
+    // Rebuild referenced renders from the canonical calls, never from a widget,
+    // a page's diagnostic text, or the (now expired) live preview cache.
+    fn saved_html<'a>(
+        session: &'a Session,
+        index: usize,
+        results: &HashMap<&str, usize>,
+    ) -> Option<&'a str> {
+        let args = &session.messages[index].tool_call.as_ref()?.arguments;
+        let source = args.get("html").and_then(|v| v.as_str());
+        let Some(id) = args.get("preview_id").filter(|v| !v.is_null()) else {
+            return source.filter(|s| html::valid_source(s));
+        };
+        let id = id.as_str()?;
+        if source.is_some() {
+            return None;
+        }
+        for (i, msg) in session.messages[..index].iter().enumerate().rev() {
+            // An automatic retry can insert a user message between the two calls.
+            // Live execution already checked the ID against that turn's cache.
+            if let Some(call) = &msg.tool_call
+                && call.name == "html_preview"
+                && let Some(&j) = results.get(call.id.as_str())
+                && i < j
+                && j < index
+                && let Some(result) = &session.messages[j].tool_result
+                && result.name == call.name
+                && result.status == Some(crate::session::ToolResultStatus::Complete)
+                && let Some(source) = call.arguments.get("html").and_then(|v| v.as_str())
+                && html::valid_source(source)
+                && html::preview_id(source) == id
+            {
+                return Some(source);
+            }
+        }
+        None
+    }
     async fn render_activity_message(
         server: Option<&Arc<Server>>,
         activity: &mut ActivityState,
@@ -5380,10 +5415,7 @@ mod imp {
                 && let Some(result) = &session.messages[result_index].tool_result
                 && result.name == call.name
                 && result.status == Some(crate::session::ToolResultStatus::Complete)
-                && let Some(source) = call.arguments.get("html").and_then(|v| v.as_str())
-                && !source.trim().is_empty()
-                && source.len() <= 256 * 1024
-                && !source.contains('\0')
+                && let Some(source) = saved_html(session, index, results)
             {
                 let title = call
                     .arguments
@@ -8872,6 +8904,65 @@ mod imp {
             let _ = std::fs::remove_dir_all(&registration.dir);
         }
         #[tokio::test]
+        async fn resumed_html_by_id_needs_both_completed_calls_in_order() {
+            use crate::session::ToolResultStatus::{Complete, Failed};
+            use serde_json::json;
+            let (server, registration, _listener) = test_server(Arc::default());
+            let mut session = server.session.lock().await;
+            let source = "<svg>first preview</svg>";
+            let id = html::preview_id(source);
+            for (key, tool, args, status) in [
+                ("early", "html_render", json!({"preview_id":id}), Complete),
+                ("first", "html_preview", json!({"html":source}), Complete),
+                (
+                    "second",
+                    "html_preview",
+                    json!({"html":"private"}),
+                    Complete,
+                ),
+                ("failed", "html_preview", json!({"html":"rejected"}), Failed),
+                (
+                    "bad",
+                    "html_render",
+                    json!({"preview_id":html::preview_id("rejected")}),
+                    Complete,
+                ),
+                (
+                    "hidden",
+                    "html_render",
+                    json!({"preview_id":html::preview_id("private")}),
+                    Failed,
+                ),
+                (
+                    "shown",
+                    "html_render",
+                    json!({"preview_id":id,"title":"Chart"}),
+                    Complete,
+                ),
+            ] {
+                if key == "shown" {
+                    session.add_message(MessageRole::User, "Go");
+                }
+                session.add_tool_call_structured(tool, &args, key, None);
+                session.add_tool_result_structured(tool, "ok", key, None);
+                session
+                    .messages
+                    .last_mut()
+                    .unwrap()
+                    .tool_result
+                    .as_mut()
+                    .unwrap()
+                    .status = Some(status);
+            }
+            session.add_message(MessageRole::Assistant, "After");
+            drop(session);
+            let wire = lines_to_sexp(&render_session_lines(&server, 100).await);
+            assert_eq!(wire.matches(" :html ").count(), 1);
+            assert!(wire.contains(":html \"<svg>first preview</svg>\" :title \"Chart\""));
+            assert!(wire.find(":html ").unwrap() < wire.find("After").unwrap());
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+        #[tokio::test]
         async fn resumed_session_restores_only_completed_html_renders() {
             use crate::session::ToolResultStatus::*;
             let (server, registration, _listener) = test_server(Arc::default());
@@ -11390,11 +11481,8 @@ mod imp {
                 .await
                 .unwrap();
             read_until(&mut reader, ":type session-render", wait).await;
-            let tool = html::Html::<true> {
-                client: server.html_clients.lock().await[0].clone(),
-                permission: None,
-                ask_tx: None,
-            };
+            let (tool, render) =
+                html::tools(server.html_clients.lock().await[0].clone(), None, None);
             let call = tokio::spawn(async move {
                 let args = serde_json::from_value(
                     serde_json::json!({"html":"<p>hello</p>","capture_after_ms":1200,"width":42}),
@@ -11406,24 +11494,25 @@ mod imp {
             assert!(event.contains("<p>hello</p>"));
             assert!(event.contains(":capture-after-ms 1200 :width 42"));
             writer.write_all(b"(html-result :request 2 :error \"stale\")\n(html-result :request 1 :result \"ok\")\n").await.unwrap();
-            assert_eq!(
-                call.await.unwrap().unwrap().as_text(),
-                Some("ok\nScreenshot unavailable")
-            );
-            let render = html::Html::<false> {
-                client: server.html_clients.lock().await[0].clone(),
-                permission: None,
-                ask_tx: None,
-            };
+            let output = call.await.unwrap().unwrap();
+            let id = output
+                .as_text()
+                .unwrap()
+                .strip_prefix("preview_id: ")
+                .unwrap()
+                .strip_suffix("\nok\nScreenshot unavailable")
+                .unwrap()
+                .to_string();
+            assert_eq!(id, html::preview_id("<p>hello</p>"));
             let call = tokio::spawn(async move {
-                let args = serde_json::from_value(
-                    serde_json::json!({"html":"<p>different</p>","title":"Test"}),
-                )
-                .unwrap();
+                let args =
+                    serde_json::from_value(serde_json::json!({"preview_id":id,"title":"Test"}))
+                        .unwrap();
                 render.call(&mut rig::tool::ToolContext::new(), args).await
             });
             let event = read_until(&mut reader, ":type html_render", wait).await;
-            assert!(event.contains(":title \"Test\" :html \"<p>different</p>\""));
+            assert!(event.contains(":title \"Test\" :html \"<p>hello</p>\""));
+            assert!(!event.contains(":capture-after-ms") && !event.contains(":width"));
             writer
                 .write_all(b"(html-result :request 2 :result \"shown\")\n")
                 .await
