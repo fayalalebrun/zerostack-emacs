@@ -235,6 +235,7 @@ math macros while keeping the original LaTeX source and artifact link intact."
 
 (defun zerostack-board--bind-keys (map)
   (set-keymap-parent map special-mode-map)
+  (define-key map (kbd "TAB") #'zerostack-board-toggle-machine)
   (define-key map (kbd "g") #'zerostack-board-refresh)
   (define-key map (kbd "S") #'zerostack-board-search-sessions)
   (define-key map (kbd "j") #'zerostack-board-jump)
@@ -261,6 +262,8 @@ math macros while keeping the original LaTeX source and artifact link intact."
     map)
   "Global keymap for zerostack convenience commands.")
 
+(defvar-local zerostack--host nil "SSH alias of this session; nil for local sessions.")
+(defvar-local zerostack--remote-log nil)
 (defvar-local zerostack--process nil)
 (defvar-local zerostack--server-process nil)
 (defvar-local zerostack--server-args nil)
@@ -325,6 +328,9 @@ math macros while keeping the original LaTeX source and artifact link intact."
   "Seconds before transient zerostack prompt notices are cleared."
   :type 'number)
 
+(cl-defstruct zerostack-machine host snapshot process error)
+(defvar-local zerostack-board--machines nil)
+(defvar-local zerostack-board--collapsed nil)
 (defvar-local zerostack-board--snapshot nil)
 (defvar-local zerostack-board--fetch-function nil)
 (defvar-local zerostack-board--session-limits nil)
@@ -374,13 +380,81 @@ math macros while keeping the original LaTeX source and artifact link intact."
   (setq-local zerostack--latex-overlays nil)
   (setq truncate-lines nil))
 
+(defun zerostack--prefix (host)
+  "Return the TRAMP prefix for SSH alias HOST."
+  (when host (concat "/ssh:" host ":")))
+
+(defun zerostack--directory-host ()
+  "Return the SSH alias of `default-directory', or nil for local files."
+  (when-let* ((prefix (file-remote-p default-directory)))
+    (let ((host (file-remote-p default-directory 'host)))
+      (unless (equal prefix (zerostack--prefix host))
+        (user-error "Use /ssh:ALIAS: with an alias configured in the Zerostack board"))
+      host)))
+
+(defun zerostack--host-path (host path)
+  "Map a native absolute PATH to HOST without making a network request."
+  (if (not host) path
+    (unless (and (stringp path) (string-prefix-p "/" path)
+                 (not (string-match-p "\0" path)))
+      (user-error "Invalid path from %s: %s" host path))
+    (concat (zerostack--prefix host) path)))
+
+(defun zerostack--native-path (host path)
+  "Require a file on HOST and return its native file name."
+  (unless (equal (file-remote-p path) (zerostack--prefix host))
+    (user-error "Select a file on %s" (or host "the local machine")))
+  ;; The directory picker can return /ssh:alias:~/...; only TRAMP knows
+  ;; the remote home. Resolve it here, never in the board renderer.
+  (file-local-name (expand-file-name path)))
+
+(defun zerostack--remote-command (host args &optional cwd)
+  "Run ARGS on HOST in native directory CWD through the local executable."
+  (append (list zerostack-command "emacs-remote" host)
+          (when cwd (list "--cwd" cwd)) '("--") args))
+
+(defun zerostack--remote-request (host args callback &optional cwd)
+  "Run a one-shot command asynchronously.  Call CALLBACK with stdout and error.
+Keep SSH diagnostics separate from the machine-readable output."
+  (let ((owner (current-buffer))
+        (default-directory (expand-file-name "~" "/"))
+        (out (generate-new-buffer " *zerostack remote output*"))
+        (err (generate-new-buffer " *zerostack remote diagnostics*"))
+        timer)
+    (condition-case error-data
+        (let ((proc (make-process
+                     :name (format "zerostack-%s" host) :buffer out :stderr err
+                     :command (zerostack--remote-command host args cwd)
+                     :connection-type 'pipe :coding 'utf-8-unix :noquery t
+                     :sentinel
+                     (lambda (process event)
+                       (when (memq (process-status process) '(exit signal failed))
+                         (when timer (cancel-timer timer))
+                         (unwind-protect
+                             (when (buffer-live-p owner)
+                               (with-current-buffer owner
+                                 (funcall callback
+                                          (with-current-buffer out (buffer-string))
+                                          (unless (zerop (process-exit-status process))
+                                            (format "%s: %s %s" host (string-trim event)
+                                                    (with-current-buffer err
+                                                      (string-trim (buffer-string))))))))
+                           (kill-buffer out) (kill-buffer err)))))))
+          (setq timer (run-at-time 120 nil (lambda ()
+                                             (when (process-live-p proc)
+                                               (delete-process proc)))))
+          proc)
+      (error (kill-buffer out) (kill-buffer err)
+             (signal (car error-data) (cdr error-data))))))
+
 ;;;###autoload
 (define-derived-mode zerostack-mode fundamental-mode "zerostack"
   "Major mode for native zerostack sessions."
+  (setq-local zerostack--host (zerostack--directory-host))
   (setq-local zerostack--cols zerostack-default-cols)
   (setq-local zerostack--session-title nil)
-  (setq-local zerostack--cwd default-directory)
-  (setq-local zerostack--worktree-dir default-directory)
+  (setq-local zerostack--cwd (zerostack--native-path zerostack--host default-directory))
+  (setq-local zerostack--worktree-dir zerostack--cwd)
   (setq-local zerostack--provider nil)
   (setq-local zerostack--model nil)
   (setq-local zerostack--subagent-provider nil)
@@ -442,8 +516,10 @@ math macros while keeping the original LaTeX source and artifact link intact."
   (when (and worktree-dir (not (string-empty-p worktree-dir)))
     (setq zerostack--worktree-dir (file-name-as-directory worktree-dir)))
   (when-let ((dir (or zerostack--worktree-dir zerostack--cwd)))
-    (when (file-directory-p dir)
-      (setq default-directory (file-name-as-directory dir))))
+    (if zerostack--host
+        (setq default-directory (zerostack--host-path zerostack--host (or zerostack--cwd dir)))
+      (when (file-directory-p dir)
+        (setq default-directory (file-name-as-directory dir)))))
   (zerostack--rename-chat-buffer))
 
 (defun zerostack--rename-chat-buffer ()
@@ -455,12 +531,13 @@ math macros while keeping the original LaTeX source and artifact link intact."
                           zerostack--session))
                    "session"))
         (dir (or zerostack--worktree-dir zerostack--cwd default-directory)))
-    (rename-buffer (zerostack--chat-buffer-name title dir) t)))
+    (rename-buffer (zerostack--chat-buffer-name
+                    (if zerostack--host (format "[%s] %s" zerostack--host title) title) dir) t)))
 
 (defun zerostack--normalize-socket (socket)
   "Return SOCKET normalized for buffer matching."
   (when (and socket (not (string-empty-p socket)))
-    (expand-file-name socket)))
+    (if (string-prefix-p "/" socket) socket (expand-file-name socket))))
 
 (defun zerostack--session-id-from-args (args)
   "Return a `--session' value from ARGS, when present."
@@ -477,13 +554,15 @@ math macros while keeping the original LaTeX source and artifact link intact."
        (with-current-buffer buffer
          (derived-mode-p 'zerostack-mode))))
 
-(defun zerostack--find-chat-buffer (&optional session socket exclude)
+(defun zerostack--find-chat-buffer (&optional session socket exclude host)
   "Find a chat buffer for SESSION or SOCKET, excluding EXCLUDE."
-  (let ((socket (zerostack--normalize-socket socket)))
+  (let ((socket (zerostack--normalize-socket socket))
+        (machine (or host zerostack--host)))
     (cl-find-if
      (lambda (buffer)
        (and (not (eq buffer exclude))
             (zerostack--chat-buffer-p buffer)
+            (equal machine (buffer-local-value 'zerostack--host buffer))
             (with-current-buffer buffer
               (or (and session zerostack--session
                        (equal session zerostack--session))
@@ -562,7 +641,8 @@ With prefix argument, read extra command-line ARGS."
            (split-string-shell-command (read-shell-command "zerostack args: ")))))
   (let* ((args (or args nil))
          (session-id (or session-id (zerostack--session-id-from-args args)))
-         (existing (and session-id (zerostack--find-chat-buffer session-id nil))))
+         (existing (and session-id (zerostack--find-chat-buffer session-id nil nil
+                                                                (zerostack--directory-host)))))
     (if existing
         (progn
           (with-current-buffer existing
@@ -590,7 +670,7 @@ With prefix argument, read extra command-line ARGS."
   "Connect to an existing native zerostack SOCKET."
   (interactive "fzerostack socket: ")
   (let* ((socket (zerostack--normalize-socket socket))
-         (existing (zerostack--find-chat-buffer session-id socket)))
+         (existing (zerostack--find-chat-buffer session-id socket nil (zerostack--directory-host))))
     (if existing
         (progn
           (with-current-buffer existing
@@ -645,6 +725,8 @@ With prefix argument, read extra command-line ARGS."
 The root is resolved with Projectile when available, then `project.el', then
 `default-directory'.  Existing board entries are not duplicated."
   (interactive)
+  (when (file-remote-p default-directory)
+    (user-error "Use c on the remote machine to choose a directory"))
   (let* ((dir (zerostack-board--current-directory-root))
          (snapshot (ignore-errors (zerostack-board--fetch)))
          (already (and snapshot (zerostack-board--snapshot-has-directory-p snapshot dir)))
@@ -658,9 +740,7 @@ The root is resolved with Projectile when available, then `project.el', then
       (unless (derived-mode-p 'zerostack-board-mode)
         (zerostack-board-mode))
       (if snapshot
-          (progn
-            (setq zerostack-board--snapshot snapshot)
-            (zerostack-board--render snapshot))
+          (zerostack-board--apply-snapshot snapshot)
         (zerostack-board-refresh)))
     (pop-to-buffer buffer)))
 
@@ -676,6 +756,8 @@ The root is resolved with Projectile when available, then `project.el', then
 (define-derived-mode zerostack-board-mode special-mode "zerostack-board"
   "Major mode for the zerostack project/worktree/session board."
   (setq truncate-lines t)
+  (when (file-remote-p default-directory)
+    (setq-local default-directory (expand-file-name "~" "/")))
   (setq-local zerostack-board--session-limits (make-hash-table :test 'equal))
   (setq-local revert-buffer-function #'zerostack-board--revert))
 
@@ -686,15 +768,61 @@ The root is resolved with Projectile when available, then `project.el', then
 (defvar-local zerostack-board--refresh-process nil)
 
 
+(defun zerostack-board--row-id (item)
+  (when item
+    (mapcar (lambda (k) (plist-get item k)) '(:host :type :id :attention :path :key))))
+
+(defun zerostack-board--redraw ()
+  "Keep point on the same host and row as asynchronous results arrive."
+  (let ((key (zerostack-board--row-id (zerostack-board--item-at-point)))
+        (line (line-number-at-pos)) (column (current-column)))
+    (zerostack-board--render zerostack-board--snapshot)
+    (goto-char (point-min))
+    (when key
+      (while (and (not (eobp))
+                  (not (equal key (zerostack-board--row-id (zerostack-board--item-at-point)))))
+        (goto-char (next-single-property-change (point) 'zerostack-board-item nil (point-max)))))
+    (if (or (not key) (eobp))
+        (zerostack--goto-line-column line column)
+      (move-to-column column))))
+
+(defun zerostack-board--machine (host)
+  (cl-find host zerostack-board--machines :key #'zerostack-machine-host :test #'equal))
+
+(defun zerostack-board--refresh-machine (machine)
+  "Keep the last snapshot usable while fetching MACHINE independently."
+  (unless (zerostack-machine-process machine)
+    (setf (zerostack-machine-error machine) nil)
+    (condition-case problem
+        (setf (zerostack-machine-process machine)
+              (zerostack--remote-request
+               (zerostack-machine-host machine) '("--emacs-board")
+               (lambda (output err)
+                 (setf (zerostack-machine-process machine) nil)
+                 (when (memq machine zerostack-board--machines)
+                   (condition-case failure
+                       (progn
+                         (when err (error "%s" err))
+                         (let ((snapshot (car (read-from-string output))))
+                           (unless (eq (car-safe snapshot) 'zerostack-board)
+                             (error "Invalid remote board snapshot"))
+                           (setf (zerostack-machine-snapshot machine) snapshot)))
+                     (error (setf (zerostack-machine-error machine)
+                                  (error-message-string failure))))
+                   (zerostack-board--redraw)))))
+      (error (setf (zerostack-machine-error machine) (error-message-string problem))))))
+
 (defun zerostack-board--apply-snapshot (snapshot)
-  "Render SNAPSHOT without moving the board cursor."
+  "Only the local SNAPSHOT selects SSH hosts, never a remote reply."
   (unless (eq (car-safe snapshot) 'zerostack-board)
     (error "Invalid zerostack board snapshot"))
-  (let ((line (line-number-at-pos))
-        (column (current-column)))
-    (setq zerostack-board--snapshot snapshot)
-    (zerostack-board--render snapshot)
-    (zerostack--goto-line-column line column)))
+  (setq zerostack-board--snapshot snapshot
+        zerostack-board--machines
+        (mapcar (lambda (host)
+                  (or (zerostack-board--machine host) (make-zerostack-machine :host host)))
+                (delete-dups (copy-sequence (plist-get (cdr snapshot) :ssh-hosts)))))
+  (mapc #'zerostack-board--refresh-machine zerostack-board--machines)
+  (zerostack-board--redraw))
 
 (defun zerostack-board-refresh ()
   "Refresh the zerostack board snapshot asynchronously."
@@ -771,37 +899,53 @@ The root is resolved with Projectile when available, then `project.el', then
 (defun zerostack-board-search-sessions ()
   "Search saved zerostack conversations semantically."
   (interactive)
-  (let ((query (string-trim (read-string "Semantic session search: "))))
+  (let* ((host (get-text-property (point) 'zerostack-machine))
+         (query (string-trim (read-string (if host (format "Search sessions on %s: " host)
+                                            "Semantic session search: ")))))
     (unless (string-empty-p query)
-      (zerostack-session-search query))))
+      (zerostack-session-search query host))))
 
-(defun zerostack-session-search (query)
-  "Show asynchronous semantic saved-session results for QUERY."
-  (let ((buffer (get-buffer-create (format "*zerostack session search: %s*" query))))
+(defun zerostack-session-search (query &optional host)
+  "Show asynchronous semantic saved-session results for QUERY on HOST."
+  (let ((buffer (get-buffer-create (format "*zerostack session search: %s%s*"
+                                          (if host (format "[%s] " host) "") query))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'zerostack-session-search-mode)
         (zerostack-session-search-mode))
       (when (process-live-p zerostack-session-search--process)
         (delete-process zerostack-session-search--process))
+      (setq-local zerostack--host host)
       (setq-local zerostack-session-search--query query)
       (let ((inhibit-read-only t))
         (erase-buffer)
         (insert (format "Searching saved conversations for %S...\n" query))
         (goto-char (point-min)))
-      (let ((output (generate-new-buffer " *zerostack-session-search-output*")))
-        (condition-case err
-            (setq-local zerostack-session-search--process
-                        (make-process
-                         :name "zerostack-session-search" :buffer output :noquery t
-                         :connection-type 'pipe :coding 'utf-8-unix
-                         :command (list zerostack-command "--emacs-board-search" query)
-                         :sentinel
-                         (lambda (process _event)
-                           (zerostack-session-search--finished process buffer))))
-          (error
-           (kill-buffer output)
-           (signal (car err) (cdr err))))))
+      (if host
+          (setq zerostack-session-search--process
+                (zerostack--remote-request
+                 host (list "--emacs-board-search" query)
+                 (lambda (output err)
+                   (setq zerostack-session-search--process nil)
+                   (if err
+                       (let ((inhibit-read-only t)) (erase-buffer) (insert err))
+                     (zerostack-session-search--render (car (read-from-string output)))))))
+        (zerostack-session-search--local query buffer)))
     (pop-to-buffer buffer)))
+
+(defun zerostack-session-search--local (query buffer)
+  (let ((output (generate-new-buffer " *zerostack-session-search-output*")))
+    (condition-case err
+        (setq-local zerostack-session-search--process
+                    (make-process
+                     :name "zerostack-session-search" :buffer output :noquery t
+                     :connection-type 'pipe :coding 'utf-8-unix
+                     :command (list zerostack-command "--emacs-board-search" query)
+                     :sentinel
+                     (lambda (process _event)
+                       (zerostack-session-search--finished process buffer))))
+      (error
+       (kill-buffer output)
+       (signal (car err) (cdr err))))))
 
 (defun zerostack-session-search--finished (process buffer)
   "Render PROCESS output into semantic search result BUFFER."
@@ -884,7 +1028,7 @@ The root is resolved with Projectile when available, then `project.el', then
   (interactive (list last-nonmenu-event))
   (if-let ((result (zerostack-session-search--result-at-point event)))
       (zerostack-board--open-session
-       (list :type 'session
+       (list :type 'session :host zerostack--host
              :id (plist-get result :id)
              :title (plist-get result :title)
              :cwd (plist-get result :cwd)))
@@ -894,7 +1038,7 @@ The root is resolved with Projectile when available, then `project.el', then
   "Repeat the current semantic saved-session search."
   (interactive)
   (if zerostack-session-search--query
-      (zerostack-session-search zerostack-session-search--query)
+      (zerostack-session-search zerostack-session-search--query zerostack--host)
     (message "No semantic session search query")))
 
 (define-key zerostack-session-search-mode-map (kbd "g") #'zerostack-session-search-refresh)
@@ -1128,6 +1272,66 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
   "Render board SNAPSHOT as a tree."
   (unless (eq (car-safe snapshot) 'zerostack-board)
     (error "not a zerostack board snapshot: %S" snapshot))
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (insert (propertize "zerostack board\n" 'face 'zerostack-heading-face))
+    (insert (propertize "g refresh, S search sessions, j jump, o open, A attention, RET open, c create, d describe, R restart idle, s stop, x trash\n" 'face 'zerostack-muted-face))
+    (when zerostack-board--machines
+      (insert (propertize "Local defaults  " 'face 'zerostack-muted-face)))
+    (zerostack-board--insert-config-controls snapshot)
+    (insert "\n")
+    (if (not zerostack-board--machines)
+        (zerostack-board--insert-tree snapshot)
+      (insert (propertize "TAB fold machine  ·  c on an SSH host selects a directory  ·  R restarts idle sessions on one machine\n"
+                          'face 'zerostack-muted-face))
+      (zerostack-board--insert-machine (make-zerostack-machine :snapshot snapshot))
+      (mapc #'zerostack-board--insert-machine zerostack-board--machines))))
+
+(defun zerostack-board--insert-machine (machine)
+  (let* ((zerostack--host (zerostack-machine-host machine))
+         (snapshot (zerostack-machine-snapshot machine))
+         (err (zerostack-machine-error machine))
+         (folded (member zerostack--host zerostack-board--collapsed))
+         (start (point)))
+    (insert "\n")
+    (zerostack-board--insert-row
+     (format "%s %s   %s" (if folded "▸" "▾") (or zerostack--host "Local")
+             (cond (err (if snapshot "unreachable · stale" "unreachable"))
+                   ((zerostack-machine-process machine) "refreshing…")
+                   (t (let* ((zerostack-board--snapshot snapshot)
+                             (sessions (zerostack-board--all-sessions)))
+                        (format "%s%d live · %d total" (if zerostack--host "● connected   " "")
+                                (length (zerostack-board--active-sessions sessions))
+                                (length sessions))))))
+     (if err 'zerostack-error-face 'zerostack-heading-face)
+     (list :type 'machine :host zerostack--host))
+    (when err
+      (insert "  ")
+      (insert-text-button "Retry" 'follow-link t 'action
+                          (lambda (_) (zerostack-board--refresh-machine machine)
+                            (zerostack-board--redraw)))
+      (insert "  " (propertize (truncate-string-to-width
+                                 (zerostack-board--one-line err) 100 nil nil "…")
+                                'help-echo err) "\n"))
+    (when (and snapshot (not folded)) (zerostack-board--insert-tree snapshot))
+    (put-text-property start (point) 'zerostack-machine zerostack--host)))
+
+(defun zerostack-board-toggle-machine ()
+  "Fold or expand the machine at point."
+  (interactive)
+  (when zerostack-board--machines
+    (let ((host (get-text-property (point) 'zerostack-machine)))
+      (setq zerostack-board--collapsed
+            (if (member host zerostack-board--collapsed)
+                (delete host zerostack-board--collapsed)
+              (cons host zerostack-board--collapsed)))
+      (zerostack-board--redraw)
+      (goto-char (point-min))
+      (while (and (not (eobp))
+                  (not (equal (zerostack-board--item-at-point) (list :type 'machine :host host))))
+        (forward-line 1)))))
+
+(defun zerostack-board--insert-tree (snapshot)
   (let* ((zerostack-board--snapshot snapshot)
          (zerostack-board--busy-parents
           (zerostack-board--busy-ancestors (zerostack-board--all-sessions)))
@@ -1135,14 +1339,8 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
          (projects (plist-get (cdr snapshot) :projects))
          (loose-workspaces (plist-get (cdr snapshot) :loose-workspaces))
          (missing (plist-get (cdr snapshot) :missing-directories))
-         (pinned-workspaces (zerostack-board--pinned-workspaces snapshot))
-         (all-workspaces (append loose-workspaces pinned-workspaces))
-         (inhibit-read-only t))
-    (erase-buffer)
-    (insert (propertize "zerostack board\n" 'face 'zerostack-heading-face))
-    (insert (propertize "g refresh, S search sessions, j jump, o open, A attention, RET open, c create, d describe, R restart idle, s stop, x trash\n" 'face 'zerostack-muted-face))
-    (zerostack-board--insert-config-controls snapshot)
-    (insert "\n")
+         (pinned-workspaces (unless zerostack--host (zerostack-board--pinned-workspaces snapshot)))
+         (all-workspaces (append loose-workspaces pinned-workspaces)))
     (when needs-attention
       (insert (propertize "needs attention\n" 'face 'zerostack-heading-face))
       (dolist (session needs-attention)
@@ -1179,14 +1377,15 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
                          groups))
            (count (length sessions)))
       (insert (format "  %s (%d sessions)  " path count))
-      (insert-text-button "Relink…" 'follow-link t
-                          'action (lambda (_) (zerostack-board--relink path count nil)))
-      (when descendants
-        (let ((tree-count (+ count (cl-loop for entry in descendants
-                                            sum (length (plist-get entry :sessions))))))
-          (insert "  ")
-          (insert-text-button "Relink directory tree…" 'follow-link t
-                              'action (lambda (_) (zerostack-board--relink path tree-count t)))))
+      (unless zerostack--host
+        (insert-text-button "Relink…" 'follow-link t
+                            'action (lambda (_) (zerostack-board--relink path count nil)))
+        (when descendants
+          (let ((tree-count (+ count (cl-loop for entry in descendants
+                                              sum (length (plist-get entry :sessions))))))
+            (insert "  ")
+            (insert-text-button "Relink directory tree…" 'follow-link t
+                                'action (lambda (_) (zerostack-board--relink path tree-count t))))))
       (insert "\n")
       (dolist (session sessions)
         (insert (format "    %s %s%s\n" (plist-get session :short-id)
@@ -1215,14 +1414,14 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
          (single-active (and (= (length active-worktrees) 1) (car active-worktrees)))
          (key (format "project:%s" (or (plist-get project :path) "")))
          (limit (zerostack-board--session-limit key))
-         (collapsed (and single-active
+         (collapsed (and (not zerostack--host) single-active
                          (not (zerostack-board--busy-worktree-p single-active))
                          (not (zerostack-board--session-limit-set-p key))))
          (page (unless collapsed
                  (zerostack-board--page worktrees #'zerostack-board--busy-worktree-p limit)))
          (face (and single-active
                     (zerostack-board--worktree-face single-active)))
-         (item (append (list :type 'project
+         (item (append (list :type 'project :host zerostack--host
                              :path (plist-get project :path)
                              :repo (plist-get project :repo)
                              :name (plist-get project :name))
@@ -1260,7 +1459,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
          (active (zerostack-board--active-sessions sessions))
          (single-active (and (= (length active) 1) (car active)))
          (key (format "worktree:%s" path))
-         (collapsed (and single-active
+         (collapsed (and (not zerostack--host) single-active
                          (not (cl-some #'zerostack-board--keep-visible-p sessions))
                          (not (zerostack-board--session-limit-set-p key))))
          (inline-load-more (and collapsed
@@ -1295,10 +1494,10 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
          (active (zerostack-board--active-sessions sessions))
          (single-active (and (= (length active) 1) (car active)))
          (key (format "workspace:%s" path))
-         (collapsed (and single-active
+         (collapsed (and (not zerostack--host) single-active
                          (not (cl-some #'zerostack-board--keep-visible-p sessions))
                          (not (zerostack-board--session-limit-set-p key))))
-         (item (append (list :type 'workspace
+         (item (append (list :type 'workspace :host zerostack--host
                              :path path)
                        (when single-active
                          (list :session-item (zerostack-board--session-item single-active path)))))
@@ -1337,7 +1536,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
 
 (defun zerostack-board--worktree-item (project worktree)
   "Return board item metadata for WORKTREE under PROJECT."
-  (list :type 'worktree
+  (list :type 'worktree :host zerostack--host
         :path (or (plist-get worktree :path) "")
         :project-path (plist-get project :path)
         :repo (plist-get project :repo)
@@ -1401,7 +1600,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
                   keymap ,zerostack-board-mode-map
                   follow-link t
                   zerostack-board-item ,item))
-    (zerostack-board--insert-dismiss-button session)
+    (zerostack-board--insert-dismiss-button item)
     (insert "\n")))
 
 (defun zerostack-board--insert-dismiss-button (session)
@@ -1417,13 +1616,21 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
   (let ((id (plist-get session :id)))
     (unless id
       (user-error "Session has no id"))
-    (with-temp-buffer
-      (let ((status (call-process zerostack-command nil t nil "--emacs-dismiss-attention" id)))
-        (unless (zerop status)
-          (user-error "zerostack --emacs-dismiss-attention exited with %s: %s"
-                      status
-                      (string-trim (buffer-string))))))
-    (zerostack-board-refresh)))
+    (if-let* ((host (plist-get session :host)))
+        (zerostack-board--remote-action host (list "--emacs-dismiss-attention" id))
+      (with-temp-buffer
+        (let ((status (call-process zerostack-command nil t nil "--emacs-dismiss-attention" id)))
+          (unless (zerop status)
+            (user-error "zerostack --emacs-dismiss-attention exited with %s: %s"
+                        status
+                        (string-trim (buffer-string))))))
+      (zerostack-board-refresh))))
+
+(defun zerostack-board--remote-action (host args)
+  (zerostack--remote-request
+   host args (lambda (_output err)
+               (when err (message "Zerostack: %s" err))
+               (zerostack-board-refresh))))
 
 (defun zerostack-board--insert-session-list (key sessions worktree-path &optional suppress-load-more subdued-session-id)
   "Insert paginated SESSIONS for KEY under WORKTREE-PATH."
@@ -1441,12 +1648,12 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
 (defun zerostack-board--session-limit-set-p (key)
   "Return non-nil when KEY has an explicit board session limit."
   (and zerostack-board--session-limits
-       (gethash key zerostack-board--session-limits)))
+       (gethash (if zerostack--host (cons zerostack--host key) key) zerostack-board--session-limits)))
 
 (defun zerostack-board--session-limit (key)
   "Return currently visible session count for board list KEY."
   (or (and zerostack-board--session-limits
-           (gethash key zerostack-board--session-limits))
+           (gethash (if zerostack--host (cons zerostack--host key) key) zerostack-board--session-limits))
       5))
 
 (defun zerostack-board--set-session-limit (key limit)
@@ -1461,7 +1668,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
     (zerostack-board--insert-row
      (format "    + show 5 more (%d remaining)" remaining)
      'zerostack-link-face
-     (list :type 'load-more
+     (list :type 'load-more :host zerostack--host
            :key key
            :total total
            :shown shown))))
@@ -1470,7 +1677,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
   "Insert an inline load-more button for session list KEY."
   (let* ((remaining (- total shown))
          (start (point))
-         (item (list :type 'load-more
+         (item (list :type 'load-more :host zerostack--host
                      :key key
                      :total total
                      :shown shown)))
@@ -1486,7 +1693,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
 
 (defun zerostack-board--session-item (session worktree-path)
   "Return board item metadata for SESSION under WORKTREE-PATH."
-  (list :type 'session
+  (list :type 'session :host zerostack--host
         :id (plist-get session :id)
         :title (zerostack-board--one-line (plist-get session :title))
         :cwd (plist-get session :cwd)
@@ -1558,7 +1765,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
            (format "%s+ show 5 more subagents (%d remaining)" child-indent remaining)
          (format "%s+ show %d subagent%s" child-indent remaining (if (= remaining 1) "" "s")))
        'zerostack-link-face
-       (list :type 'load-more :key key :total (cdr page) :shown limit)))))
+       (list :type 'load-more :host zerostack--host :key key :total (cdr page) :shown limit)))))
 
 (defun zerostack-board--session-face (session &optional buffer)
   "Return board face for SESSION, considering live BUFFER state."
@@ -1606,7 +1813,9 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
   (let ((age (zerostack-board--relative-time (or (plist-get session :updated-at) "")))
         (usage (zerostack-board--session-usage session buffer))
         (subagents (unless (plist-get session :subagents-enabled) "subagents off")))
-    (format "  %s%s%s"
+    (format "  %s%s%s%s"
+            (if zerostack--host (format "%s  " (or (plist-get session :activity)
+                                                    (if (plist-get session :alive) "live" "saved"))) "")
             age
             (if usage (format "  %s" usage) "")
             (if subagents (format "  %s" subagents) ""))))
@@ -1739,7 +1948,8 @@ Return non-nil when DIRECTORY was newly added."
 (defun zerostack-board--candidate-label (item line)
   "Return completion label for board ITEM rendered on LINE."
   (let ((type (plist-get item :type)))
-    (format "%s: %s"
+    (format "%s%s: %s"
+            (if-let* ((host (plist-get item :host))) (format "[%s] " host) "")
             (pcase type
               ('project "project")
               ('worktree "worktree")
@@ -1802,59 +2012,31 @@ Return non-nil when DIRECTORY was newly added."
 (defun zerostack-board-open-at-point (&optional event)
   "Open the board item at point or mouse EVENT."
   (interactive (list last-nonmenu-event))
-  (let ((item (zerostack-board--item-at-point event)))
-    (pcase (plist-get item :type)
-      ('project
-       (if-let ((workspace (plist-get item :workspace-item)))
-           (zerostack-board-open-at-point-for-item workspace)
-         (dired (plist-get item :path))))
-      ('worktree
-       (if-let ((session (plist-get item :session-item)))
-           (zerostack-board--open-session session)
-         (dired (plist-get item :path))))
-      ('workspace
-       (if-let ((session (plist-get item :session-item)))
-           (zerostack-board--open-session session)
-         (dired (plist-get item :path))))
-      ('session
-       (zerostack-board--open-session item))
-
-      ('load-more
-       (zerostack-board--load-more item))
-      (_
-       (message "No zerostack board item at point")))))
+  (zerostack-board-open-at-point-for-item (zerostack-board--item-at-point event)))
 
 (defun zerostack-board-open-at-point-for-item (item)
-  "Open board ITEM."
+  "Open board ITEM, using its host even for a collapsed child."
   (pcase (plist-get item :type)
-    ('worktree
-     (if-let ((session (plist-get item :session-item)))
-         (zerostack-board--open-session session)
-       (dired (plist-get item :path))))
-    ('workspace
-     (if-let ((session (plist-get item :session-item)))
-         (zerostack-board--open-session session)
-       (dired (plist-get item :path))))
-    ('session
-     (zerostack-board--open-session item))
-    (_
-     (dired (plist-get item :path)))))
+    ('machine (zerostack-board-toggle-machine))
+    ((or 'project 'worktree 'workspace)
+     (if-let* ((child (or (plist-get item :workspace-item) (plist-get item :session-item))))
+         (zerostack-board-open-at-point-for-item child)
+       (dired (zerostack--host-path (plist-get item :host) (plist-get item :path)))))
+    ('session (zerostack-board--open-session item))
+    ('load-more (zerostack-board--load-more item))
+    (_ (message "No zerostack board item at point"))))
 
 (defun zerostack-board--open-session (item)
   "Open SESSION board ITEM."
-  (if-let ((socket (plist-get item :socket)))
-      (zerostack-connect socket
-                         (plist-get item :title)
-                         (plist-get item :cwd)
-                         (plist-get item :worktree-path)
-                         (plist-get item :id))
-    (let ((default-directory (file-name-as-directory
-                              (or (plist-get item :cwd) default-directory))))
-      (zerostack (list "--session" (plist-get item :id))
-                 (plist-get item :title)
-                 (plist-get item :cwd)
-                 (plist-get item :worktree-path)
-                 (plist-get item :id)))))
+  (let* ((host (plist-get item :host))
+         (cwd (plist-get item :cwd))
+         (id (plist-get item :id))
+         (default-directory (if (or host cwd)
+                                (file-name-as-directory (zerostack--host-path host cwd))
+                              default-directory)))
+    (if-let* ((socket (plist-get item :socket)))
+        (zerostack-connect socket (plist-get item :title) cwd (plist-get item :worktree-path) id)
+      (zerostack (list "--session" id) (plist-get item :title) cwd (plist-get item :worktree-path) id))))
 
 (defun zerostack-board--load-more (item)
   "Show five more sessions for load-more ITEM."
@@ -1863,7 +2045,9 @@ Return non-nil when DIRECTORY was newly added."
         (total (or (plist-get item :total) 0))
         (line (line-number-at-pos))
         (column (current-column)))
-    (zerostack-board--set-session-limit key (min total (max 5 (+ shown 5))))
+    (zerostack-board--set-session-limit
+     (if-let* ((host (plist-get item :host))) (cons host key) key)
+     (min total (max 5 (+ shown 5))))
     (when zerostack-board--snapshot
       (zerostack-board--render zerostack-board--snapshot)
       (zerostack--goto-line-column line column))))
@@ -1873,7 +2057,15 @@ Return non-nil when DIRECTORY was newly added."
   (interactive (list last-nonmenu-event))
   (let ((item (zerostack-board--item-at-point event)))
     (pcase (plist-get item :type)
+      ('machine
+       (let* ((host (plist-get item :host))
+              (base (if host (concat (zerostack--prefix host) "~/") default-directory))
+              (path (read-directory-name "Start session in: " base nil t)))
+         (zerostack-board--create-session
+          (list :host host :path (zerostack--native-path host path)))))
       ('project
+       (when (plist-get item :host)
+         (user-error "Select a remote worktree or machine to create a session"))
        (zerostack-board--create-worktree item))
       ('worktree
        (zerostack-board--create-session item))
@@ -1888,6 +2080,7 @@ Return non-nil when DIRECTORY was newly added."
   (let ((item (zerostack-board--item-at-point event)))
     (pcase (plist-get item :type)
       ('worktree
+       (when (plist-get item :host) (user-error "Remote branch editing is not supported"))
        (zerostack-board--set-worktree-description item))
       (_
        (message "Press d on a worktree to set its branch description")))))
@@ -1925,6 +2118,7 @@ Return non-nil when DIRECTORY was newly added."
   "Move the worktree or session at point to trash after confirmation."
   (interactive (list last-nonmenu-event))
   (let ((item (zerostack-board--item-at-point event)))
+    (when (plist-get item :host) (user-error "Remote deletion is not supported"))
     (pcase (plist-get item :type)
       ('worktree
        (let ((path (plist-get item :path)))
@@ -1947,18 +2141,25 @@ Return non-nil when DIRECTORY was newly added."
       (user-error "Session is not alive: %s" title))
     (unless (integerp pid)
       (user-error "Live session has no process id: %s" title))
-    (when (yes-or-no-p (format "Stop zerostack process %s for %s? " pid title))
-      (signal-process pid 'term)
-      (when-let ((chat-buffer (zerostack--find-chat-buffer (plist-get session :id)
-                                                            (plist-get session :socket))))
-        (kill-buffer chat-buffer))
-      (message "Stopped zerostack process %s" pid)
-      (run-at-time 0.2 nil
-                   (lambda (buffer)
-                     (when (buffer-live-p buffer)
-                       (with-current-buffer buffer
-                         (zerostack-board-refresh))))
-                   (current-buffer)))))
+    (if-let* ((host (plist-get session :host)))
+        (when (yes-or-no-p (format "Stop %s on %s? " title host))
+          (zerostack-board--remote-action
+           host (list "emacs-control" (plist-get session :id) (number-to-string pid))))
+      (zerostack-board--stop-local-session session pid title))))
+
+(defun zerostack-board--stop-local-session (session pid title)
+  (when (yes-or-no-p (format "Stop zerostack process %s for %s? " pid title))
+    (signal-process pid 'term)
+    (when-let ((chat-buffer (zerostack--find-chat-buffer (plist-get session :id)
+                                                         (plist-get session :socket))))
+      (kill-buffer chat-buffer))
+    (message "Stopped zerostack process %s" pid)
+    (run-at-time 0.2 nil
+                 (lambda (buffer)
+                   (when (buffer-live-p buffer)
+                     (with-current-buffer buffer
+                       (zerostack-board-refresh))))
+                 (current-buffer))))
 
 (defun zerostack-board--create-worktree (project)
   "Create a git worktree under PROJECT using Emacs-side Git commands."
@@ -2054,6 +2255,7 @@ Return non-nil when DIRECTORY was newly added."
 (defun zerostack-rerun-hydrate ()
   "Rerun the local workspace hydrate hook for the current worktree."
   (interactive)
+  (when zerostack--host (user-error "Remote hydration is not supported"))
   (let* ((path (file-truename
                 (or zerostack--worktree-dir zerostack--cwd default-directory)))
          (common-dir (zerostack-board--git-common-dir path))
@@ -2070,8 +2272,9 @@ Return non-nil when DIRECTORY was newly added."
 
 (defun zerostack-board--create-session (worktree)
   "Start a new zerostack session in WORKTREE."
-  (let ((path (plist-get worktree :path)))
-    (unless (and path (file-directory-p path))
+  (let* ((host (plist-get worktree :host))
+         (path (zerostack--host-path host (plist-get worktree :path))))
+    (unless (and path (or host (file-directory-p path)))
       (user-error "Worktree does not exist: %s" path))
     (let ((default-directory (file-name-as-directory path)))
       (zerostack nil))))
@@ -2158,9 +2361,49 @@ Return non-nil when DIRECTORY was newly added."
       (setq target (expand-file-name (format "%s-%s-%d" base stamp n) trash-dir)))
     target))
 
+(defun zerostack--remote-start (args)
+  "Launch or replace a daemon and attach only after the remote readiness check."
+  (let (request)
+    (setq request
+          (zerostack--remote-request
+           zerostack--host args
+           (lambda (output err)
+             (when (eq request zerostack--server-process)
+               (setq zerostack--server-process nil)
+               (condition-case problem
+                   (progn
+                     (when err (error "%s" err))
+                     (let* ((meta (json-parse-string output :object-type 'plist))
+                            (id (plist-get meta :session))
+                            (socket (plist-get meta :socket)))
+                       (unless (and id socket (or (not zerostack--session)
+                                                  (string-prefix-p zerostack--session id)))
+                         (error "Unexpected session metadata from %s" zerostack--host))
+                       (setq zerostack--session id
+                             zerostack--pid (plist-get meta :pid)
+                             zerostack--remote-log (plist-get meta :log))
+                       (unless zerostack--detached-restart
+                         (zerostack--delete-current-processes)
+                         (zerostack--reset-execution)
+                         (zerostack--connect-buffer socket))))
+                 (error (zerostack--append-local-line (error-message-string problem) 'zs-error)
+                        (message "Remote launch failed: %s" (error-message-string problem))))
+               (zerostack-board--refresh-if-visible)
+               (when zerostack--detached-restart (kill-buffer (current-buffer)))))
+           (directory-file-name zerostack--cwd)))
+    (setq zerostack--server-process request)))
+
 (defun zerostack--start-server (args)
   "Start a zerostack server with ARGS in the current buffer."
   (setq zerostack--server-args args)
+  (if zerostack--host
+      (zerostack--remote-start
+       (if (and zerostack--session (equal args (list "--session" zerostack--session)))
+           (list "emacs-open" zerostack--session)
+         (cons "--emacs-launch" args)))
+    (zerostack--start-local-server args)))
+
+(defun zerostack--start-local-server (args)
   (let* ((client-buffer (current-buffer))
          (stderr-buffer (generate-new-buffer " *zerostack stderr*"))
          (command (append (list zerostack-command "--emacs-launch") args))
@@ -2266,29 +2509,50 @@ Return non-nil when DIRECTORY was newly added."
           (string-join visible-lines "\n"))))))
 
 (defun zerostack-open-server-log ()
-  "Show the stderr log for this buffer's locally owned zerostack server."
+  "Show the log of the daemon launched from this buffer."
   (interactive)
-  (if-let* ((process zerostack--server-process)
-            (log-file (process-get process 'zerostack-log-file)))
+  (if-let* ((log-file (if zerostack--host
+                          (and zerostack--remote-log
+                               (zerostack--host-path zerostack--host zerostack--remote-log))
+                        (and zerostack--server-process
+                             (process-get zerostack--server-process 'zerostack-log-file)))))
       (find-file-other-window log-file)
     (if-let* ((process zerostack--server-process)
-            (buffer (process-get process 'zerostack-stderr-buffer))
-            ((buffer-live-p buffer)))
-      (pop-to-buffer buffer)
-      (user-error "No local zerostack server log for this session"))))
+              (buffer (process-get process 'zerostack-stderr-buffer))
+              ((buffer-live-p buffer)))
+        (pop-to-buffer buffer)
+      (user-error "No zerostack server log for this session"))))
+
+(defun zerostack--connect-remote ()
+  "Use a raw pipe for the existing session protocol, never a TRAMP shell."
+  (let ((default-directory (expand-file-name "~" "/"))
+        (err (generate-new-buffer " *zerostack SSH*")))
+    (make-process
+     :name (concat "zerostack-" zerostack--host) :buffer (current-buffer)
+     :command (zerostack--remote-command zerostack--host (list "emacs-proxy" zerostack--session))
+     :connection-type 'pipe :coding 'utf-8-unix :noquery t :stderr err
+     :filter #'zerostack--process-filter
+     :sentinel (lambda (proc event)
+                 (when (memq (process-status proc) '(exit signal failed))
+                   (unwind-protect
+                       (zerostack--process-sentinel
+                        proc (concat event (with-current-buffer err (buffer-string))))
+                     (kill-buffer err)))))))
 
 (defun zerostack--connect-buffer (socket)
   "Connect the current zerostack buffer to SOCKET."
   (setq zerostack--socket (zerostack--normalize-socket socket))
-  (let ((proc (make-network-process
-               :name "zerostack"
-               :buffer (current-buffer)
-               :family 'local
-               :service zerostack--socket
-               :coding 'utf-8-unix
-               :filter #'zerostack--process-filter
-               :sentinel #'zerostack--process-sentinel
-               :noquery t)))
+  (setq zerostack--line-buffer "")
+  (let ((proc (if zerostack--host (zerostack--connect-remote)
+                (make-network-process
+                 :name "zerostack"
+                 :buffer (current-buffer)
+                 :family 'local
+                 :service zerostack--socket
+                 :coding 'utf-8-unix
+                 :filter #'zerostack--process-filter
+                 :sentinel #'zerostack--process-sentinel
+                 :noquery t))))
     (setq zerostack--process proc)
     (when zerostack--server-process
       (process-put zerostack--server-process 'zerostack-buffer (current-buffer)))
@@ -2313,7 +2577,8 @@ Return non-nil when DIRECTORY was newly added."
   "Handle protocol CHUNK from PROCESS."
   (when (buffer-live-p (process-buffer process))
     (with-current-buffer (process-buffer process)
-      (zerostack--consume-chunk chunk))))
+      (when (eq process zerostack--process)
+        (zerostack--consume-chunk chunk)))))
 
 (defun zerostack--consume-chunk (chunk)
   "Consume one raw protocol CHUNK in the current buffer."
@@ -3154,7 +3419,9 @@ LIMIT defaults to 50."
   (interactive (list (read-file-name "Attach file: " nil nil t)))
   (zerostack--send-command 'file-add
                            :request (zerostack--next-request)
-                           :path (expand-file-name path)))
+                           :path (if zerostack--host
+                                     (zerostack--native-path zerostack--host (expand-file-name path))
+                                   (expand-file-name path))))
 
 (defun zerostack-yank ()
   "Yank text, or attach image/media clipboard contents."
@@ -3200,7 +3467,9 @@ LIMIT defaults to 50."
 When QUIET is non-nil, return nil instead of raising an error when no image
 clipboard content is available."
   (interactive)
-  (let ((path (zerostack--clipboard-image-file)))
+  (when (and zerostack--host (not quiet))
+    (user-error "Attach an image on %s instead" zerostack--host))
+  (let ((path (unless zerostack--host (zerostack--clipboard-image-file))))
     (unless path
       (unless quiet
         (zerostack--set-notice "clipboard: no image found")
@@ -3215,7 +3484,7 @@ clipboard content is available."
   "Try Emacs' native `yank-media' clipboard path.
 
 Return non-nil when a registered media handler attached something."
-  (when (fboundp 'yank-media)
+  (when (and (not zerostack--host) (fboundp 'yank-media))
     (let ((before zerostack--request-counter))
       (condition-case nil
           (progn
@@ -3636,14 +3905,13 @@ _F_ fork
         (zerostack--insert-input
          (format "Use the %s skill at %s. "
                  (plist-get skill :name)
-                 (plist-get skill :path)))
+                 (file-local-name (plist-get skill :path))))
         (zerostack--set-notice (format "selected skill: %s" (plist-get skill :name)))))))
 
 (defun zerostack--update-session-metadata-from-board ()
   "Refresh chat metadata from a board snapshot when status has not arrived yet."
-  (when (or zerostack--session zerostack--socket)
-    (when-let ((match (ignore-errors
-                        (zerostack--find-session-in-board (zerostack-board--fetch)))))
+  (when (and (not zerostack--host) (or zerostack--session zerostack--socket))
+    (when-let* ((match (ignore-errors (zerostack--find-session-in-board (zerostack-board--fetch)))))
       (let ((session (plist-get match :session))
             (worktree (plist-get match :worktree)))
         (zerostack--set-session-metadata (plist-get session :title)
@@ -3768,10 +4036,12 @@ _F_ fork
         zerostack--status nil)
   (zerostack--clear-pending-permissions))
 
+(defvar zerostack--restarting-idle nil)
+
 (defun zerostack-restart-daemon ()
   "Restart this buffer's zerostack daemon without closing the buffer."
   (interactive)
-  (when zerostack--startup-timer
+  (when (zerostack--startup-active-p)
     (user-error "Wait for daemon startup before restarting"))
   (let ((args (if zerostack--session
                   (list "--session" zerostack--session)
@@ -3782,24 +4052,35 @@ _F_ fork
     (when (and (zerostack--execution-active-p)
                (not (yes-or-no-p "Restart will interrupt the current turn. Restart anyway? ")))
       (user-error "Restart cancelled"))
-    (when pid
-      (unless (and (integerp pid) (> pid 1)
-                   zerostack--socket
-                   (equal (string-trim
-                           (let ((pid-file (expand-file-name
-                                            "pid" (file-name-directory zerostack--socket))))
-                             (with-temp-buffer
-                               (insert-file-contents pid-file)
-                               (buffer-string))))
-                          (number-to-string pid)))
-        (user-error "Cannot verify attached zerostack daemon identity"))
-      (unless (zerop (signal-process pid 'term))
-        (user-error "Could not stop attached zerostack daemon %s" pid)))
-    (zerostack--delete-current-processes)
-    (zerostack--reset-execution)
-    (setq zerostack--line-buffer "")
-    (zerostack--append-local-line "restarting zerostack --emacs" 'zs-muted)
-    (zerostack--restart-after-exit args pid (+ (float-time) 5))))
+    (if zerostack--host
+        (progn
+          (unless (and zerostack--session (integerp pid) (> pid 1))
+            (user-error "Reconnect to the remote daemon before restarting"))
+          (zerostack--remote-start
+           (append (list "emacs-control" zerostack--session (number-to-string pid) "--restart")
+                   (when (or zerostack--restarting-idle (not (zerostack--execution-active-p)))
+                     '("--idle-only")))))
+      (zerostack--restart-local args pid))))
+
+(defun zerostack--restart-local (args pid)
+  (when pid
+    (unless (and (integerp pid) (> pid 1)
+                 zerostack--socket
+                 (equal (string-trim
+                         (let ((pid-file (expand-file-name
+                                          "pid" (file-name-directory zerostack--socket))))
+                           (with-temp-buffer
+                             (insert-file-contents pid-file)
+                             (buffer-string))))
+                        (number-to-string pid)))
+      (user-error "Cannot verify attached zerostack daemon identity"))
+    (unless (zerop (signal-process pid 'term))
+      (user-error "Could not stop attached zerostack daemon %s" pid)))
+  (zerostack--delete-current-processes)
+  (zerostack--reset-execution)
+  (setq zerostack--line-buffer "")
+  (zerostack--append-local-line "restarting zerostack --emacs" 'zs-muted)
+  (zerostack--restart-after-exit args pid (+ (float-time) 5)))
 
 (defun zerostack--restart-after-exit (args pid deadline)
   "Start with ARGS after PID exits, waiting no longer than DEADLINE."
@@ -3827,15 +4108,16 @@ _F_ fork
 
 (defun zerostack--restart-detached-session (session)
   "Restart detached SESSION using a temporary, undisplayed controller buffer."
-  (let ((buffer (generate-new-buffer " *zerostack detached restart*")))
+  (let* ((default-directory (file-name-as-directory
+                             (zerostack--host-path zerostack--host (plist-get session :cwd))))
+         (buffer (generate-new-buffer " *zerostack detached restart*")))
     (condition-case err
         (with-current-buffer buffer
           (zerostack-mode)
           (setq-local zerostack--detached-restart t)
           (setq zerostack--session (plist-get session :id)
                 zerostack--socket (plist-get session :socket)
-                zerostack--pid (plist-get session :pid)
-                default-directory (file-name-as-directory (plist-get session :cwd)))
+                zerostack--pid (plist-get session :pid))
           (zerostack-restart-daemon))
       (error
        (kill-buffer buffer)
@@ -3843,9 +4125,17 @@ _F_ fork
 
 ;;;###autoload
 (defun zerostack-restart-idle-sessions ()
-  "Restart all live idle sessions, including detached and legacy daemons."
+  "Restart idle sessions on the machine at point, including detached daemons."
   (interactive)
-  (let* ((zerostack-board--snapshot (zerostack-board--fetch))
+  (let* ((zerostack--host (or zerostack--host (get-text-property (point) 'zerostack-machine)))
+         (machine (zerostack-board--machine zerostack--host))
+         (zerostack--restarting-idle t)
+         (zerostack-board--snapshot
+          (if zerostack--host
+              (or (and machine (not (zerostack-machine-error machine))
+                       (zerostack-machine-snapshot machine))
+                  (user-error "Refresh the board before restarting sessions on %s" zerostack--host))
+            (zerostack-board--fetch)))
          (seen (make-hash-table :test 'equal))
          (restarted 0) (skipped 0) (failed 0))
     (dolist (session (zerostack-board--all-sessions))
@@ -3853,10 +4143,10 @@ _F_ fork
              (buffer (zerostack--find-chat-buffer id (plist-get session :socket))))
         (when (and (plist-get session :alive) (not (gethash id seen)))
           (puthash id t seen)
-          (if (or (and (plist-get session :activity)
+          (if (or (and (or zerostack--host (plist-get session :activity))
                        (not (equal (plist-get session :activity) "idle")))
                   (and buffer (with-current-buffer buffer
-                                (or zerostack--startup-timer (zerostack--execution-active-p)))))
+                                (or zerostack--startup-timer (and zerostack--host (zerostack--startup-active-p)) (zerostack--execution-active-p)))))
               (cl-incf skipped)
             (condition-case err
                 (progn
@@ -3894,6 +4184,10 @@ _F_ fork
 
 (defun zerostack--handle-ready (plist)
   "Handle ready PLIST."
+  (when (and zerostack--host zerostack--session
+             (not (equal zerostack--session (plist-get plist :session))))
+    (zerostack-disconnect)
+    (error "Unexpected session identity from %s" zerostack--host))
   (setq zerostack--protocol (plist-get plist :protocol)
         zerostack--session (plist-get plist :session)
         zerostack--pid (plist-get plist :pid)
@@ -3903,7 +4197,7 @@ _F_ fork
   (let ((files zerostack--fork-files))
     (setq zerostack--fork-files nil)
     (dolist (file files)
-      (zerostack-add-file file))))
+      (zerostack-add-file (zerostack--host-path zerostack--host file)))))
 
 (defun zerostack--handle-ok (plist)
   "Handle ok PLIST."
@@ -4057,6 +4351,8 @@ _F_ fork
                  (artifact (plist-get line :artifact))
                  ((eq (plist-get artifact :kind) 'activity-log))
                  (path (plist-get artifact :path))
+                 ;; Never block the protocol filter on a TRAMP round-trip.
+                 ((not zerostack--host))
                  (buffer (get-buffer (zerostack--activity-buffer-name path))))
        (with-current-buffer buffer
          (when (equal path zerostack--activity-path)
@@ -4644,8 +4940,8 @@ _F_ fork
         (let ((start (point))
                (text (or (plist-get span :text) ""))
                (face (zerostack--face (or (plist-get span :face) 'zs-normal)))
-               (url (plist-get span :url))
-               (image (plist-get span :image)))
+               (image (plist-get span :image))
+               (url (or (plist-get span :url) (and zerostack--host image))))
           (insert text)
           (add-text-properties
            start (point)
@@ -4691,7 +4987,7 @@ _F_ fork
       (expand-file-name path base))))
 (defun zerostack--markdown-image-display (path)
   "Return an inline image descriptor for Markdown image PATH, or nil."
-  (when (and (stringp path) (not (string-empty-p path)))
+  (when (and (not zerostack--host) (stringp path) (not (string-empty-p path)))
     (let* ((base (or zerostack--worktree-dir zerostack--cwd default-directory))
            (resolved (zerostack--markdown-image-path path base))
            (type (and resolved (image-type-from-file-name resolved))))
@@ -4709,33 +5005,56 @@ _F_ fork
   (zerostack--setup-transcript-display))
 
 (defun zerostack-open-archive (path)
-  "Render compaction archive PATH without starting or connecting to an agent."
-  (let ((cols (or zerostack--cols zerostack-default-cols))
-        (cwd (or zerostack--cwd default-directory))
-        (lines nil))
-    (setq lines
-          (with-temp-buffer
-            (let ((status (call-process zerostack-command nil t nil
-					"--emacs-archive" path
-					"--emacs-archive-cols" (number-to-string cols))))
-              (unless (eq status 0)
-		(user-error "Cannot open compaction archive: %s"
-                            (string-trim (buffer-string))))
-              (goto-char (point-min))
-              (read (current-buffer)))))
-    (let ((buffer (get-buffer-create
-                   (format "*zerostack archive: %s*" (file-name-nondirectory path)))))
-      (with-current-buffer buffer
-	(zerostack-archive-mode)
-	(setq-local zerostack--cols cols)
-	(setq-local zerostack--cwd cwd)
-	(setq-local default-directory cwd)
-	(let ((inhibit-read-only t))
-          (erase-buffer)
-          (dolist (line lines)
-            (zerostack--insert-wire-line line))
-          (goto-char (point-min))))
-      (pop-to-buffer buffer))))
+  "Render the archive where it was created, using that host's archive checks."
+  (let* ((cols (or zerostack--cols zerostack-default-cols))
+         (cwd (or zerostack--cwd default-directory))
+         (host zerostack--host)
+         (args (list "--emacs-archive" path "--emacs-archive-cols" (number-to-string cols)))
+         (show (lambda (lines)
+                 (let ((buffer (get-buffer-create
+                                (format "*zerostack archive: %s%s*"
+                                        (if host (format "[%s] " host) "")
+                                        (file-name-nondirectory path)))))
+                   (with-current-buffer buffer
+                     (zerostack-archive-mode)
+                     (setq-local zerostack--host host)
+                     (setq-local zerostack--cols cols)
+                     (setq-local zerostack--cwd cwd)
+                     (setq-local default-directory (zerostack--host-path host cwd))
+                     (let ((inhibit-read-only t))
+                       (erase-buffer)
+                       (dolist (line lines) (zerostack--insert-wire-line line))
+                       (goto-char (point-min))))
+                   (pop-to-buffer buffer)))))
+    (if host
+        (zerostack--remote-request
+         host args (lambda (output err)
+                     (if err (message "Cannot open compaction archive: %s" err)
+                       (funcall show (car (read-from-string output))))))
+      (funcall show
+               (with-temp-buffer
+                 (unless (eq 0 (apply #'call-process zerostack-command nil t nil args))
+                   (user-error "Cannot open compaction archive: %s" (string-trim (buffer-string))))
+                 (goto-char (point-min))
+                 (read (current-buffer)))))))
+
+(defun zerostack--open-remote-link (url)
+  "Open a file link on the session host.  Never follow a different authority."
+  (let* ((location (string-match "\\(?:#L\\|:\\)\\([0-9]+\\)\\(?:[-:]L?[0-9]+\\)?\\'" url))
+         (line (and location (string-to-number (match-string 1 url))))
+         (target (if location (substring url 0 location) url))
+         (path (if (string-prefix-p "file:" target t)
+                   (or (zerostack--markdown-image-path target "/")
+                       (user-error "Not a file on this SSH host"))
+                 (decode-coding-string (url-unhex-string target) 'utf-8)))
+         (base (or zerostack--cwd (file-local-name default-directory))))
+    (when (or (file-remote-p path) (string-prefix-p "//" path)
+              (string-match-p "\0" path))
+      (user-error "Invalid file link for %s" zerostack--host))
+    (find-file (if (string-prefix-p "~/" path)
+                   (concat (zerostack--prefix zerostack--host) path)
+                 (zerostack--host-path zerostack--host (expand-file-name path base))))
+    (when line (goto-char (point-min)) (forward-line (1- line)))))
 
 (defun zerostack-open-url-at-point (&optional event)
   "Open the Markdown URL at point or mouse EVENT."
@@ -4746,23 +5065,29 @@ _F_ fork
       (if (string-prefix-p "zerostack-archive:" url)
           (zerostack-open-archive (substring url (length "zerostack-archive:")))
         (if (string-prefix-p "zerostack-session:" url)
-          (let* ((payload (substring url (length "zerostack-session:")))
-                 (parts (split-string payload "?workspace="))
-                 (id (car parts))
-                 (query-parts (and (cadr parts)
-                                   (split-string (cadr parts) "&socket=")))
-                 (workspace (and query-parts
-                                 (url-unhex-string (car query-parts))))
-                 (socket (and (cadr query-parts)
-                              (url-unhex-string (cadr query-parts)))))
-            (zerostack-board--open-session
-             (list :type 'session
-                   :id id
-                   :title (format "subagent %s" (substring id 0 (min 8 (length id))))
-                   :cwd workspace
-                   :worktree-path workspace
-                    :socket (and socket (file-exists-p socket) socket))))
-        (browse-url url)))
+            (let* ((payload (substring url (length "zerostack-session:")))
+                   (parts (split-string payload "?workspace="))
+                   (id (car parts))
+                   (query-parts (and (cadr parts)
+                                     (split-string (cadr parts) "&socket=")))
+                   (workspace (and query-parts
+                                   (url-unhex-string (car query-parts))))
+                   (socket (and (cadr query-parts)
+                                (url-unhex-string (cadr query-parts)))))
+              (zerostack-board--open-session
+               (list :type 'session :host zerostack--host
+                     :id id
+                     :title (format "subagent %s" (substring id 0 (min 8 (length id))))
+                     :cwd workspace
+                     :worktree-path workspace
+                     :socket (and (not zerostack--host) socket (file-exists-p socket) socket))))
+          (if (and zerostack--host
+                   (or (string-prefix-p "file:" url t)
+                       (not (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]*:" url))
+                       (string-match-p "\\`[^:/]+:[0-9]+\\'" url)))
+              (zerostack--open-remote-link url)
+            (let ((default-directory (if zerostack--host (expand-file-name "~" "/") default-directory)))
+              (browse-url url)))))
     (zerostack--append-local-line "no URL at point" 'zs-error)))
 
 (defun zerostack--make-artifact-region (start end artifact)
@@ -4869,7 +5194,7 @@ _F_ fork
   "Return an inline SVG image descriptor for LaTeX ITEM, or nil."
   (when-let* ((artifact (plist-get item :svg-artifact))
               (path (plist-get artifact :path)))
-    (when (and (stringp path)
+    (when (and (not zerostack--host) (stringp path)
                (file-readable-p path)
                (image-type-available-p 'svg))
       (ignore-errors
@@ -4959,8 +5284,9 @@ A thinking artifact is plain reasoning text, so it opens as a file. Only
 activity logs hold the sexp records `zerostack--open-activity' parses."
   (if (eq (plist-get artifact :kind) 'activity-log)
       (zerostack--open-activity (plist-get artifact :path))
-    (find-file (plist-get artifact :path))
+    (find-file (zerostack--host-path zerostack--host (plist-get artifact :path)))
     (when (eq (plist-get artifact :kind) 'live-tool-output)
+      (when (file-remote-p default-directory) (setq-local auto-revert-remote-files t))
       (cond
        ((fboundp 'auto-revert-tail-mode)
         (auto-revert-tail-mode 1))
@@ -5042,12 +5368,18 @@ activity logs hold the sexp records `zerostack--open-activity' parses."
 (defun zerostack--open-activity (path)
   "Display the activity log at PATH without changing the chat window."
   (when (file-remote-p path)
-    (user-error "Activity logs must be local"))
-  (let ((buffer (get-buffer-create (zerostack--activity-buffer-name path))))
+    (user-error "Activity logs must use a native path"))
+  (let* ((host zerostack--host)
+         (cwd zerostack--cwd)
+         (file (zerostack--host-path host path))
+         (buffer (get-buffer-create (zerostack--activity-buffer-name file))))
     (with-current-buffer buffer
       (unless (derived-mode-p 'zerostack-activity-mode)
         (zerostack-activity-mode)
-        (setq zerostack--activity-path path))
+        (setq-local zerostack--host host)
+        (setq-local zerostack--cwd cwd)
+        (when cwd (setq-local default-directory (zerostack--host-path host cwd)))
+        (setq zerostack--activity-path file))
       (zerostack-activity-refresh))
     (pop-to-buffer buffer '((display-buffer-reuse-window display-buffer-pop-up-window)
                            (inhibit-same-window . t)))))
@@ -5393,8 +5725,8 @@ inserted into the transcript."
   "Return skill search roots for the current session/worktree."
   (let (dirs)
     (dolist (rel zerostack--home-skill-dirs)
-      (push (expand-file-name rel "~") dirs))
-    (when-let ((config (getenv "ZS_CONFIG_DIR")))
+      (push (expand-file-name rel (concat (zerostack--prefix zerostack--host) "~/")) dirs))
+    (when-let* ((config (and (not zerostack--host) (getenv "ZS_CONFIG_DIR"))))
       (push (expand-file-name "agent/skills" config) dirs))
     (dolist (start (zerostack--skill-start-dirs))
       (dolist (ancestor (zerostack--project-ancestors start))
@@ -5405,7 +5737,8 @@ inserted into the transcript."
 (defun zerostack--skill-start-dirs ()
   "Return candidate directories that may identify the current worktree."
   (let (dirs)
-    (dolist (dir (list zerostack--worktree-dir zerostack--cwd default-directory))
+    (dolist (dir (if zerostack--host (list default-directory)
+                   (list zerostack--worktree-dir zerostack--cwd default-directory)))
       (when (and (stringp dir) (not (string-empty-p dir)))
         (push (file-name-as-directory (expand-file-name dir)) dirs)))
     (delete-dups (nreverse dirs))))

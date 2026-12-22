@@ -939,6 +939,50 @@ Main entry points:
 | `M-x zerostack-list-sessions` | Run `zerostack --emacs-list` in a sessions buffer. |
 | `M-x zerostack-board` | Run `zerostack --emacs-board` and render a project/worktree/session tree. |
 
+### Remote sessions in Emacs
+
+[Configure SSH aliases](CONFIG.md#ssh-hosts-for-the-emacs-board), reload
+`emacs/zerostack.el` and run `M-x zerostack-board`. The board keeps a separate
+snapshot for each host. `g` refreshes all hosts asynchronously. If a host
+fails, its last snapshot stays visible with a stale marker and a **Retry**
+button. `TAB` folds or expands a machine. `j` and `o` include the host name
+in completion results for visible remote rows.
+
+- Press `c` on a machine to select a directory, even if it has no sessions.
+  Press `c` on a workspace or worktree to start there directly.
+- Press `RET` on a session to attach or resume it. `S` searches saved sessions
+  on the machine at point. `s` stops a live session after confirmation, or
+  dismisses an attention row. `R` restarts only idle sessions on that machine.
+  The chat menu's `restart` action replaces the current daemon. It asks for
+  confirmation before interrupting an active turn.
+- The board's default model controls apply locally. Remote worktree creation,
+  branch edits, relinking and deletion are unavailable. Use existing remote
+  directories and worktrees instead.
+
+The SSH helper verifies a SHA-256 keyed copy of your local executable under
+`~/.local/share/zerostack/remote/bin/<digest>/zerostack` on the target. It
+checks a new upload before publishing it. Starting, resuming or restarting a
+session uses this executable. Attaching to a live session does not upgrade it.
+Older copies stay in place because running workers can launch child processes
+from them. Do not remove a copy that a worker still uses.
+
+The chat uses an SSH pipe to the remote session socket. Closing the buffer
+closes the pipe, not the daemon. If SSH disconnects, refresh the board and
+open the session again. After a launch timeout, refresh before retrying: the
+daemon may have started. The host's systemd login policy determines whether
+the daemon survives the last logout.
+
+For a session in `/srv/app` on `workstation`, `default-directory` is
+`/ssh:workstation:/srv/app/`. Relative file links use that directory. Absolute
+paths, `file:` links, tool output and logs use the same TRAMP host. Web links
+open locally. Subagent sessions and compaction archives stay on the original
+machine. Press `g` in a remote activity log to read new entries. To avoid
+blocking the chat, Emacs does not fetch remote images or SVG previews inline.
+Attach files from the same TRAMP host. Zerostack does not upload local
+attachments or clipboard images to remote sessions.
+
+### Board and chat keys
+
 Key bindings in `zerostack-board-mode`:
 
 | Key | Action |

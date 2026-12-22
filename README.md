@@ -99,6 +99,18 @@ nix develop --file shell.nix --command cargo test
 nix develop --file shell.nix --command cargo install --path . --debug
 ```
 
+On x86-64 and ARM64 Linux, the development shell sets `CARGO_BUILD_TARGET`
+to the musl target for the host CPU. Cargo installs a static executable that
+can run on another Linux machine with the same CPU architecture, without
+Nix or the build machine's shared libraries. To verify the installation, run:
+
+```bash
+nix develop --file shell.nix --command bash scripts/test-static-install.sh
+```
+
+The shell keeps the native target on macOS. Outside the shell, Cargo uses
+its usual target. An explicit `--target` overrides the shell default.
+
 ### Cargo
 
 ```bash

@@ -387,7 +387,13 @@ pub async fn print_board() -> anyhow::Result<()> {
     let (provider, ..) = board_defaults(&cfg);
     crate::model_discovery::prepare_capabilities(&provider, None, &cfg).await;
     let snapshot = collect_board()?;
-    println!("{}", board_to_sexp(&snapshot));
+    let hosts = cfg
+        .board
+        .iter()
+        .flat_map(|board| board.hosts())
+        .map(sexp_quote)
+        .collect::<Vec<_>>();
+    println!("{}", board_to_sexp(&snapshot, &hosts));
     Ok(())
 }
 
@@ -1128,9 +1134,14 @@ fn socket_alive(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-fn board_to_sexp(snapshot: &BoardSnapshot) -> String {
+fn board_to_sexp(snapshot: &BoardSnapshot, hosts: &[String]) -> String {
+    let remotes = if hosts.is_empty() {
+        String::new()
+    } else {
+        format!(" :ssh-hosts ({})", hosts.join(" "))
+    };
     format!(
-        "(zerostack-board :version 1 :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}))",
+        "(zerostack-board :version 1{remotes} :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}))",
         sexp_quote(&snapshot.provider),
         sexp_quote(&snapshot.model),
         snapshot
@@ -1964,7 +1975,10 @@ mod tests {
             }],
         };
 
-        let sexp = board_to_sexp(&snapshot);
+        let remote = board_to_sexp(&snapshot, &[sexp_quote("build-1")]);
+        assert!(remote.contains(":ssh-hosts (\"build-1\")"));
+        let sexp = board_to_sexp(&snapshot, &[]);
+        assert!(!sexp.contains(":ssh-hosts"));
         assert!(sexp.starts_with("(zerostack-board :version 1 :provider \"openai-codex\""));
         assert!(sexp.contains(":model \"gpt-5.5\""));
         assert!(sexp.contains(":reasoning-effort \"high\" :reasoning-efforts (\"low\" \"high\")"));

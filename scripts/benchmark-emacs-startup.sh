@@ -10,7 +10,7 @@ if [[ -z "$bin" ]]; then
   if command -v zerostack >/dev/null 2>&1; then
     bin=$(command -v zerostack)
   else
-    bin="$root/target/debug/zerostack"
+    bin="$root/target/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}debug/zerostack"
   fi
 fi
 

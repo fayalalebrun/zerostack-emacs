@@ -43,6 +43,43 @@ location only (themes still use `ZS_DATA_DIR` / the default data
 dir). Set `ZS_CONFIG_DIR` when you want the config in a separate path from the
 data files.
 
+## SSH hosts for the Emacs board
+
+Remote support is off by default. To enable it, add this table to your **global**
+`config.toml`. Zerostack ignores the `board` table in project-local overrides.
+
+```toml
+[board]
+remote-enabled = true
+ssh-hosts = ["workstation", "gpu-server"]
+# Optional absolute path on the local machine, for example a static Linux build:
+# remote-binary = "/home/me/bin/zerostack-static"
+```
+
+Use trusted OpenSSH host aliases, not `user@host` or command strings. Start
+an alias with an ASCII letter or digit. The remaining characters can also
+include `.`, `_` and `-`. Set the user, port, keys and jump hosts in
+`~/.ssh/config`. Check access first with `ssh -o BatchMode=yes workstation true`.
+The board does not prompt for passwords or accept unknown host keys for you.
+
+When you open or refresh the board, Zerostack contacts **all** listed hosts.
+It copies the local Zerostack executable if the host does not have a verified
+copy. It does not install a system package or copy your provider credentials,
+config, repositories or sessions. Set up provider access on each host. The SSH
+login must use the same session data and runtime directories as the daemons
+that you want to attach to (`ZS_DATA_DIR`, `ZS_RUNTIME_DIR`, or XDG defaults).
+
+The remote Linux host needs `sh`, `mktemp`, `sha256sum` and permission to
+run executables in the home directory. To launch sessions, it also needs
+`systemd-run` and an active systemd user manager.
+
+On x86-64 and ARM64 Linux, the repository's Nix development shell builds a
+static musl executable by default. If both machines use the same CPU
+architecture, leave `remote-binary` unset. The remote host does not need Nix.
+If you use a different local build that needs unavailable shared libraries,
+set `remote-binary` to the absolute path of a compatible local executable of
+the same version. See [Remote sessions](COMMANDS.md#remote-sessions-in-emacs).
+
 ## Project-local config
 
 A project can override the global config with `.zerostack/config.toml` in the

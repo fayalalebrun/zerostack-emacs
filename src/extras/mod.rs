@@ -34,6 +34,9 @@ pub mod emacs_board;
 #[cfg(unix)]
 pub mod session_cli;
 
+#[cfg(unix)]
+pub mod remote;
+
 #[cfg(feature = "veles")]
 pub mod session_search;
 

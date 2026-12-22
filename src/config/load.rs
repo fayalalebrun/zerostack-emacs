@@ -201,7 +201,7 @@ fn warn_unknown_keys(source: &str, file: &serde_json::Value, cfg: &Config) {
 
 /// Merge `.zerostack/config.toml` over the global config when it exists.
 ///
-/// The local file is trusted exactly like the global one — it can set any key,
+/// Except for board SSH settings, the local file can set any key,
 /// including `yolo` or permission rules — so a note is printed whenever an
 /// override is applied.
 fn apply_local_override(cfg: &mut Config) {
@@ -250,7 +250,12 @@ fn apply_local_override(cfg: &mut Config) {
 /// and scalars and arrays replace.
 pub fn merge_config_override(base: &Config, local_toml: &str) -> Result<Config, String> {
     let local: toml::Value = toml::from_str(local_toml).map_err(|e| e.to_string())?;
-    let local_json = serde_json::to_value(&local).map_err(|e| e.to_string())?;
+    let mut local_json = serde_json::to_value(&local).map_err(|e| e.to_string())?;
+    // Opening the board can upload a local executable. Never let a checkout
+    // enable that, redirect it, or select a local file for upload.
+    if let Some(fields) = local_json.as_object_mut() {
+        fields.remove("board");
+    }
     // `Config` skips `None` fields when serializing, so the base JSON holds
     // exactly the keys that are set and the local JSON exactly the keys the
     // project file sets.

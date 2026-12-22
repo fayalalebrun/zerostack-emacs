@@ -342,6 +342,31 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    #[cfg(unix)]
+    #[command(hide = true)]
+    EmacsRemote {
+        host: String,
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(last = true, required = true)]
+        args: Vec<String>,
+    },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    EmacsProxy { session: String },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    EmacsOpen { session: String },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    EmacsControl {
+        session: String,
+        pid: u32,
+        #[arg(long)]
+        restart: bool,
+        #[arg(long)]
+        idle_only: bool,
+    },
     #[command(about = "Inspect the project/workspace/session board as JSON")]
     Board {
         #[command(subcommand)]

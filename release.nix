@@ -11,11 +11,16 @@ let
     overlays = [
       (import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/8afee9fa8caa877a4feb65adc33e8d72f3747dc9.tar.gz"))
       (final: prev: let
+        muslTarget = if builtins.elem system [ "x86_64-linux" "aarch64-linux" ]
+          then final.pkgsStatic.stdenv.hostPlatform.rust.rustcTarget
+          else null;
         toolchain = final.rust-bin.stable."1.99.0".default.override {
           extensions = [ "clippy" "rustfmt" "rust-src" "rust-analyzer" ];
+          targets = final.lib.optional (muslTarget != null) muslTarget;
         };
       in {
         zerostack-toolchain = toolchain;
+        zerostack-musl-target = muslTarget;
       })
       (final: prev: {
         zerostack = final.callPackage ./nix/package/zerostack.nix {

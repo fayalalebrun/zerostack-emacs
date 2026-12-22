@@ -3,6 +3,28 @@ use std::collections::HashMap;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
+/// SSH destinations must come from the user's global config, not a checkout.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct BoardConfig {
+    pub remote_enabled: bool,
+    pub ssh_hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_binary: Option<std::path::PathBuf>,
+}
+
+impl BoardConfig {
+    pub fn hosts(&self) -> impl Iterator<Item = &str> {
+        self.ssh_hosts.iter().map(String::as_str).filter(|host| {
+            self.remote_enabled
+                && host.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && host
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+        })
+    }
+}
+
 /// Processing tier requested for the Codex subscription provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]

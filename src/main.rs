@@ -117,8 +117,32 @@ async fn main() -> anyhow::Result<()> {
     logging::init(&cli);
     crate::startup_profile::mark("cli:parsed");
 
+    #[cfg(unix)]
+    if let Some(cli::Command::EmacsProxy { session }) = &cli.command {
+        return extras::remote::proxy(session);
+    }
+
     let (mut cfg, is_first_startup) = config::load();
     crate::startup_profile::mark("config:loaded");
+
+    #[cfg(unix)]
+    match &cli.command {
+        Some(cli::Command::EmacsRemote { host, cwd, args }) => {
+            return extras::remote::run(&cfg, host, cwd.as_deref(), args);
+        }
+        Some(cli::Command::EmacsOpen { session }) => {
+            return extras::remote::open(session).await;
+        }
+        Some(cli::Command::EmacsControl {
+            session,
+            pid,
+            restart,
+            idle_only,
+        }) => {
+            return extras::remote::control(session, *pid, *restart, *idle_only).await;
+        }
+        _ => {}
+    }
 
     #[cfg(unix)]
     if cli.emacs_launch {
