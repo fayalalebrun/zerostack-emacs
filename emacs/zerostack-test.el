@@ -3932,6 +3932,21 @@ postMessage({zsControl:steps.shift()},'*');
        (should (equal stop '("lab" "emacs-control" "abc" "1234")))
        (should (equal restart '("lab" "/ssh:lab:/remote/" ("emacs-control" "abc" "1234" "--restart" "--idle-only"))))))))
 
+(ert-deftest zerostack-remote-transcript-spans-use-image-only-as-fallback ()
+  (zerostack-test--with-buffer
+   (setq-local zerostack--host "lab")
+   (zerostack--replace-lines
+    0 '((:text "Plain reply PlotDocs" :face zs-normal
+         :spans ((:text "Plain reply ")
+                 (:text "Plot" :image "plot.png")
+                 (:text "Docs" :image "icon.png" :url "https://example.com")))))
+   (goto-char (point-min))
+   (should (looking-at "Plain reply PlotDocs"))
+   (should-not (get-text-property (point) 'zerostack-url))
+   (search-forward "Plot")
+   (should (equal (get-text-property (1- (point)) 'zerostack-url) "plot.png"))
+   (should (equal (get-text-property (point) 'zerostack-url) "https://example.com"))))
+
 (ert-deftest zerostack-remote-files-and-links-stay-on-origin-host ()
   (zerostack-test--with-buffer
    (setq zerostack--host "lab" zerostack--cwd "/repo/sub/" default-directory "/ssh:lab:/repo/sub/")

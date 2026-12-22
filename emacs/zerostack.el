@@ -4937,7 +4937,7 @@ _F_ fork
   "Insert line-local SPANS with protocol faces."
   (if spans
       (dolist (span spans)
-        (let ((start (point))
+        (let* ((start (point))
                (text (or (plist-get span :text) ""))
                (face (zerostack--face (or (plist-get span :face) 'zs-normal)))
                (image (plist-get span :image))
