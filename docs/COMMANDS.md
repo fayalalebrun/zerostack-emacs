@@ -434,7 +434,10 @@ overlays.
 The intended Emacs behavior is: insert the pre-rendered markdown lines, collect
 `:latex` items, wait for `latex-preview-ready`, then create overlays for those
 line/column ranges. The client prefers `:svg-artifact` and displays it strictly
-in place via an image overlay. If SVG rendering is missing or unavailable,
+in place via an image overlay. The client colors the SVG in memory with the
+foreground of `zerostack-latex-face` (inherited from `default`). Switching
+themes recolors open previews without rerunning TeX or changing the artifacts.
+If SVG rendering is missing or unavailable,
 `:svg-artifact` is nil and `:error` contains the command, timeout, or compilation
 failure; the client exposes that error in the overlay help and can fall back to
 the older off-screen AUCTeX/`TeX-fold-mode` string display. Source `.tex`

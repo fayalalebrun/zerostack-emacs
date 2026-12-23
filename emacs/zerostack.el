@@ -2941,7 +2941,7 @@ Disable for untrusted sessions.  Reattach after changing this setting."
                       (- (window-body-height nil t) (frame-char-height)))
       (xwidget-webkit-execute-script widget "document.querySelector('iframe').style.maxWidth='none'"))))
 
-(defun zerostack--html-color (face attribute fallback)
+(defun zerostack--face-hex (face attribute fallback)
   "Convert FACE's inherited ATTRIBUTE to a CSS hex color."
   (let* ((name (face-attribute face attribute nil 'default))
          (rgb (and (stringp name) (ignore-errors (color-values name)))))
@@ -2958,14 +2958,14 @@ Disable for untrusted sessions.  Reattach after changing this setting."
 (defun zerostack--html-theme ()
   "Build CSS variables from the current ZeroStack conversation faces."
   (let* ((dark (eq (frame-parameter nil 'background-mode) 'dark))
-         (bg (zerostack--html-color 'zerostack-normal-face :background (if dark "#181818" "#ffffff")))
-         (fg (zerostack--html-color 'zerostack-normal-face :foreground (if dark "#eeeeee" "#202020"))))
+         (bg (zerostack--face-hex 'zerostack-normal-face :background (if dark "#181818" "#ffffff")))
+         (fg (zerostack--face-hex 'zerostack-normal-face :foreground (if dark "#eeeeee" "#202020"))))
     (concat ":root{color-scheme:" (if dark "dark" "light") ";--background:" bg ";--foreground:" fg ";"
             "--font-body:" (zerostack--html-font 'zerostack-normal-face "monospace") ";"
             "--font-mono:" (zerostack--html-font 'zerostack-code-face "monospace") ";"
             "--font-sans:" (zerostack--html-font 'variable-pitch "sans-serif") ";"
             (mapconcat (lambda (pair)
-                         (format "--%s:%s;" (car pair) (zerostack--html-color (cdr pair) :foreground fg)))
+                         (format "--%s:%s;" (car pair) (zerostack--face-hex (cdr pair) :foreground fg)))
                        '((primary . zerostack-link-face) (heading . zerostack-heading-face)
                          (muted-foreground . zerostack-muted-face) (accent . zerostack-tool-face)
                          (destructive . zerostack-error-face) (warning . warning) (success . success)
@@ -5610,7 +5610,8 @@ _F_ fork        _/_ all commands
          (end (zerostack--position-for-line-column
                (plist-get item :line-end)
                (plist-get item :col-end)))
-         (artifact (plist-get item :artifact)))
+         (artifact (plist-get item :artifact))
+         (svg-path (plist-get (plist-get item :svg-artifact) :path)))
     (when (and start end (< start end))
       (let ((overlay (make-overlay start end nil nil t)))
         (overlay-put overlay 'zerostack-latex t)
@@ -5626,22 +5627,55 @@ _F_ fork        _/_ all commands
         (overlay-put overlay 'keymap zerostack-artifact-map)
         (overlay-put overlay 'follow-link t)
         (overlay-put overlay 'zerostack-artifact artifact)
-        (when-let ((display (or (zerostack--latex-svg-display item)
-                                (and zerostack-auctex-preview
-                                     zerostack-auctex-fold
-                                     (zerostack--latex-inline-display item)))))
+        (when-let* ((display (or (zerostack--latex-svg-display svg-path)
+                                 (and zerostack-auctex-preview
+                                      zerostack-auctex-fold
+                                      (zerostack--latex-inline-display item)))))
           (overlay-put overlay 'display display))
         (push overlay zerostack--latex-overlays)))))
 
-(defun zerostack--latex-svg-display (item)
-  "Return an inline SVG image descriptor for LaTeX ITEM, or nil."
-  (when-let* ((artifact (plist-get item :svg-artifact))
-              (path (plist-get artifact :path)))
-    (when (and (not zerostack--host) (stringp path)
-               (file-readable-p path)
-               (image-type-available-p 'svg))
+(defun zerostack--latex-svg-display (path &optional data)
+  "Color a local dvisvgm preview from PATH or its cached image DATA."
+  (when (and (not zerostack--host)
+             (or data (and (stringp path) (not (file-remote-p path)) (file-readable-p path)))
+             (image-type-available-p 'svg))
+    (let ((ink (zerostack--face-hex 'zerostack-latex-face :foreground
+                                    (if (eq (frame-parameter nil 'background-mode) 'dark)
+                                        "#eeeeee" "#202020"))))
       (ignore-errors
-        (create-image path 'svg nil :ascent 'center)))))
+        (with-temp-buffer
+          (set-buffer-multibyte nil)
+          (if data (insert data) (insert-file-contents-literally path))
+          (goto-char (point-min))
+          ;; SVG defaults to black, not the overlay's foreground.  Set only
+          ;; the inherited fill, leaving explicit colors on children intact.
+          (save-match-data
+            (when (re-search-forward "<svg\\_>\\([^>]*\\)>" nil t)
+              (goto-char (match-beginning 1))
+              (if (re-search-forward "[[:space:]]fill\\s-*=\\s-*['\"]\\([^'\"]*\\)['\"]"
+                                     (match-end 1) t)
+                  (replace-match ink t t nil 1)
+                (insert " fill=\"" ink "\""))
+              (create-image (buffer-string) 'svg t :ascent 'center))))))))
+
+(defun zerostack--refresh-latex-previews (&optional _theme)
+  "Recolor existing equations in place after a theme change or client reload."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (dolist (overlay zerostack--latex-overlays)
+        (when-let* (((overlay-buffer overlay))
+                    (image (overlay-get overlay 'display))
+                    ((eq (car-safe image) 'image))
+                    ((eq (plist-get (cdr image) :type) 'svg))
+                    ;; Older clients used :file.  New previews retain :data
+                    ;; even after the daemon deletes its temporary artifacts.
+                    (updated (zerostack--latex-svg-display
+                              (plist-get (cdr image) :file) (plist-get (cdr image) :data))))
+          (overlay-put overlay 'display updated))))))
+
+(add-hook 'enable-theme-functions #'zerostack--refresh-latex-previews)
+(add-hook 'disable-theme-functions #'zerostack--refresh-latex-previews)
+(zerostack--refresh-latex-previews)
 
 (defun zerostack--position-for-line-column (line column)
   "Return buffer position for zero-based LINE and COLUMN, or nil."
