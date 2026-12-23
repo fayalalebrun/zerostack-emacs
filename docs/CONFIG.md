@@ -70,9 +70,11 @@ The board does not prompt for passwords or accept unknown host keys for you.
 When you open or refresh the board, Zerostack contacts **all** listed hosts.
 It copies the local Zerostack executable if the host does not have a verified
 copy. It does not install a system package or copy your provider credentials,
-config, repositories or sessions. Set up provider access on each host. The SSH
-login must use the same session data and runtime directories as the daemons
-that you want to attach to (`ZS_DATA_DIR`, `ZS_RUNTIME_DIR`, or XDG defaults).
+config, repositories or sessions. Press `l` on the board to [sign in on a
+selected host](COMMANDS.md#login-in-emacs). The SSH login must use the same
+configuration, session data and runtime directories as the daemons
+that you want to attach to (`ZS_CONFIG_DIR`, `ZS_DATA_DIR`, `ZS_RUNTIME_DIR`,
+or their defaults).
 
 The remote Linux host needs `sh`, `mktemp`, `sha256sum` and permission to
 run executables in the home directory. With an active systemd user manager, the
@@ -722,11 +724,17 @@ OAuth fields (all optional):
 | `client_id`     | dynamic registration           | Pre-registered client id. When omitted, the client registers on the fly. |
 | `redirect_port` | `8970`                         | Loopback port for the redirect URI `http://127.0.0.1:<port>/callback`.   |
 
-Select `mcp-login` from the command menu, enter the server name and open
-the authorization URL in a browser on the daemon host. The token is saved to
-`<data_dir>/mcp-oauth/<server>.json` (mode 0600 on unix), and the server
-reconnects automatically once authorization completes. Later sessions reuse the
-stored refresh token and reconnect without a browser. Use
+Press `l` on the board for a global server, or use `C-c /` → `login` in a
+session. You can also use `mcp-login` and enter the name directly. Review
+the website and open the link **on the machine running Emacs**. Emacs listens
+on `127.0.0.1` for up to five minutes; `redirect_port` must be free on that
+machine and between 1024 and 65535. For remote logins Emacs relays only the
+matching callback request line over SSH. No SSH port forwarding is required.
+
+The selected host exchanges the code and stores the token privately under
+`<data_dir>/mcp-oauth/<server>.json` (mode 0600 on Unix). An in-session login
+reconnects that session's MCP client. Later sessions reuse the refresh token
+without a browser. Use
 `mcp-logout` to remove a stored token. A server with OAuth enabled but
 no stored token fails to connect until you log in. OAuth callbacks preserve the
 RFC 9207 `iss` parameter for issuer validation, including servers such as Linear

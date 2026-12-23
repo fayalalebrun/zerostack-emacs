@@ -299,6 +299,17 @@ fn deep_merge_json(base: &mut serde_json::Value, over: serde_json::Value) {
 }
 
 pub fn load() -> (Config, bool) {
+    load_config(true)
+}
+
+/// The board is not a project. Never pick up an OAuth server from the
+/// directory in which the user happened to start Emacs (or SSH).
+#[cfg(unix)]
+pub(crate) fn load_global() -> Config {
+    load_config(false).0
+}
+
+fn load_config(project: bool) -> (Config, bool) {
     let path = resolve_config_path();
     let is_first_startup = !path.exists();
     #[allow(unused_mut)]
@@ -359,7 +370,7 @@ pub fn load() -> (Config, bool) {
     let personal = crate::extras::tracks::in_agent_directory();
     #[cfg(not(unix))]
     let personal = false;
-    if !personal {
+    if project && !personal {
         apply_local_override(&mut cfg);
     }
 

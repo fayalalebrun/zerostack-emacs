@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod imp {
     mod commands;
+    mod login;
+    pub use login::board_login;
     mod tracks;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
@@ -1427,6 +1429,7 @@ mod imp {
         let (html_tx, mut html_rx) = mpsc::channel::<html::Request>(1);
         let mut pending: Option<(u64, html::Request)> = None;
         let mut next_id = 0u64;
+        let mut login = login::Connection::default();
         loop {
             let line = tokio::select! {
                 line = reader.next_line() => line,
@@ -1452,6 +1455,11 @@ mod imp {
                         continue;
                     }
                     match parse_command(&line) {
+                        Ok(cmd) if !server.read_only && login::is_command(&cmd) => {
+                            login
+                                .handle(&cmd, &server.cfg, Some(&server), &client_tx)
+                                .await;
+                        }
                         Ok(cmd) if cmd.name == "html-result" => {
                             if let Some((id, _)) = &pending
                                 && Some(*id) == u64_arg(&cmd, "request")
@@ -1509,6 +1517,7 @@ mod imp {
             .retain(|c| !c.same_channel(&client_tx));
         drop(html_rx);
         drop(pending);
+        drop(login);
         event_task.abort();
         drop(client_tx);
         let _ = writer_task.await;
@@ -12058,8 +12067,8 @@ mod imp {
 
 #[cfg(unix)]
 pub use imp::{
-    cli_request, print_archive, print_sessions, serve, serve_subagent, session_socket_path,
-    wake_track,
+    board_login, cli_request, print_archive, print_sessions, serve, serve_subagent,
+    session_socket_path, wake_track,
 };
 
 #[cfg(not(unix))]

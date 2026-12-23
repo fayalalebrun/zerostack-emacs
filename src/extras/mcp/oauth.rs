@@ -73,16 +73,9 @@ impl FileCredentialStore {
         }
         let bytes = serde_json::to_vec_pretty(creds)
             .map_err(|e| AuthError::InternalError(format!("serialize token: {e}")))?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut f = std::fs::File::create(&tmp)
-            .map_err(|e| AuthError::InternalError(format!("create token file: {e}")))?;
-        set_owner_only(&f);
-        f.write_all(&bytes)
-            .map_err(|e| AuthError::InternalError(format!("write token file: {e}")))?;
-        f.sync_all().ok();
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| AuthError::InternalError(format!("persist token file: {e}")))?;
-        Ok(())
+        // Two independent board/session logins can finish at the same time.
+        crate::session::storage::atomic_write(&self.path, &bytes)
+            .map_err(|e| AuthError::InternalError(format!("persist token file: {e}")))
     }
 
     fn clear_blocking(&self) -> Result<(), AuthError> {
@@ -93,15 +86,6 @@ impl FileCredentialStore {
         }
     }
 }
-
-#[cfg(unix)]
-fn set_owner_only(f: &std::fs::File) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn set_owner_only(_f: &std::fs::File) {}
 
 // The `CredentialStore` trait is declared with `#[async_trait]`, so its methods
 // desugar to `-> Pin<Box<dyn Future + Send>>`. We implement that shape directly
@@ -238,7 +222,22 @@ impl LoginSession {
         let port = self.redirect_port;
         let captured =
             tokio::task::spawn_blocking(move || listen_for_callback(port, timeout)).await??;
+        self.exchange(captured).await
+    }
 
+    /// The Emacs loopback listener relays only the callback request line. The
+    /// PKCE verifier and issuer/state checks stay here on the target machine.
+    pub async fn finish_relay(self, line: &str) -> anyhow::Result<()> {
+        let (code, state, issuer) = parse_callback(line)?;
+        self.exchange(CapturedCode {
+            code,
+            state,
+            issuer,
+        })
+        .await
+    }
+
+    async fn exchange(self, captured: CapturedCode) -> anyhow::Result<()> {
         self.session
             .handle_callback_with_issuer(
                 &captured.code,
@@ -317,11 +316,17 @@ fn read_request_line(stream: &mut std::net::TcpStream) -> anyhow::Result<String>
 pub(crate) fn parse_callback(
     request_line: &str,
 ) -> anyhow::Result<(String, String, Option<String>)> {
-    let target = request_line
-        .split_whitespace()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("malformed redirect request line"))?;
-    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let invalid = || anyhow::anyhow!("malformed OAuth callback");
+    let query = request_line
+        .strip_prefix("GET /callback?")
+        .and_then(|value| value.split_once(' '))
+        .filter(|(query, protocol)| {
+            query.len() <= 8192
+                && !query.chars().any(|c| c.is_whitespace() || c.is_control())
+                && matches!(*protocol, "HTTP/1.1" | "HTTP/1.0")
+        })
+        .ok_or_else(invalid)?
+        .0;
 
     let mut code = None;
     let mut state = None;
@@ -331,21 +336,25 @@ pub(crate) fn parse_callback(
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
-        let v = percent_decode(v);
-        match k {
-            "code" => code = Some(v),
-            "state" => state = Some(v),
-            "iss" => issuer = Some(v),
-            "error" => error = Some(v),
-            _ => {}
+        let slot = match k {
+            "code" => &mut code,
+            "state" => &mut state,
+            "iss" => &mut issuer,
+            "error" => &mut error,
+            _ => continue,
+        };
+        if slot.replace(percent_decode(v)).is_some() {
+            return Err(invalid());
         }
     }
 
-    if let Some(err) = error {
-        anyhow::bail!("authorization server returned an error: {err}");
+    if error.is_some() {
+        anyhow::bail!("authorization was denied or failed");
     }
     match (code, state) {
-        (Some(code), Some(state)) => Ok((code, state, issuer)),
+        (Some(code), Some(state)) if !code.is_empty() && !state.is_empty() => {
+            Ok((code, state, issuer))
+        }
         _ => anyhow::bail!("redirect missing code or state"),
     }
 }

@@ -329,6 +329,9 @@ pub enum Command {
     EmacsProxy { session: String },
     #[cfg(unix)]
     #[command(hide = true)]
+    EmacsLogin,
+    #[cfg(unix)]
+    #[command(hide = true)]
     EmacsOpen { session: String },
     #[cfg(unix)]
     #[command(hide = true)]

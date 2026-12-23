@@ -121,6 +121,10 @@ async fn main() -> anyhow::Result<()> {
     if let Some(cli::Command::EmacsProxy { session }) = &cli.command {
         return extras::remote::proxy(session);
     }
+    #[cfg(unix)]
+    if matches!(cli.command, Some(cli::Command::EmacsLogin)) {
+        return extras::emacs::board_login(config::load_global()).await;
+    }
 
     let (mut cfg, _) = config::load();
     crate::startup_profile::mark("config:loaded");

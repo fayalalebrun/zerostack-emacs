@@ -24,6 +24,7 @@ commands trigger actions. Use `M-RET` to insert a newline.
 | Run and record a command with normal shell permissions | `shell` |
 | Manage the conversation | `rename`, `clear`, `undo`, `rewind`, `redo`, `fork`, `compact` |
 | Inspect the session | `C-c C-s`, `timing`, `tools`, `log`, `artifact` |
+| [Sign in to a provider or MCP server](#login-in-emacs) | `login` in a chat, `l` on the board |
 | Set up MCP authorization | `mcp`, `mcp-login`, `mcp-logout` |
 | Monitor goals, start and stop loops | `goal`, `clear-goal`, `loop` |
 | Configure subagents | `subagents`, `subagent-provider`, `subagent-model` |
@@ -136,6 +137,29 @@ subagent connection, or with `--no-session`.
 
 ## Provider Configuration & Authentication
 
+### Login in Emacs
+
+- **Board:** press `l` (lowercase L) and choose `(local)` or a configured SSH
+  host. The machine at point is the default. No running session or existing
+  model credentials are required. The board lists that host's global OAuth servers.
+- **Session:** use `C-c /` → `login` (`b` in Hydra) or `M-x zerostack-login`.
+  This uses the current session's host and live configuration, including its
+  project-specific MCP servers. Read-only subagent attachments cannot log in.
+
+Use `TAB` to move and `RET` to choose a target. For **ChatGPT Codex** and
+**OpenCode Go**, Emacs opens the verification site locally and displays the
+code. If no browser opens, copy the link. Approve only the code you requested.
+For **MCP**, check the website and press `RET` on the link to authorize in a
+browser on the Emacs machine. See [callback settings](CONFIG.md#oauth-for-url-servers).
+
+The login buffer reports the result and clears the code and link. Press `q`
+to cancel a pending login or close the result. Logging in doesn't change the
+selected provider or model. Credentials stay on the selected host, and no
+login details are sent to the model. If the session predates this command,
+restart its daemon or sign in from the board. A board login does not reconnect
+already-running MCP clients; use the session login for that.
+
+### CLI commands
 These are top-level CLI commands:
 
 | Command | Description |
@@ -153,8 +177,8 @@ These are top-level CLI commands:
 | `zerostack auth status` | Show stored provider auth state. |
 | `zerostack auth logout codex` | Remove stored Codex credentials. |
 
-Codex credentials are stored in `auth.json` under the zerostack config directory
-with private file permissions. Use them with `--provider openai-codex` and a Codex
+Codex credentials are stored privately in `$ZS_CONFIG_DIR/auth.json` when set,
+otherwise `<data_dir>/auth.json`. Use them with `--provider openai-codex` and a Codex
 model such as `gpt-5.1-codex`. Provider requests reload and refresh the shared
 credentials while a long-lived Emacs session is running; the next request will
 use the updated file.
@@ -225,7 +249,9 @@ The socket protocol is one escaped S-expression per line. Core client commands:
 | `(rename :name "…")`, `(undo)`, `(clear)` | Update a conversation while idle. |
 | `(mode :mode guarded)` | Change permission mode while idle. Omit the argument to query. |
 | `(shell-command :command "pwd")` | Execute a command with the daemon's permission checks and sandbox. |
-| `(mcp-login :server "…")`, `(mcp-logout :server "…")` | Authorize or disconnect an OAuth server. |
+| `(login :request 3)` | List OAuth MCP server names. Add `:provider "openai-codex"` or `:provider "opencode-go"` for device login, or `:server "…"` for MCP. Only the requesting client receives the `login` challenge and result. |
+| `(login-callback :request 3 :line "…")`, `(login-cancel :request 3)` | Relay the matching MCP callback request line or cancel on the same connection. |
+| `(mcp-login :server "…")`, `(mcp-logout :server "…")` | Legacy daemon-local callback flow, or disconnect an OAuth server. The bundled Emacs `mcp-login` command uses `login` above. |
 | `(set-view :cols 120)` | Change markdown render width for later updates. |
 | `(provider :request 2 :provider "openai-codex")` | Switch this live Emacs session to another provider and reset the session model to that provider's configured/default model. Rejected while a prompt or loop is running. |
 | `(model :request 2 :model "gpt-5.5")` | Switch this live Emacs session to another model for the current provider. Rejected while a prompt or loop is running. |
@@ -826,6 +852,7 @@ Key bindings in `zerostack-board-mode`:
 | Key | Action |
 | --- | ------ |
 | `g` | Refresh the board snapshot. |
+| `l` | [Sign in](#login-in-emacs) to a provider or MCP server on a selected machine. |
 | `S` | Prompt for a semantic search across saved conversations (requires the `veles` feature), then show asynchronously loaded results. `g` reruns the query in the results buffer; `RET` opens its session. |
 | `RET` | Open the item at point. Projects/worktrees open with `dired`; live sessions connect to their socket; inactive sessions start `zerostack --emacs --session <id>`. Subagent lists start collapsed; opening a child session uses its isolated workspace as `default-directory`. Needs-attention rows also have a clickable `dismiss` button. |
 | `c` | Create from the item at point. On a project, prompts for a branch/path/description, runs the local workspace `prepare` hook, and creates a worktree from `origin/HEAD`; the path defaults to `<repo>_<branch>`. The `hydrate` hook then runs without blocking in `*zerostack hydrate: <branch>*`. On a worktree, starts a new `zerostack --emacs` session with that worktree as `default-directory`. |

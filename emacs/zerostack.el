@@ -246,6 +246,7 @@ math macros while keeping the original LaTeX source and artifact link intact."
   (define-key map (kbd "o") #'zerostack-board-open)
   (define-key map (kbd "A") #'zerostack-board-open-attention)
   (define-key map (kbd "a") #'zerostack-agent)
+  (define-key map (kbd "l") #'zerostack-login)
   (define-key map (kbd "t") #'zerostack-board-track-action)
   (define-key map (kbd "c") #'zerostack-board-create-at-point)
   (define-key map (kbd "d") #'zerostack-board-set-description-at-point)
@@ -1546,7 +1547,7 @@ This may use SSH. It never runs checks or acknowledges findings."
   (let ((inhibit-read-only t))
     (erase-buffer)
     (insert (propertize "zerostack board\n" 'face 'zerostack-heading-face))
-    (insert (propertize "g refresh, S search sessions, j jump, o open, A attention, RET open, c create, d describe, R restart idle, s stop, x trash\n" 'face 'zerostack-muted-face))
+    (insert (propertize "g refresh, l login, S search sessions, j jump, o open, A attention, RET open, c create, d describe, R restart idle, s stop, x trash\n" 'face 'zerostack-muted-face))
     (when zerostack-board--machines
       (insert (propertize "Local defaults  " 'face 'zerostack-muted-face)))
     (zerostack-board--insert-config-controls snapshot)
@@ -2841,6 +2842,7 @@ Return non-nil when DIRECTORY was newly added."
 
 (defun zerostack--process-sentinel (process event)
   "Record zerostack socket PROCESS EVENT."
+  (unless (process-live-p process) (zerostack--login-disconnected process))
   (when (buffer-live-p (process-buffer process))
     (with-current-buffer (process-buffer process)
       (when (and (eq process zerostack--process) (not (process-live-p process)))
@@ -3674,10 +3676,279 @@ This entry point is called only by the standalone launcher, never on load."
       (when (looking-back "\\(?:^\\|[[:space:]]\\)@\\([^[:space:]]*\\)" (point-min))
         (list (match-beginning 1) (point) #'completion-file-name-table :exclusive 'no)))))
 
+;; The board has a short-lived, login-only process.  A chat borrows its
+;; existing connection, so even project-local servers use the live config.
+(defvar-local zerostack--login-id nil)
+(defvar-local zerostack--login-target nil)
+(defvar-local zerostack--login-stage nil)
+(defvar-local zerostack--login-timer nil)
+(defvar-local zerostack--login-listener nil)
+(defvar-local zerostack--login-clients nil)
+
+(define-derived-mode zerostack-login-mode special-mode "Zerostack login"
+  "Sign in on a Zerostack host.  Use RET on a button; q cancels and closes."
+  (buffer-disable-undo)
+  (add-hook 'change-major-mode-hook #'zerostack--login-cleanup nil t)
+  (add-hook 'kill-buffer-hook #'zerostack--login-cleanup nil t))
+(define-key zerostack-login-mode-map (kbd "q") #'kill-current-buffer)
+
+(defun zerostack--login-close-listener ()
+  (when zerostack--login-listener (delete-process zerostack--login-listener))
+  (setq zerostack--login-listener nil)
+  (dolist (client zerostack--login-clients)
+    (when (process-live-p client) (delete-process client)))
+  (setq zerostack--login-clients nil))
+
+(defun zerostack--login-cleanup (&optional finished)
+  (when (timerp zerostack--login-timer) (cancel-timer zerostack--login-timer))
+  (zerostack--login-close-listener)
+  (when (and zerostack--process
+             (eq (process-get zerostack--process 'login-buffer) (current-buffer)))
+    (process-put zerostack--process 'login-buffer nil)
+    (when (process-live-p zerostack--process)
+      (cond ((eq (process-buffer zerostack--process) (current-buffer))
+             (delete-process zerostack--process))
+            ((and zerostack--login-target (not finished))
+             (ignore-errors (zerostack--send-command 'login-cancel :request zerostack--login-id))))))
+  (setq zerostack--process nil zerostack--login-stage nil))
+
+(defun zerostack--login-heading ()
+  (erase-buffer)
+  (insert (propertize (format "Login on %s" (or zerostack--host "this machine"))
+                      'face 'zerostack-heading-face))
+  (when zerostack--login-target
+    (insert (if (eq (car zerostack--login-target) :server) "  ·  MCP: " "  ·  ")
+            (cadr zerostack--login-target)))
+  (insert "\n\n"))
+
+(defun zerostack--login-finish (text &optional finished)
+  "Remove the URL and device code, including on failure."
+  (zerostack--login-cleanup finished)
+  (let ((inhibit-read-only t))
+    (zerostack--login-heading)
+    (insert text "\n\nq  Close\n")
+    (goto-char (point-min)))
+  (message "Zerostack login (%s): %s" (or zerostack--host "Local") text))
+
+(defun zerostack--login-disconnected (process)
+  (when-let* ((buffer (process-get process 'login-buffer)) ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (zerostack--login-finish "Disconnected before login was confirmed. Check the host and retry."))))
+
+(defun zerostack--login-wait (stage seconds)
+  (when (timerp zerostack--login-timer) (cancel-timer zerostack--login-timer))
+  (let ((buffer (current-buffer)))
+    (setq zerostack--login-stage stage
+          zerostack--login-timer
+          (run-at-time seconds nil
+                       (lambda ()
+                         (when (buffer-live-p buffer)
+                           (with-current-buffer buffer
+                             (when (eq stage zerostack--login-stage)
+                               (zerostack--login-finish "Login timed out. Please try again.")))))))))
+
+(defun zerostack--login-start (target)
+  (setq zerostack--login-target target)
+  (zerostack--login-wait (if target 'starting 'listing) 120)
+  (let ((inhibit-read-only t))
+    (zerostack--login-heading)
+    (insert (if target "Starting authorization…" "Loading login options…") "\n\nq  Cancel\n"))
+  (apply #'zerostack--send-command 'login :request zerostack--login-id target))
+
+(defun zerostack--login-button (label target)
+  (insert-text-button label 'follow-link t 'action (lambda (_) (zerostack--login-start target)))
+  (insert "\n"))
+
+(defun zerostack--login-choices (servers)
+  (zerostack--login-wait 'choosing 300)
+  (let ((inhibit-read-only t))
+    (zerostack--login-heading)
+    (insert "Model providers\n")
+    (let ((start (point)))
+      (zerostack--login-button "ChatGPT Codex" '(:provider "openai-codex"))
+      (zerostack--login-button "OpenCode Go" '(:provider "opencode-go"))
+      (insert "\nMCP servers\n")
+      (unless servers (insert "No OAuth servers configured.\n"))
+      (dolist (name servers)
+        (zerostack--login-button name (list :server name)))
+      (insert "\nRET  Sign in     TAB  Next     q  Cancel\n")
+      (goto-char start))))
+
+(defun zerostack--login-callback-p (line state)
+  "Only relay a GET for this login.  Rust checks state and issuer again."
+  (let ((case-fold-search nil))
+    (and (string-match "\\`GET /callback\\?\\([!-~]+\\) HTTP/1\\.[01]\\'" line)
+         (let ((query (url-parse-query-string (match-string 1 line))))
+           (and (equal (cdr (assoc "state" query)) (list state))
+                (or (assoc "code" query) (assoc "error" query)))))))
+
+(defun zerostack--login-http (client chunk state)
+  "Accept a bounded, possibly fragmented HTTP request line, never headers."
+  (let* ((input (concat (process-get client 'input) chunk))
+         (end (string-match "\r?\n" input)))
+    (cond
+     ((> (or end (length input)) 8192) (delete-process client))
+     ((not end) (process-put client 'input input))
+     (t
+      (let* ((line (substring input 0 end))
+             (valid (and (eq zerostack--login-stage 'callback)
+                         (ignore-errors (zerostack--login-callback-p line state)))))
+        (ignore-errors
+          (process-send-string
+           client (concat (if valid "HTTP/1.1 200 OK" "HTTP/1.1 400 Bad Request")
+                          "\r\nConnection: close\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n\r\n"
+                          (if valid "Return to Emacs for the login result." "Invalid callback."))))
+        (delete-process client)
+        (when valid
+          (zerostack--login-close-listener)
+          (zerostack--login-wait 'exchanging 120)
+          (let ((inhibit-read-only t))
+            (zerostack--login-heading)
+            (insert "Checking authorization…\n"))
+          (zerostack--send-command 'login-callback :request zerostack--login-id :line line)))))))
+
+(defun zerostack--login-listen (url port)
+  "Bind only the browser machine's loopback address, never an SSH -L port."
+  (let* ((query (and (string-match "?\\([^#]+\\)" url)
+                     (url-parse-query-string (match-string 1 url))))
+         (state (cadr (assoc "state" query)))
+         (buffer (current-buffer)))
+    (unless (and (integerp port) (<= 1024 port 65535) (stringp state) (not (string-empty-p state))
+                 (equal (cdr (assoc "state" query)) (list state))
+                 (equal (cdr (assoc "redirect_uri" query))
+                        (list (format "http://127.0.0.1:%s/callback" port))))
+      (error "Invalid OAuth callback address or state"))
+    (setq zerostack--login-listener
+          (make-network-process
+           :name "zerostack-oauth" :server t :family 'ipv4 :host "127.0.0.1"
+           :service port :coding 'binary :noquery t
+           :log (lambda (_ client _event)
+                  (if (or (not (buffer-live-p buffer))
+                          (>= (length (buffer-local-value 'zerostack--login-clients buffer)) 8))
+                      (delete-process client)
+                    (with-current-buffer buffer (push client zerostack--login-clients))
+                    (run-at-time 5 nil (lambda () (when (process-live-p client) (delete-process client))))))
+           :sentinel (lambda (client _event)
+                       (when (and (buffer-live-p buffer) (not (process-live-p client)))
+                         (with-current-buffer buffer
+                           (setq zerostack--login-clients (delq client zerostack--login-clients)))))
+           :filter (lambda (client chunk)
+                     (when (buffer-live-p buffer)
+                       (with-current-buffer buffer (zerostack--login-http client chunk state))))))))
+
+(defun zerostack--login-open-url (url)
+  (let ((default-directory (expand-file-name "~" "/")))
+    (condition-case nil (browse-url url)
+      (error (message "Browser unavailable. Copy the link from the login buffer.")))))
+
+(defun zerostack--login-challenge (plist)
+  (let* ((url (plist-get plist :url)) (code (plist-get plist :code))
+         (provider (plist-get zerostack--login-target :provider))
+         (case-fold-search nil) (inhibit-read-only t))
+    ;; Provider verification sites are fixed. An MCP endpoint can be supplied
+    ;; by a project: show the origin and require an explicit click or RET.
+    (unless (and (stringp url) (string-match "\\`https?://\\([^/?#@[:space:]]+\\)/" url)
+                 (not (string-match-p "[[:space:][:cntrl:]\\\\]" url)))
+      (error "Unsafe authorization URL"))
+    (let ((origin (match-string 1 url)))
+      (if provider
+          (progn
+            (unless (and (stringp code) (string-match-p "\\`[[:alnum:]_-]+\\'" code)
+                         (pcase provider
+                           ("openai-codex" (equal url "https://auth.openai.com/codex/device"))
+                           ("opencode-go" (string-prefix-p "https://opencode.ai/" url))))
+              (error "Unexpected device verification website or code"))
+            (zerostack--login-wait 'device (* 31 60)))
+        (let ((port (plist-get plist :port)))
+          (condition-case nil (zerostack--login-listen url port)
+            (file-error (error "Cannot listen on 127.0.0.1:%s. Check the local port and try again" port))))
+        (zerostack--login-wait 'callback 300))
+      (zerostack--login-heading)
+      (when provider (insert "Device code:  " (propertize code 'face 'bold) "\n\n"))
+      (let ((start (point)))
+        (insert-text-button (concat "Open " origin " in your browser") 'follow-link t
+                            'action (lambda (_) (zerostack--login-open-url url)))
+        (insert "\n\n" (if provider "Approve the code in your browser."
+                        "Press RET to authorize. Check the website before approving.")
+                "\n\n" url "\n\nq  Cancel\n")
+        (goto-char start))
+      (when provider (zerostack--login-open-url url)))))
+
+(defun zerostack--login-reply (plist)
+  "Consume only replies for an explicit request on this exact connection."
+  (when-let* ((proc zerostack--process) ((processp proc))
+              (buffer (process-get proc 'login-buffer)) ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (when (and (eq proc zerostack--process) (equal (plist-get plist :request) zerostack--login-id))
+        (condition-case err
+            (cond
+             ((or (plist-get plist :error) (plist-get plist :message))
+              (let ((reason (or (plist-get plist :error) (plist-get plist :message))))
+                (zerostack--login-finish
+                 (if (equal reason "unknown command 'login'")
+                     "Restart this older daemon or sign in from the board." reason) t)))
+             ((and (eq zerostack--login-stage 'listing) (plist-member plist :servers))
+              (zerostack--login-choices (plist-get plist :servers)))
+             ((and (eq zerostack--login-stage 'starting) (plist-get plist :url))
+              (zerostack--login-challenge plist))
+             ((and (memq zerostack--login-stage '(device exchanging)) (plist-get plist :done))
+              (zerostack--login-finish
+               (format "Signed in. Credentials saved on %s." (or zerostack--host "this machine")) t)))
+          (error (zerostack--login-finish (error-message-string err))))
+        t))))
+
+(defun zerostack--login-worker (host)
+  (let ((args '("emacs-login")) (errors (generate-new-buffer " *zerostack login diagnostics*")))
+    (condition-case err
+        (make-process
+         :name "zerostack-login" :buffer (current-buffer) :stderr errors
+         :command (if host (zerostack--remote-command host args) (cons zerostack-command args))
+         :connection-type 'pipe :coding 'utf-8-unix :noquery t
+         :filter #'zerostack--process-filter
+         :sentinel (lambda (proc _event)
+                     (unless (process-live-p proc)
+                       (zerostack--login-disconnected proc)
+                       (when (buffer-live-p errors) (kill-buffer errors)))))
+      (error (kill-buffer errors) (signal (car err) (cdr err))))))
+
+(defun zerostack--login-host ()
+  (cond
+   ((derived-mode-p 'zerostack-mode) zerostack--host)
+   ((derived-mode-p 'zerostack-board-mode)
+    (when zerostack-board--machines
+      (let* ((hosts (mapcar #'zerostack-machine-host zerostack-board--machines))
+             (default (get-text-property (point) 'zerostack-machine))
+             (choice (completing-read "Login host: " (cons "(local)" hosts) nil t nil nil
+                                      (if (member default hosts) default "(local)"))))
+        (unless (equal choice "(local)") choice))))
+   (t (user-error "Open a Zerostack session or the board to log in"))))
+
+;;;###autoload
+(defun zerostack-login (&optional target)
+  "Log in on this session's host or choose a host on the board."
+  (interactive)
+  (let* ((host (zerostack--login-host)) (id (zerostack--next-request))
+         (chat (derived-mode-p 'zerostack-mode)) (proc (and chat zerostack--process))
+         (existing (and proc (process-get proc 'login-buffer)))
+         (default-directory (expand-file-name "~" "/")))
+    (when (and chat (not (process-live-p proc))) (user-error "Session is disconnected"))
+    (if (buffer-live-p existing) (pop-to-buffer existing)
+      (let ((buffer (generate-new-buffer (format "*Zerostack login: %s*" (or host "Local")))))
+        (with-current-buffer buffer
+          (zerostack-login-mode)
+          (setq zerostack--login-id id zerostack--host host)
+          (condition-case err
+              (progn
+                (setq zerostack--process (or proc (zerostack--login-worker host)))
+                (process-put zerostack--process 'login-buffer buffer)
+                (zerostack--login-start target))
+            (error (kill-buffer buffer) (signal (car err) (cdr err)))))
+        (pop-to-buffer buffer)))))
+
 (defun zerostack-mcp-login (name)
-  "Start OAuth for MCP server NAME."
+  "Start OAuth for MCP server NAME on this session's host."
   (interactive "sMCP server: ")
-  (zerostack--request 'mcp-login :server name))
+  (zerostack-login (list :server name)))
 
 (defun zerostack-mcp-logout (name)
   "Forget the OAuth token for MCP server NAME."
@@ -4278,7 +4549,7 @@ _c_ compact     _i_ timing       _e_ subagents           _v_ view
 _g_ goal        _k_ skill        _P_ subagent provider   _h_ hydrate
 _G_ clear goal  _a_ attach       _S_ subagent models     _L_ log
 _o_ artifact    _f_ fast mode                             _R_ restart
-_F_ fork        _/_ all commands
+_F_ fork        _/_ all commands                          _b_ login
 "
     ("k" zerostack-skill-menu)
     ("a" zerostack-attachment-menu)
@@ -4301,6 +4572,7 @@ _F_ fork        _/_ all commands
     ("S" zerostack-subagent-models-menu)
     ("T" zerostack-list-tools)
     ("M" zerostack-mcp)
+    ("b" zerostack-login)
     ("v" zerostack-set-view)
     ("o" zerostack-open-last-artifact)
     ("L" zerostack-open-server-log)
@@ -4351,6 +4623,7 @@ _F_ fork        _/_ all commands
     ("shell" . zerostack-shell-command)
     ("save-model" . zerostack-save-model)
     ("refresh-models" . zerostack-refresh-models)
+    ("login" . zerostack-login)
     ("mcp-login" . zerostack-mcp-login)
     ("mcp-logout" . zerostack-mcp-logout)
     ("worktree-merge" . zerostack-worktree-merge)
@@ -4590,9 +4863,13 @@ _F_ fork        _/_ all commands
 (defun zerostack--handle-form (form)
   "Handle one decoded protocol FORM."
   (pcase (car-safe form)
+    ((guard (derived-mode-p 'zerostack-login-mode))
+     (unless (and (memq (car-safe form) '(login error)) (zerostack--login-reply (cdr form)))
+       (zerostack--login-finish "Unexpected login response")))
     ('ready (zerostack--handle-ready (cdr form)))
     ('ok (zerostack--handle-ok (cdr form)))
-    ('error (zerostack--handle-error (cdr form)))
+    ('login (zerostack--login-reply (cdr form)))
+    ('error (unless (zerostack--login-reply (cdr form)) (zerostack--handle-error (cdr form))))
     ('sessions (zerostack--handle-sessions (cdr form)))
     ('status (zerostack--handle-status (cdr form)))
     ('timing (zerostack--handle-timing (cdr form)))

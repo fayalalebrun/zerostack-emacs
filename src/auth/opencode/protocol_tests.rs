@@ -51,6 +51,39 @@ fn device() -> Device {
 }
 
 #[tokio::test]
+async fn device_login_shows_only_the_user_challenge_before_polling() {
+    let (url, task) = server(vec![
+        (
+            200,
+            json!({"user_code":"USER-CODE", "device_code":"private-device-code",
+                      "verification_uri_complete":"device", "interval":1, "expires_in":30}),
+        ),
+        (200, token_response()),
+        (200, json!({"id":"account"})),
+        (200, json!([])),
+    ])
+    .await;
+    let mut challenge = None;
+    let credentials = login_at(&url, |url, code| {
+        challenge = Some((url.to_owned(), code.to_owned()));
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        challenge,
+        Some((
+            "https://opencode.ai/console/device".into(),
+            "USER-CODE".into()
+        ))
+    );
+    assert_eq!(credentials.access, "new-access");
+    assert_eq!(credentials.refresh, "new-refresh");
+    let requests = task.await.unwrap();
+    assert_eq!(requests[1].1["device_code"], "private-device-code");
+    assert!(requests[2].0.contains("authorization: bearer new-access"));
+}
+#[tokio::test]
 async fn device_polling_handles_pending_and_slow_down() {
     let (url, task) = server(vec![
         (400, json!({"error":"authorization_pending"})),

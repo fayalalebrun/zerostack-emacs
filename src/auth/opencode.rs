@@ -135,11 +135,21 @@ fn verification_url(value: &str) -> anyhow::Result<reqwest::Url> {
     );
     Ok(url)
 }
-pub(super) async fn login() -> anyhow::Result<Credential> {
+
+pub(super) async fn login(
+    show: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<Credential> {
+    login_at(SERVER, show).await
+}
+
+async fn login_at(
+    server: &str,
+    show: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<Credential> {
     let http = client()?;
     let value = post(
         &http,
-        SERVER,
+        server,
         "/auth/device/code",
         json!({
             "client_id": CLIENT_ID, "supports_org_scope": true,
@@ -148,14 +158,10 @@ pub(super) async fn login() -> anyhow::Result<Credential> {
     .await?;
     let device: Device = serde_json::from_value(value)?;
     let url = verification_url(&device.verification_uri_complete)?;
-    println!(
-        "OpenCode Console device login\nOpen: {url}\nCode: {}\nWaiting for authorization...",
-        device.user_code
-    );
-    let _ = open_url(url.as_str());
-    let token = poll(&http, SERVER, &device).await?;
+    show(url.as_str(), &device.user_code)?;
+    let token = poll(&http, server, &device).await?;
     let user: Value = http
-        .get(format!("{SERVER}/api/user"))
+        .get(format!("{server}/api/user"))
         .bearer_auth(&token.access_token)
         .send()
         .await?
@@ -163,7 +169,7 @@ pub(super) async fn login() -> anyhow::Result<Credential> {
         .json()
         .await?;
     let orgs: Vec<Value> = http
-        .get(format!("{SERVER}/api/orgs"))
+        .get(format!("{server}/api/orgs"))
         .bearer_auth(&token.access_token)
         .send()
         .await?

@@ -273,24 +273,43 @@ pub fn auth_path() -> PathBuf {
     crate::session::storage::config_path().join("auth.json")
 }
 
+/// Keep polling, token exchange and persistence on the executing host. Only
+/// the public verification URL and user-facing code go to the frontend.
+pub async fn login_device(
+    provider: &str,
+    show: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let provider = normalize_auth_provider(provider)?;
+    let credential = if provider == opencode::PROVIDER {
+        StoredCredential::OpenCodeOAuth(opencode::login(show).await?)
+    } else {
+        StoredCredential::OAuth(login_openai_codex_device(show).await?)
+    };
+    set_stored_credential(provider, credential)
+}
+
 pub async fn login_provider(provider: &str, device: bool) -> anyhow::Result<()> {
     let provider = normalize_auth_provider(provider)?;
-    if provider == opencode::PROVIDER {
-        let credential = opencode::login().await?;
-        set_stored_credential(provider, StoredCredential::OpenCodeOAuth(credential))?;
-        println!(
-            "logged in to {provider}; credentials saved to {}",
-            auth_path().display()
-        );
-        return Ok(());
-    }
-
-    let credential = if device {
-        login_openai_codex_device().await?
+    if device || provider == opencode::PROVIDER {
+        login_device(provider, |url, code| {
+            let name = if provider == opencode::PROVIDER {
+                "OpenCode Console"
+            } else {
+                "OpenAI Codex"
+            };
+            println!(
+                "{name} device login\nOpen: {url}\nCode: {code}\nWaiting for authorization..."
+            );
+            if provider == opencode::PROVIDER {
+                let _ = open_url(url);
+            }
+            Ok(())
+        })
+        .await?;
     } else {
-        login_openai_codex_browser().await?
-    };
-    set_stored_credential(provider, StoredCredential::OAuth(credential))?;
+        let credential = login_openai_codex_browser().await?;
+        set_stored_credential(provider, StoredCredential::OAuth(credential))?;
+    }
     println!(
         "logged in to {provider}; credentials saved to {}",
         auth_path().display()
@@ -588,12 +607,11 @@ async fn login_openai_codex_browser() -> anyhow::Result<CodexOAuthCredential> {
     exchange_authorization_code(&code, &flow.verifier, OPENAI_CODEX_REDIRECT_URI).await
 }
 
-async fn login_openai_codex_device() -> anyhow::Result<CodexOAuthCredential> {
+async fn login_openai_codex_device(
+    show: impl FnOnce(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<CodexOAuthCredential> {
     let device = start_openai_codex_device_auth().await?;
-    println!("OpenAI Codex device login");
-    println!("Open: {}", OPENAI_CODEX_DEVICE_VERIFICATION_URI);
-    println!("Code: {}", device.user_code);
-    println!("Waiting for authentication...");
+    show(OPENAI_CODEX_DEVICE_VERIFICATION_URI, &device.user_code)?;
     let code = poll_openai_codex_device_auth(&device).await?;
     exchange_authorization_code(
         &code.authorization_code,

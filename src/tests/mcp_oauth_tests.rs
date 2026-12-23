@@ -214,6 +214,10 @@ fn spawn_mock_auth_server(requests: usize) -> (String, std::thread::JoinHandle<(
                     "201 Created",
                     r#"{"client_id":"mock-client","client_id_issued_at":1,"client_name":"zerostack","redirect_uris":["http://127.0.0.1:8970/callback"],"token_endpoint_auth_method":"none","grant_types":["authorization_code"],"response_types":["code"]}"#.to_string(),
                 ),
+                "/api/mcp/token" => (
+                    "200 OK",
+                    r#"{"access_token":"mock-access","refresh_token":"mock-refresh","token_type":"Bearer","expires_in":3600}"#.to_string(),
+                ),
                 _ => ("404 Not Found", "{}".to_string()),
             };
 
@@ -261,4 +265,56 @@ async fn begin_login_discovers_metadata_and_builds_pkce_url() {
     );
 
     handle.join().unwrap();
+}
+
+#[test]
+fn reject_misdirected_or_malformed_callbacks() {
+    for line in [
+        "GET /other?code=a&state=b HTTP/1.1",
+        "POST /callback?code=a&state=b HTTP/1.1",
+        "GET /callback?code=a&state=b HTTP/1.1\r\nCookie: unrelated",
+        "GET /callback?code=&state=b HTTP/1.1",
+        "GET /callback?code=a&state= HTTP/1.1",
+        "GET /callback?code=a&state=b&state=c HTTP/1.1",
+        "GET /callback?code=a&state=b&iss=first&iss=second HTTP/1.1",
+    ] {
+        assert!(oauth::parse_callback(line).is_err(), "{line}");
+    }
+}
+
+#[tokio::test]
+async fn relayed_login_validates_state_and_saves_tokens_on_the_originating_host() {
+    use crate::session::storage;
+    let root = std::env::temp_dir().join(format!("zs-oauth-{}", uuid::Uuid::new_v4()));
+    let original = storage::set_test_data_dir(Some(root.clone()));
+    let file = root.join("mcp-oauth/mock.json");
+    for valid in [false, true] {
+        let (base, handle) = spawn_mock_auth_server(if valid { 5 } else { 4 });
+        let login = oauth::begin_login("mock", &format!("{base}/mcp"), &OAuthSettings::default())
+            .await
+            .unwrap();
+        let url = reqwest::Url::parse(&login.auth_url).unwrap();
+        let (_, state) = url.query_pairs().find(|(k, _)| k == "state").unwrap();
+        let state = if valid { state.as_ref() } else { "wrong" };
+        let line = format!("GET /callback?state={state}&code=abc&iss={base}/api HTTP/1.1");
+        let result = login.finish_relay(&line).await;
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        assert_eq!(file.exists(), valid);
+        handle.join().unwrap();
+    }
+    storage::set_test_data_dir(original);
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("mock-refresh")
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
