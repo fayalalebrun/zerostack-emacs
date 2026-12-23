@@ -34,6 +34,20 @@ on disk but are no longer loaded or regenerated.
 client appearance. The old Rust color, theme and status bar settings no longer
 apply. Worktrees no longer merge on exit.
 
+## Personal agent
+
+`[agent]` is global-only. `host` defaults to `"localhost"`; set it to an
+alias enabled under `[board]` to keep your personal session and tracks on
+that machine. An attached Emacs client forwards approved proposals from coding
+sessions to this owner. Only the owner runs the optional clock.
+
+On the owner, `collect-from = ["coding"]` under `[agent]` enables collection
+from a trusted source while Emacs is offline. The alias must also be enabled
+under the owner's `[board]` and reachable via SSH **from the owner**. Collection
+from other hosts is off by default. `[agent.check-tools]` maps MCP server names
+to the exact tool names trusted for unattended reads. No tools are granted by
+default. See [Tracks](TRACKS.md) for examples, permissions and timer setup.
+
 ## SSH hosts for the Emacs board
 
 Remote support is off by default. To enable it, add this table to your **global**
@@ -77,8 +91,11 @@ the same version. See [Remote sessions](COMMANDS.md#remote-sessions-in-emacs).
 A project can override the global config with `.zerostack/config.toml` in the
 working directory. The file is optional. At startup it merges over the global
 config: keys it sets win, tables such as `quick_models` and `mcp_servers` merge
-per key, and keys it leaves out keep the global value. Every mode reads it, so
-`-p`, `--loop`, and terminal and graphical Emacs sessions use the same rules.
+per key, and keys it leaves out keep the global value. `[agent]`, `[board]`
+and `track_propose` permission rules are global-only. `-p`, `--loop`, and
+terminal and graphical Emacs sessions use the same rules. The personal agent's
+working directory ignores the project override entirely, including any local
+changes to MCP server definitions.
 
 The override is trusted like the global config, so it can change the security
 mode or the permission rules. zerostack prints a note on stderr when it applies
@@ -511,7 +528,8 @@ config selects Fast mode. This avoids an implicit increase in their credit use.
 Permission actions are lowercase strings: `allow`, `ask`, or `deny`. Each tool
 rule can be a single action or an object mapping patterns to actions. Supported
 permission tool keys are `bash`, `read`, `write`, `edit`, `grep`, `find_files`,
-`list_dir`, `todo_write`, and `code_search`. MCP-backed tools are checked under
+`list_dir`, `todo_write`, `code_search`, `track_propose`, `track_create` and
+`track_update`. MCP-backed tools are checked under
 `mcp_tool:{server_name}:{tool_name}`. Use `"*"` for the default action,
 `external_directory` for absolute-path rules outside the working directory, and
 `doom_loop` for repeated identical tool calls (default: `ask`). If `bash` is
@@ -519,6 +537,14 @@ omitted, zerostack installs its built-in safe bash allow/deny rules.
 Calls that permission rules allow stay allowed when repeated. They do not produce
 loop coaching messages. The `doom_loop` action applies only to calls that would
 otherwise require approval.
+
+Track mutations ask by default in standard mode. `track_propose` can send data
+from the coding machine to the personal agent, so even `yolo` alone doesn't
+authorize it. An explicit `track_propose = "allow"` in the source's global
+`[permission]` grants unattended proposals in modes that apply those rules.
+Use this only if you trust the source to send drafts without your review. Use
+`"deny"` to block the tool. Rules match the tool's serialized JSON arguments.
+These permissions don't grant any scheduled investigation tools.
 
 There are two config fields for controlling permissions by pattern:
 

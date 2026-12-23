@@ -18,6 +18,9 @@ Single crate, no workspace. The Emacs client lives in `emacs/`; Rust lives in `s
 | `emacs/zerostack.el` | The single interactive client: chat, history, dashboard, commands, and optional graphical widgets |
 | `src/extras/emacs.rs` | Native session daemon, streaming, questions, compaction, and transcript rendering |
 | `src/extras/session_cli.rs` | Terminal bootstrap, daemon lifecycle and headless session launch |
+| `src/extras/tracks/` | Personal agent routing, JSON responsibilities, scheduling and interactive tools |
+| `src/extras/tracks/handoff.rs` | Durable coding-session outbox, owner import, receipts and optional SSH collection |
+| `src/extras/emacs/imp/tracks.rs` | Session-scoped proposals, idle-only wake protocol and isolated background investigations |
 | `src/context/` | Skills and project instruction loading |
 | `src/config/` | Configuration: `load.rs` (TOML/JSON from disk+env, project-local `.zerostack/config.toml` override, unknown-key warnings), `types.rs` (QuickModel, CustomProvider, EditSystem) |
 | `src/logging.rs` | Tracing setup, optional log file, and the panic hook that writes crash reports under the data directory |
@@ -51,6 +54,24 @@ The agent runner streams events to the daemon, which checks permissions,
 persists the session and sends rendered lines to attached clients. Side
 questions use a separate read-only runner. Closing a client leaves the daemon
 and queue running. Worktree merges require an explicit user action.
+
+### Personal agent and Tracks
+
+An ordinary interactive turn can propose a follow-up, not manage personal
+tracks. The daemon checks permission, binds the proposal to its session and
+saves it in `track-handoffs.json`. An attached Emacs client relays it using
+the client's global owner setting. Independently, the owner's `track run-due`
+can pull from explicitly trusted board hosts. Both paths use the same locked
+import: the proposal UUID becomes the track UUID, the original draft digest
+identifies retries independently of later edits, and only a committed track
+gets a receipt. No store lock spans an SSH call.
+
+One host owns `tracks.json` and one persistent personal session. That session
+can create and manage tracks directly. An optional timer collects proposals,
+posts deterministic reminders, then submits at most one due investigation.
+The idle personal daemon claims the work and runs a bounded turn with isolated
+history and only explicitly granted read-only MCP tools. Only the current run
+ID can commit a result. Busy or interrupted work remains due.
 
 ## Design Decisions
 

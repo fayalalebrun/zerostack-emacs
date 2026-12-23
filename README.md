@@ -243,6 +243,12 @@ start at `origin/HEAD`, with a default path named `<repo>_<branch>`. Config
 buttons update the persisted provider/model defaults, `s` stops a live session
 process, and `x` moves a worktree/session to trash after confirmation.
 
+Ask in chat, “Keep an eye on this PR and let me know if anyone requests changes.”
+The assistant hands the follow-up to your personal agent as a track. On the
+board, `a` opens the personal chat and `t` manages an existing track. One optional
+timer runs reminders and approved checks locally or on a trusted SSH host.
+See [Personal agent and Tracks](docs/TRACKS.md) for setup and offline delivery.
+
 The Nix dev shell includes Emacs with SVG image support plus TeX/dvisvgm.
 LaTeX spans are rendered by zerostack into ephemeral SVG artifacts and displayed
 strictly in-place in the chat buffer. The source `.tex` artifact remains

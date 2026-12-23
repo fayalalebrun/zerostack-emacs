@@ -198,7 +198,7 @@ fn warn_unknown_keys(source: &str, file: &serde_json::Value, cfg: &Config) {
 
 /// Merge `.zerostack/config.toml` over the global config when it exists.
 ///
-/// Except for board SSH settings, the local file can set any key,
+/// Except for board and personal agent settings, the local file can set any key,
 /// including `yolo` or permission rules — so a note is printed whenever an
 /// override is applied.
 fn apply_local_override(cfg: &mut Config) {
@@ -252,6 +252,25 @@ pub fn merge_config_override(base: &Config, local_toml: &str) -> Result<Config, 
     // enable that, redirect it, or select a local file for upload.
     if let Some(fields) = local_json.as_object_mut() {
         fields.remove("board");
+        fields.remove("agent");
+        // A checkout cannot grant itself unattended handoffs to another
+        // machine, including via the pattern-list shortcuts.
+        for key in [
+            "permission",
+            "permission-regex",
+            "permission-allow",
+            "permission-ask",
+            "permission-deny",
+        ] {
+            if let Some(map) = fields.get_mut(key).and_then(|v| v.as_object_mut()) {
+                map.remove("track_propose");
+                for name in ["allow_entries", "ask_entries", "deny_entries"] {
+                    if let Some(entries) = map.get_mut(name).and_then(|v| v.as_object_mut()) {
+                        entries.remove("track_propose");
+                    }
+                }
+            }
+        }
     }
     // `Config` skips `None` fields when serializing, so the base JSON holds
     // exactly the keys that are set and the local JSON exactly the keys the
@@ -334,7 +353,15 @@ pub fn load() -> (Config, bool) {
 
     // Project-local override, applied before MCP defaults so a local file can
     // switch a default server on.
-    apply_local_override(&mut cfg);
+    // The personal daemon must not run a checkout's MCP command under a
+    // globally trusted server name, even if a local file appears in its cwd.
+    #[cfg(unix)]
+    let personal = crate::extras::tracks::in_agent_directory();
+    #[cfg(not(unix))]
+    let personal = false;
+    if !personal {
+        apply_local_override(&mut cfg);
+    }
 
     #[cfg(feature = "mcp")]
     inject_mcp_defaults(&mut cfg);

@@ -1,10 +1,12 @@
 #[cfg(unix)]
 mod imp {
     mod commands;
+    mod tracks;
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Instant;
+    pub use tracks::wake_track;
 
     use anyhow::Context as _;
     use compact_str::CompactString;
@@ -101,6 +103,8 @@ mod imp {
 
     struct Server {
         html_clients: Mutex<Vec<html::Client>>,
+        track_clients: Mutex<Vec<mpsc::Sender<String>>>,
+        track_ack: tokio::sync::Notify,
         tool_render_lock: Mutex<()>,
         activity: Mutex<ActivityState>,
         client: Mutex<AnyClient>,
@@ -706,7 +710,7 @@ mod imp {
     #[allow(clippy::too_many_arguments)]
     pub async fn serve(
         client: AnyClient,
-        cli: Cli,
+        mut cli: Cli,
         cfg: Config,
         context: ContextFiles,
         session: Session,
@@ -716,6 +720,10 @@ mod imp {
         sandbox: Sandbox,
         status_signals: Option<StatusSignals>,
     ) -> anyhow::Result<()> {
+        let owner = crate::extras::tracks::personal_lock(&session.id, &cfg)?;
+        if owner.is_some() {
+            cli.agent_role = crate::cli::AgentRole::Personal;
+        }
         let (server, registration, listener) = create_server(
             client,
             cli,
@@ -906,6 +914,8 @@ mod imp {
         let registry_dir = registration.dir.clone();
         let server = Arc::new(Server {
             html_clients: Mutex::default(),
+            track_clients: Mutex::default(),
+            track_ack: tokio::sync::Notify::new(),
             tool_render_lock: Mutex::new(()),
             activity: Mutex::new(ActivityState::default()),
             client: Mutex::new(client),
@@ -968,6 +978,10 @@ mod imp {
             Some(text) => format!("(prompt :request 1 :text {})\n", sexp_quote(text)),
             None => "(hello :request 1)\n".to_string(),
         };
+        request_at(path, command).await
+    }
+
+    async fn request_at(path: &Path, command: String) -> anyhow::Result<String> {
         tokio::time::timeout(Duration::from_secs(10), async {
             let mut stream = tokio::net::UnixStream::connect(path).await?;
             stream.write_all(command.as_bytes()).await?;
@@ -1488,6 +1502,11 @@ mod imp {
             .lock()
             .await
             .retain(|c| !c.same_channel(&html_tx));
+        server
+            .track_clients
+            .lock()
+            .await
+            .retain(|c| !c.same_channel(&client_tx));
         drop(html_rx);
         drop(pending);
         event_task.abort();
@@ -1530,6 +1549,8 @@ mod imp {
                 commands::handle(&server, &cmd, out).await
             }
             "prompt" => handle_prompt(server.clone(), &cmd, out).await,
+            "track-check" => tracks::handle(&server, &cmd, out).await,
+            "track-ack" | "track-retry" => tracks::handle_relay(&server, &cmd, out).await,
             "compact" => handle_compact(&server, &cmd, out).await,
             "rewind" => handle_rewind(&server, &cmd, out).await,
             "fork" => handle_fork(&server, &cmd, out).await,
@@ -1648,6 +1669,18 @@ mod imp {
         pending.sort_unstable_by_key(|(id, _)| *id);
         for (_, (event, fields)) in pending {
             out.send(server.event_form(event, fields).await).await?;
+        }
+        if cmd.name == "attach"
+            && !server.read_only
+            && server.cli.agent_role == crate::cli::AgentRole::Ordinary
+            && atom_arg(cmd, "handoffs").as_deref() == Some("t")
+        {
+            {
+                let mut clients = server.track_clients.lock().await;
+                clients.retain(|c| !c.same_channel(out));
+                clients.push(out.clone());
+            }
+            tracks::replay(server, out).await?;
         }
         crate::startup_profile::mark("emacs:attach_sent");
         spawn_session_latex_render(Arc::clone(server), cols);
@@ -2088,7 +2121,20 @@ mod imp {
         cmd: &Command,
         out: &mpsc::Sender<String>,
     ) -> anyhow::Result<()> {
-        let tools = builtin_tool_names(&server.cfg);
+        let mut tools = builtin_tool_names(&server.cfg);
+        if !server.read_only && !server.cli.resolve_no_tools(&server.cfg) {
+            match server.cli.agent_role {
+                crate::cli::AgentRole::Ordinary => tools.push("track_propose"),
+                crate::cli::AgentRole::Personal => tools.extend([
+                    "track_create",
+                    "track_history",
+                    "track_list",
+                    "track_update",
+                ]),
+                crate::cli::AgentRole::TrackCheck => {}
+            }
+            tools.sort_unstable();
+        }
         let lines = std::iter::once("Built-in tools:".to_string())
             .chain(tools.iter().map(|name| format!("  - {name}")))
             .collect::<Vec<_>>()
@@ -4086,25 +4132,26 @@ mod imp {
             }
 
             let html_client = server.html_clients.lock().await.last().cloned();
-            html::CLIENT
+            let build = build_agent(
+                model,
+                &turn_cli,
+                &server.cfg,
+                &context,
+                server.permission.clone(),
+                server.ask_tx.clone(),
+                server.sandbox.clone(),
+                reasoning_enabled,
+                reasoning_effort.as_deref(),
+                temperature,
+                extra_body,
+                service_tier,
+                #[cfg(feature = "mcp")]
+                mcp_guard.as_ref(),
+            );
+            crate::extras::tracks::tools::PROPOSER
                 .scope(
-                    html_client,
-                    build_agent(
-                        model,
-                        &turn_cli,
-                        &server.cfg,
-                        &context,
-                        server.permission.clone(),
-                        server.ask_tx.clone(),
-                        server.sandbox.clone(),
-                        reasoning_enabled,
-                        reasoning_effort.as_deref(),
-                        temperature,
-                        extra_body,
-                        service_tier,
-                        #[cfg(feature = "mcp")]
-                        mcp_guard.as_ref(),
-                    ),
+                    tracks::proposer(&server),
+                    html::CLIENT.scope(html_client, build),
                 )
                 .await
         };
@@ -11367,6 +11414,119 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn track_proposal_roundtrip_and_detached_replay() {
+            use crate::extras::tracks::{handoff, tests::Isolated};
+            let _dir = Isolated::new();
+            let (server, _registration, _listener) = test_server(Arc::default());
+            assert!(tracks::proposer(&server).is_some());
+            let id = server.current_session_id().await;
+            let args = serde_json::json!({"title":"Review", "instructions":"Watch https://example.org/review/1\nDo not send messages", "at":"2h"});
+            let detached = tracks::propose(&server, args.clone()).await.unwrap();
+            assert_eq!(detached["status"], "pending");
+            let (tx, mut rx) = mpsc::channel(16);
+            let attach = parse_command("(attach :request 1 :handoffs t)").unwrap();
+            handle_command(server.clone(), attach, &tx).await;
+            let read = |event: String| {
+                let event = parse_command(&event).unwrap();
+                assert_eq!(string_arg(&event, "session").unwrap(), id);
+                let proposal: handoff::Proposal =
+                    serde_json::from_str(&string_arg(&event, "proposal").unwrap()).unwrap();
+                assert_eq!(proposal.session.to_string(), id);
+                parse_command(&format!(
+                    "(track-ack :id {})",
+                    sexp_quote(&proposal.id.to_string())
+                ))
+                .unwrap()
+            };
+            let event = loop {
+                let event = rx.try_recv().unwrap();
+                if event.contains(":type track-handoff") {
+                    break event;
+                }
+            };
+            assert!(event.contains(detached["proposal_id"].as_str().unwrap()));
+            handle_command(server.clone(), read(event), &tx).await;
+            assert!(handoff::pending(id.parse().unwrap()).unwrap().is_empty());
+            let (result, _) = tokio::join!(tracks::propose(&server, args), async {
+                let event = rx.recv().await.unwrap();
+                handle_command(server.clone(), read(event), &tx).await;
+            });
+            let created = result.unwrap();
+            assert_eq!(created["status"], "created");
+            assert!(created["track_id"].is_string());
+            assert!(handoff::pending(id.parse().unwrap()).unwrap().is_empty());
+            assert!(
+                !crate::session::storage::data_dir()
+                    .join("tracks.json")
+                    .exists()
+            );
+            // No capabilities on subagent attachments or background turns.
+            let (mut other, _registration, _listener) = test_server_mode(Arc::default(), true);
+            assert!(tracks::proposer(&other).is_none());
+            let state = Arc::get_mut(&mut other).unwrap();
+            state.read_only = false;
+            state.cli.agent_role = crate::cli::AgentRole::TrackCheck;
+            assert!(tracks::proposer(&other).is_none());
+        }
+
+        #[tokio::test]
+        async fn track_wakes_require_the_idle_owner_and_never_consume_chat() {
+            use crate::cli::AgentRole;
+            use crate::extras::tracks::{
+                store::{Autonomy, Fields, Status, Store},
+                tests::Isolated,
+            };
+            let _dir = Isolated::new();
+            let (mut server, _registration, _listener) = test_server(Arc::default());
+            let session_id = server.current_session_id().await;
+            let track = Store::write(|s| {
+                s.agent_session = Some(session_id);
+                s.create(
+                    &Fields {
+                        title: Some("Review".to_owned()),
+                        autonomy: Some(Autonomy::Investigate),
+                        ..Default::default()
+                    },
+                    chrono::Utc::now(),
+                )
+            })
+            .unwrap();
+            let (out, mut replies) = mpsc::channel(4);
+            let wake = || {
+                parse_command(&format!(
+                    "(track-check :request 1 :id {})",
+                    sexp_quote(&track.id)
+                ))
+                .unwrap()
+            };
+            handle_command(server.clone(), wake(), &out).await;
+            assert!(
+                replies
+                    .recv()
+                    .await
+                    .unwrap()
+                    .contains("not the personal agent")
+            );
+            Arc::get_mut(&mut server).unwrap().cli.agent_role = AgentRole::Personal;
+            server.mutable.lock().await.running = true;
+            handle_command(server.clone(), wake(), &out).await;
+            assert!(replies.recv().await.unwrap().contains("busy"));
+            assert!(Store::read().unwrap().tracks[0].run_id.is_none());
+            server.mutable.lock().await.running = false;
+            handle_command(server.clone(), wake(), &out).await;
+            assert!(replies.recv().await.unwrap().contains("accepted"));
+            wait_for_not_running(&server).await;
+            // No approved sources: the daemon must publish a blocker, not
+            // silently consume the obligation or enter its ordinary chat loop.
+            let store = Store::read().unwrap();
+            assert_eq!(store.tracks[0].status, Status::Paused);
+            assert!(store.tracks[0].unread);
+            assert!(server.session.lock().await.messages.is_empty());
+            handle_command(server.clone(), wake(), &out).await;
+            assert!(replies.recv().await.unwrap().contains("skipped"));
+        }
+
+        #[tokio::test]
         async fn read_only_server_rejects_prompt() {
             let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
             let (server, registration, listener) = test_server_mode(prompts.clone(), true);
@@ -11786,6 +11946,8 @@ mod imp {
             let socket_path = registration.socket_path.clone();
             let server = Arc::new(Server {
                 html_clients: Mutex::default(),
+                track_clients: Mutex::default(),
+                track_ack: tokio::sync::Notify::new(),
                 tool_render_lock: Mutex::new(()),
                 activity: Mutex::new(ActivityState::default()),
                 client: Mutex::new(client),
@@ -11897,6 +12059,7 @@ mod imp {
 #[cfg(unix)]
 pub use imp::{
     cli_request, print_archive, print_sessions, serve, serve_subagent, session_socket_path,
+    wake_track,
 };
 
 #[cfg(not(unix))]

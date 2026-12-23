@@ -15,6 +15,7 @@ commands trigger actions. Use `M-RET` to insert a newline.
 | Action | Command menu or key |
 | --- | --- |
 | Browse workspaces, search or stop sessions | `C-c z` |
+| [Personal agent and Tracks](TRACKS.md) | Ask in chat for a follow-up; on the board, `a` opens the personal agent, `t` manages a track |
 | Model, reasoning effort and permissions | `provider`, `model`, `thinking`, `fast`, `mode`, `permission` |
 | Discover or save a model locally | `refresh-models`, `save-model` |
 | Recall a previous prompt without sending | `M-p` (history), `retry` (last prompt) |
@@ -443,7 +444,14 @@ open them explicitly.
 ## Native Emacs Board Snapshot
 
 `zerostack --emacs-board` prints one S-expression and exits without starting an
-agent. It uses the same snapshot as `zerostack board list`.
+agent. It uses the same session snapshot as `zerostack board list`. On Unix,
+the Emacs snapshot adds `:tracks-json` or `:tracks-error` for a local owner,
+or `:agent-host` when the owner is remote. Only the local snapshot selects
+the host. The board keeps a remote owner's last snapshot marked stale on
+connection failure. `zerostack track list` and `zerostack agent status` are
+JSON CLI entry points. Ask the assistant to create a track. In an ordinary
+session a `pending` handoff has not yet been confirmed by the owner; don't
+resubmit it. See [Tracks](TRACKS.md) for delivery and management commands.
 
 The board checks the live daemon sockets and merges the registry entries with
 saved sessions by session ID. If a save replaces a file during the directory

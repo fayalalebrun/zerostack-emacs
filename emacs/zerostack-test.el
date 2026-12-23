@@ -2006,7 +2006,7 @@ postMessage({zsControl:steps.shift()},'*');
                               loop-status loop-stop file-add file-list file-drop-all abort
                               permission-answer list-sessions status timing)))
        (should (equal (nth 0 forms) '(hello :request 1 :protocol 1 :cols 100)))
-       (should (equal (nth 1 forms) '(attach :request 2 :cols 100)))
+       (should (equal (nth 1 forms) '(attach :request 2 :cols 100 :handoffs t)))
        (should (equal (nth 2 forms) '(status :request 3)))
        (should (equal (nth 3 forms) '(render :request 4 :cols 100)))
        (should (equal (nth 4 forms) '(set-view :request 5 :cols 120)))
@@ -4080,6 +4080,141 @@ postMessage({zsControl:steps.shift()},'*');
              (should (equal (buffer-local-value 'zerostack--host b) "lab"))
              (should (equal (buffer-local-value 'default-directory b) "/ssh:lab:/project/"))))
        (mapc #'kill-buffer opened)))))
+
+(ert-deftest zerostack-tracks-only-show-configured-owner-and-retain-stale-findings ()
+  (zerostack-test--with-board-buffer
+    (let* ((data "[{\"id\":\"id-1\",\"title\":\"Review\",\"status\":\"completed\",\"unread\":true,\"history\":[{\"text\":\"First\\nsecond\"}],\"sessions\":[\"abc\"]}]")
+           (machine (make-zerostack-machine :host "lab" :error "offline"
+                                           :snapshot `(zerostack-board :tracks-json ,data
+                                                       :loose-workspaces ((:path "/lab" :sessions ((:id "abc" :title "Source" :cwd "/lab")))))))
+           (zerostack-board--machines (list machine))
+           (zerostack-board--snapshot '(zerostack-board :agent-host "lab" :tracks-json "[{\"title\":\"Wrong local\"}]"))
+           received link)
+      (zerostack-board--render zerostack-board--snapshot)
+      (should (string-match-p "unreachable · stale" (buffer-string)))
+      (should-not (string-match-p "Wrong local" (buffer-string)))
+      (goto-char (point-min)) (search-forward "First second") (backward-char)
+      (should (equal (plist-get (zerostack-board--item-at-point) :host) "lab"))
+      (cl-letf (((symbol-function 'zerostack--agent-host) (lambda () "lab"))
+                ((symbol-function 'zerostack--remote-request)
+                 (lambda (host args _callback &optional _cwd) (setq received (cons host args))))
+                ((symbol-function 'zerostack-board--open-session) (lambda (item) (setq link item)))
+                ((symbol-function 'completing-read) (lambda (&rest _) "dismiss")))
+        (zerostack-board-track-action)
+        (should (equal received '("lab" "--on-agent-host" "track" "dismiss" "id-1")))
+        (unwind-protect
+            (progn
+              (zerostack-board-open-at-point)
+              (with-current-buffer "*zerostack track*"
+                (goto-char (point-min)) (search-forward "Source") (backward-char)
+                (push-button)
+                (should (equal (plist-get link :host) "lab"))
+                (should (equal (plist-get link :id) "abc"))))
+          (when (get-buffer "*zerostack track*") (kill-buffer "*zerostack track*"))))
+      (setf (zerostack-machine-snapshot machine) nil)
+      (zerostack-board--render zerostack-board--snapshot)
+      (should-not (string-match-p "Wrong local\\|First second" (buffer-string))))))
+
+(ert-deftest zerostack-tracks-permission-shows-the-complete-draft ()
+  (zerostack-test--with-buffer
+    (let ((draft (json-serialize (list :at "2h" :instructions
+                                       (concat (make-string 160 ?a) " https://example.org/review/1")))))
+      (zerostack--handle-event `(:type permission-request :request 2 :tool "track_propose" :input ,draft))
+      (should (string-match-p (regexp-quote (concat "Send to personal agent: " draft)) (buffer-string)))
+      (zerostack--handle-event '(:type permission-answered :request 2))
+      (should-not (string-match-p "Send to personal agent:" (buffer-string))))))
+
+(ert-deftest zerostack-tracks-no-manual-creation-ui ()
+  (should-not (lookup-key zerostack-mode-map (kbd "C-c C-t")))
+  (zerostack-test--with-board-buffer
+    (zerostack-board--render '(zerostack-board :tracks-json "[]"))
+    (should-not (string-match-p "T new" (buffer-string)))
+    (should-not (eq (key-binding (kbd "T")) 'zerostack-track-create))))
+
+(ert-deftest zerostack-tracks-relay-uses-local-router-and-correlated-receipt ()
+  (zerostack-test--with-buffer
+    (let ((zerostack--session "source") (zerostack--host "lab")
+          (payload "{\"id\":\"id\",\"session\":\"source\",\"fields\":{\"instructions\":\"'foo'\\n--flag\"}}")
+          request callback retry sent)
+      (setq zerostack--send-function (lambda (line) (push (zerostack-test--decode-line line) sent)))
+      (cl-letf (((symbol-function 'zerostack--remote-request)
+                 (lambda (host args cb &optional _cwd stdin)
+                   (setq callback cb request (list host args stdin))))
+                ((symbol-function 'zerostack-board--refresh-if-visible) #'ignore)
+                ((symbol-function 'zerostack--retry-handoffs) (lambda (reason) (setq retry reason))))
+        (let ((event `(:type track-handoff :session "source" :id "id" :host "untrusted" :proposal ,payload)))
+          (should-error (zerostack--handle-event (plist-put (copy-sequence event) :session "different")))
+          (should-not request)
+          (zerostack--handle-event event)
+          (should (equal request `(nil ("track-handoff" "relay" "source" "--source=lab") ,payload)))
+          (funcall callback "" "offline")
+          (should (equal retry "offline"))
+          (should-not sent)
+          (zerostack--handle-event event)
+          (funcall callback "{\"session\":\"source\",\"track_id\":\"another\"}" nil)
+          (should-not sent)
+          (zerostack--handle-event event)
+          (funcall callback "{\"session\":\"source\",\"track_id\":\"id\"}" nil)
+          (should (equal (caar sent) 'track-ack))
+          (should (equal (plist-get (cdar sent) :id) "id"))
+          (should-not zerostack--handoffs-in-flight))))))
+
+(ert-deftest zerostack-tracks-origin-opens-the-coding-host-not-the-owner ()
+  (zerostack-test--with-board-buffer
+    (let ((zerostack-board--machines
+           (mapcar (lambda (host)
+                     (make-zerostack-machine :host host :snapshot
+                                             `(zerostack-board :loose-workspaces
+                                               ((:path "/proj" :sessions ((:id "abc" :title ,host :cwd "/proj")))))))
+                   '("agent" "coding")))
+          link)
+      (unwind-protect
+          (cl-letf (((symbol-function 'zerostack-board--open-session) (lambda (item) (setq link item))))
+            (zerostack-board--track-details '(:host "agent" :track (:origin (:host "coding" :session "abc"))))
+            (with-current-buffer "*zerostack track*"
+              (goto-char (point-min)) (search-forward "coding · abc") (backward-char)
+              (push-button)
+              (should (equal (plist-get link :host) "coding"))))
+        (when (get-buffer "*zerostack track*") (kill-buffer "*zerostack track*"))))))
+
+(ert-deftest zerostack-tracks-completed-reminders-stay-until-dismissed ()
+  (zerostack-test--with-board-buffer
+    (let ((snapshot '(zerostack-board :tracks-json "[{\"status\":\"completed\",\"title\":\"Seen\",\"unread\":false},{\"status\":\"completed\",\"title\":\"Still due\",\"unread\":true}]")))
+      (zerostack-board--render snapshot)
+      (should-not (string-match-p "Seen" (buffer-string)))
+      (should (string-match-p "Still due" (buffer-string)))
+      (should (string-match-p "Show 1 completed" (buffer-string)))
+      (setq zerostack-board--show-completed t)
+      (zerostack-board--render snapshot)
+      (should (string-match-p "Seen" (buffer-string))))))
+
+(ert-deftest zerostack-tracks-agent-opens-on-target-host ()
+  (zerostack-test--with-board-buffer
+    (let (attachment)
+      (cl-letf (((symbol-function 'zerostack--agent-host) (lambda () "lab"))
+                ((symbol-function 'zerostack--agent-request)
+                 (lambda (host args cb)
+                   (should (equal host "lab"))
+                   (should (equal args '("agent" "start")))
+                   (funcall cb '(:session "abc" :socket "/r/sock" :path "/data/agent"))))
+                ((symbol-function 'zerostack-connect)
+                 (lambda (&rest args) (setq attachment (cons default-directory args)))))
+        (zerostack-agent)
+        (should (equal attachment '("/ssh:lab:/data/agent/" "/r/sock" "Personal agent" "/data/agent" nil "abc")))))))
+
+(ert-deftest zerostack-tracks-watch-only-announces-new-observations ()
+  (let ((zerostack--track-watch-unread nil) (refreshes 0) notices)
+    (cl-letf (((symbol-function 'zerostack-board--refresh-if-visible) (lambda () (cl-incf refreshes)))
+              ((symbol-function 'message) (lambda (fmt &rest args) (push (apply #'format fmt args) notices))))
+      (dolist (time '("first" "first" "next"))
+        (zerostack--track-watch-update `((:id "a" :title "Review" :unread t :history ((:at ,time)))
+                                         (:id "b" :title "Dismissed" :unread nil))))
+      (should (= (length notices) 2))
+      (should (string-match-p "Review" (car notices)))
+      (should-not (string-match-p "Dismissed" (car notices)))
+      (zerostack--track-watch-update nil)
+      (should (= refreshes 3))
+      (should-not zerostack--track-watch-unread))))
 
 (provide 'zerostack-test)
 

@@ -25,6 +25,9 @@ pub mod session_cli;
 #[cfg(unix)]
 pub mod remote;
 
+#[cfg(unix)]
+pub mod tracks;
+
 #[cfg(feature = "veles")]
 pub mod session_search;
 

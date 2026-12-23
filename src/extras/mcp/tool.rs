@@ -229,7 +229,7 @@ impl McpTool {
         self.into_dynamic_named(&name)
     }
 
-    pub(super) fn into_dynamic_named(
+    pub(crate) fn into_dynamic_named(
         self,
         name: &str,
     ) -> Result<DynamicTool, rig::message::EmptyToolName> {

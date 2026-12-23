@@ -3,6 +3,18 @@ use std::collections::HashMap;
 use compact_str::CompactString;
 use serde::{Deserialize, Serialize};
 
+/// Personal agent routing and unattended grants are global-only settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
+pub struct AgentConfig {
+    pub host: Option<String>,
+    /// Explicitly trusted SSH sources for unattended proposal collection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collect_from: Vec<String>,
+    /// Original MCP server name -> exact read-only tools trusted by the user.
+    pub check_tools: HashMap<String, Vec<String>>,
+}
+
 /// SSH destinations must come from the user's global config, not a checkout.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -14,14 +26,18 @@ pub struct BoardConfig {
 }
 
 impl BoardConfig {
+    pub(crate) fn valid_alias(host: &str) -> bool {
+        host.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    }
+
     pub fn hosts(&self) -> impl Iterator<Item = &str> {
-        self.ssh_hosts.iter().map(String::as_str).filter(|host| {
-            self.remote_enabled
-                && host.starts_with(|c: char| c.is_ascii_alphanumeric())
-                && host
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
-        })
+        self.ssh_hosts
+            .iter()
+            .map(String::as_str)
+            .filter(|host| self.remote_enabled && Self::valid_alias(host))
     }
 }
 

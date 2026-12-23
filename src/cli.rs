@@ -4,6 +4,16 @@ use compact_str::CompactString;
 use crate::config;
 use crate::config::types::EditSystem;
 
+/// Only the session daemon chooses a role; prompt text, CLI flags and model
+/// output cannot request different background capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AgentRole {
+    #[default]
+    Ordinary,
+    Personal,
+    TrackCheck,
+}
+
 #[derive(Parser, Debug, Default, Clone)]
 #[command(name = "zerostack", version, about = "Minimal coding agent")]
 pub struct Cli {
@@ -24,6 +34,14 @@ pub struct Cli {
         help = "Run the native Emacs Unix socket protocol for this session"
     )]
     pub emacs: bool,
+
+    /// A forwarded invocation must never hop to a second agent host.
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    pub on_agent_host: bool,
+
+    #[arg(skip)]
+    pub agent_role: AgentRole,
 
     #[cfg(unix)]
     #[arg(long, hide = true)]
@@ -279,6 +297,24 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
+    /// Manage the personal session on the configured agent host
+    #[cfg(unix)]
+    Agent {
+        #[command(subcommand)]
+        command: crate::extras::tracks::AgentCommand,
+    },
+    /// Manage persistent follow-ups and reminders
+    #[cfg(unix)]
+    Track {
+        #[command(subcommand)]
+        command: crate::extras::tracks::TrackCommand,
+    },
+    #[cfg(unix)]
+    #[command(hide = true)]
+    TrackHandoff {
+        #[command(subcommand)]
+        command: crate::extras::tracks::handoff::Command,
+    },
     #[cfg(unix)]
     #[command(hide = true)]
     EmacsRemote {

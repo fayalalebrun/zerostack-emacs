@@ -435,8 +435,29 @@ pub async fn print_board() -> anyhow::Result<()> {
         .flat_map(|board| board.hosts())
         .map(sexp_quote)
         .collect::<Vec<_>>();
-    println!("{}", board_to_sexp(&snapshot, &hosts));
+    #[cfg(unix)]
+    let tracks = track_fields(&cfg);
+    #[cfg(not(unix))]
+    let tracks = String::new();
+    println!("{}", board_to_sexp(&snapshot, &hosts, &tracks));
     Ok(())
+}
+
+// Include tracks in the existing machine snapshot. Do not fetch a second
+// machine here: only the local Emacs client may select a remote snapshot.
+#[cfg(unix)]
+fn track_fields(cfg: &Config) -> String {
+    use crate::extras::tracks;
+    if let Some(host) = tracks::host(cfg) {
+        return format!(" :agent-host {}", sexp_quote(host));
+    }
+    match tracks::store::Store::read() {
+        Ok(store) => format!(
+            " :tracks-json {}",
+            sexp_quote(&serde_json::json!(store.tracks).to_string())
+        ),
+        Err(error) => format!(" :tracks-error {}", sexp_quote(&error.to_string())),
+    }
 }
 
 pub fn relink(
@@ -1204,14 +1225,14 @@ fn socket_alive(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-fn board_to_sexp(snapshot: &BoardSnapshot, hosts: &[String]) -> String {
+fn board_to_sexp(snapshot: &BoardSnapshot, hosts: &[String], tracks: &str) -> String {
     let remotes = if hosts.is_empty() {
         String::new()
     } else {
         format!(" :ssh-hosts ({})", hosts.join(" "))
     };
     format!(
-        "(zerostack-board :version 1{remotes} :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}))",
+        "(zerostack-board :version 1{remotes} :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}){tracks})",
         sexp_quote(&snapshot.provider),
         sexp_quote(&snapshot.model),
         snapshot
@@ -1416,7 +1437,10 @@ mod tests {
         repeated.extend(scan());
         for records in [missed, repeated] {
             let board = collect_board_from(live.clone(), records).unwrap();
-            assert_eq!(board_to_sexp(&board, &[]), board_to_sexp(&expected, &[]));
+            assert_eq!(
+                board_to_sexp(&board, &[], ""),
+                board_to_sexp(&expected, &[], "")
+            );
             let rows = &board.loose_workspaces[0].sessions;
             assert_eq!(rows.len(), 2);
             assert!(rows[0].alive);
@@ -2148,9 +2172,9 @@ mod tests {
             }],
         };
 
-        let remote = board_to_sexp(&snapshot, &[sexp_quote("build-1")]);
+        let remote = board_to_sexp(&snapshot, &[sexp_quote("build-1")], "");
         assert!(remote.contains(":ssh-hosts (\"build-1\")"));
-        let sexp = board_to_sexp(&snapshot, &[]);
+        let sexp = board_to_sexp(&snapshot, &[], "");
         assert!(!sexp.contains(":ssh-hosts"));
         assert!(sexp.starts_with("(zerostack-board :version 1 :provider \"openai-codex\""));
         assert!(sexp.contains(":model \"gpt-5.5\""));

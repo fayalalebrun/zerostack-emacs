@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<CompactString>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<CompactString>,

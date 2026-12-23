@@ -126,7 +126,18 @@ async fn main() -> anyhow::Result<()> {
     crate::startup_profile::mark("config:loaded");
 
     #[cfg(unix)]
+    if matches!(
+        cli.command,
+        Some(cli::Command::Agent { .. } | cli::Command::Track { .. })
+    ) {
+        return extras::tracks::dispatch(&cli, &cfg).await;
+    }
+
+    #[cfg(unix)]
     match &cli.command {
+        Some(cli::Command::TrackHandoff { command }) => {
+            return extras::tracks::handoff::dispatch(command, &cfg);
+        }
         Some(cli::Command::EmacsRemote { host, cwd, args }) => {
             return extras::remote::run(&cfg, host, cwd.as_deref(), args);
         }

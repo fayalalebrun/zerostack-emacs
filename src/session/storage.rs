@@ -79,7 +79,10 @@ pub(crate) fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("file has no parent directory: {}", path.display()))?;
     let temp = dir.join(format!(".{}.tmp", Uuid::new_v4()));
     let result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.write(true).create_new(true).open(&temp)?;
         file.write_all(contents)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)?;
@@ -254,6 +257,19 @@ pub fn find_sessions_by_prefix(prefix: &str) -> anyhow::Result<Vec<Session>> {
     let dir = session_dir();
     if !dir.exists() {
         return Ok(Vec::new());
+    }
+    // A complete UUID is an identity, not a title search. Avoid readdir races
+    // when an active daemon atomically replaces its saved conversation.
+    if Uuid::parse_str(prefix).is_ok_and(|id| id.to_string() == prefix) {
+        match std::fs::read(session_path(prefix)) {
+            Ok(bytes) => {
+                let session: Session = serde_json::from_slice(&bytes)?;
+                anyhow::ensure!(session.id == prefix, "session ID does not match file name");
+                return Ok(vec![session]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
     }
     let lower = prefix.to_lowercase();
     let mut sessions: Vec<Session> = Vec::new();

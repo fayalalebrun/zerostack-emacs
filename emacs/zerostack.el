@@ -245,6 +245,8 @@ math macros while keeping the original LaTeX source and artifact link intact."
   (define-key map (kbd "j") #'zerostack-board-jump)
   (define-key map (kbd "o") #'zerostack-board-open)
   (define-key map (kbd "A") #'zerostack-board-open-attention)
+  (define-key map (kbd "a") #'zerostack-agent)
+  (define-key map (kbd "t") #'zerostack-board-track-action)
   (define-key map (kbd "c") #'zerostack-board-create-at-point)
   (define-key map (kbd "d") #'zerostack-board-set-description-at-point)
   (define-key map (kbd "R") #'zerostack-restart-idle-sessions)
@@ -336,6 +338,7 @@ math macros while keeping the original LaTeX source and artifact link intact."
 (defvar-local zerostack-board--machines nil)
 (defvar-local zerostack-board--collapsed nil)
 (defvar-local zerostack-board--snapshot nil)
+(defvar-local zerostack-board--show-completed nil)
 (defvar-local zerostack-board--fetch-function nil)
 (defvar-local zerostack-board--session-limits nil)
 (defvar-local zerostack-session-search--process nil)
@@ -417,9 +420,10 @@ math macros while keeping the original LaTeX source and artifact link intact."
   (append (list zerostack-command "emacs-remote" host)
           (when cwd (list "--cwd" cwd)) '("--") args))
 
-(defun zerostack--remote-request (host args callback &optional cwd)
+(defun zerostack--remote-request (host args callback &optional cwd input)
   "Run a one-shot command asynchronously.  Call CALLBACK with stdout and error.
-Keep SSH diagnostics separate from the machine-readable output."
+Use the local executable when HOST is nil.  Keep SSH diagnostics separate.
+Optional INPUT goes to stdin, never into command arguments."
   (let ((owner (current-buffer))
         (default-directory (expand-file-name "~" "/"))
         (out (generate-new-buffer " *zerostack remote output*"))
@@ -428,7 +432,8 @@ Keep SSH diagnostics separate from the machine-readable output."
     (condition-case error-data
         (let ((proc (make-process
                      :name (format "zerostack-%s" host) :buffer out :stderr err
-                     :command (zerostack--remote-command host args cwd)
+                     :command (if host (zerostack--remote-command host args cwd)
+                                (cons zerostack-command args))
                      :connection-type 'pipe :coding 'utf-8-unix :noquery t
                      :sentinel
                      (lambda (process event)
@@ -444,6 +449,9 @@ Keep SSH diagnostics separate from the machine-readable output."
                                                     (with-current-buffer err
                                                       (string-trim (buffer-string))))))))
                            (kill-buffer out) (kill-buffer err)))))))
+          (when input
+            (process-send-string proc input)
+            (process-send-eof proc))
           (setq timer (run-at-time 120 nil (lambda ()
                                              (when (process-live-p proc)
                                                (delete-process proc)))))
@@ -1273,6 +1281,264 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
         (cl-incf total)))
     (cons (nconc (nreverse busy) (nreverse others)) total)))
 
+(defvar zerostack--track-watch-timer nil)
+(defvar zerostack--track-watch-process nil)
+(defvar zerostack--track-watch-unread nil)
+(defvar zerostack--track-watch-error nil)
+
+(defun zerostack--track-watch-update (tracks)
+  "Announce newly unread findings without acknowledging them on the host."
+  (let (unread titles)
+    (dolist (track tracks)
+      (when (plist-get track :unread)
+        (let ((key (cons (plist-get track :id)
+                         (plist-get (car (last (plist-get track :history))) :at))))
+          (push key unread)
+          (unless (member key zerostack--track-watch-unread)
+            (push (plist-get track :title) titles)))))
+    (unless (equal unread zerostack--track-watch-unread)
+      (setq zerostack--track-watch-unread unread)
+      (zerostack-board--refresh-if-visible))
+    (when titles
+      (message "Zerostack · %d new track update%s: %s  (C-c z)"
+               (length titles) (if (cdr titles) "s" "")
+               (truncate-string-to-width (string-join (nreverse titles) ", ") 100 nil nil "…")))))
+
+(defun zerostack--track-watch-poll ()
+  ;; Let the local CLI resolve the owner. Never schedule work from Emacs.
+  (unless (process-live-p zerostack--track-watch-process)
+    (with-current-buffer (get-buffer-create " *zerostack track watch*")
+      (setq zerostack--track-watch-process
+            (zerostack--remote-request
+             nil '("track" "list")
+             (lambda (out err)
+               (if err
+                   (unless zerostack--track-watch-error
+                     (setq zerostack--track-watch-error t)
+                     (message "Zerostack track watch: %s" err))
+                 (setq zerostack--track-watch-error nil)
+                 (zerostack--track-watch-update
+                  (plist-get (json-parse-string out :object-type 'plist :array-type 'list
+                                                :null-object nil :false-object nil) :tracks)))))))))
+
+;;;###autoload
+(define-minor-mode zerostack-track-watch-mode
+  "Report new unread track findings in the echo area, polling once a minute.
+This may use SSH. It never runs checks or acknowledges findings."
+  :global t :group 'zerostack
+  (when zerostack--track-watch-timer (cancel-timer zerostack--track-watch-timer))
+  (if zerostack-track-watch-mode
+      (setq zerostack--track-watch-timer (run-at-time 0 60 #'zerostack--track-watch-poll))
+    (when-let* ((buffer (get-buffer " *zerostack track watch*"))) (kill-buffer buffer))
+    (when (process-live-p zerostack--track-watch-process) (delete-process zerostack--track-watch-process))
+    (setq zerostack--track-watch-process nil zerostack--track-watch-timer nil
+          zerostack--track-watch-unread nil zerostack--track-watch-error nil)))
+
+(defun zerostack--agent-host ()
+  "Resolve the global agent host locally, even from a TRAMP buffer."
+  (let ((default-directory (expand-file-name "~" "/")))
+    (with-temp-buffer
+      (unless (zerop (call-process zerostack-command nil t nil "agent" "host"))
+        (user-error "Cannot resolve agent host: %s" (string-trim (buffer-string))))
+      (let ((host (plist-get (json-parse-string (buffer-string) :object-type 'plist) :host)))
+        (unless (stringp host) (user-error "Missing agent host"))
+        (unless (equal host "localhost") host)))))
+
+(defun zerostack--agent-request (host args &optional callback)
+  "Run ARGS on the configured owner HOST, never following a second redirect."
+  (zerostack--remote-request
+   host (cons "--on-agent-host" args)
+   (lambda (output err)
+     (if err (message "Zerostack: %s" err)
+       (let ((result (json-parse-string output :object-type 'plist)))
+         (if callback (funcall callback result)
+           (message "Track %s: %s" (cadr args)
+                    (pcase (plist-get result :dispatch)
+                      ("busy" "agent busy; still due")
+                      ("accepted" "check started")
+                      ("skipped" "no longer due")
+                      (_ "saved")))))
+       (zerostack-board--refresh-if-visible)))))
+
+;;;###autoload
+(defun zerostack-agent ()
+  "Open the persistent personal agent on its configured host."
+  (interactive)
+  (let ((host (zerostack--agent-host)))
+    (zerostack--agent-request
+     host '("agent" "start")
+     (lambda (meta)
+       (zerostack-board--open-session
+        (list :type 'session :title "Personal agent" :host host
+              :id (plist-get meta :session) :socket (plist-get meta :socket)
+              :cwd (plist-get meta :path)))))))
+
+(defun zerostack--track-autonomy ()
+  (completing-read "Autonomy: " '("notify" "investigate") nil t nil nil "notify"))
+
+(defvar-local zerostack--handoffs-in-flight nil)
+(defvar-local zerostack--handoff-retry nil)
+
+(defun zerostack--retry-handoffs (reason)
+  "Ask the same source to replay still-pending drafts after a failed transfer."
+  (unless (timerp zerostack--handoff-retry)
+    (message "Track handoff pending, will retry: %s" reason)
+    (let ((chat (current-buffer)) (connection zerostack--process))
+      (setq zerostack--handoff-retry
+            (run-at-time
+             60 nil
+             (lambda ()
+               (when (buffer-live-p chat)
+                 (with-current-buffer chat
+                   (when (eq connection zerostack--process)
+                     (setq zerostack--handoff-retry nil)
+                     (when (process-live-p connection) (zerostack--request 'track-retry)))))))))))
+
+(defun zerostack--relay-handoff (event)
+  "Relay a permission-checked draft.  Only the local CLI selects the owner."
+  (let* ((connection zerostack--process) (session zerostack--session)
+         (id (plist-get event :id)) (payload (plist-get event :proposal))
+         (draft (and (stringp payload) (<= (string-bytes payload) 131072)
+                     (json-parse-string payload :object-type 'plist))))
+    (unless (and (stringp id) (stringp session) (equal session (plist-get event :session))
+                 (equal id (plist-get draft :id)) (equal session (plist-get draft :session)))
+      (error "Invalid track handoff for this session"))
+    (unless (member id zerostack--handoffs-in-flight)
+      (push id zerostack--handoffs-in-flight)
+      (condition-case problem
+          (zerostack--remote-request
+           nil (append (list "track-handoff" "relay" session)
+                       (when zerostack--host (list (concat "--source=" zerostack--host))))
+           (lambda (out err)
+             (when (and (eq connection zerostack--process) (equal session zerostack--session))
+               (setq zerostack--handoffs-in-flight (delete id zerostack--handoffs-in-flight))
+               (let ((receipt (and (not err) (ignore-errors (json-parse-string out :object-type 'plist)))))
+                 (if (and (equal id (plist-get receipt :track_id))
+                          (equal session (plist-get receipt :session)))
+                     (progn
+                       (zerostack--request 'track-ack :id id)
+                       (zerostack-board--refresh-if-visible))
+                   (zerostack--retry-handoffs (or err "missing owner receipt"))))))
+           nil payload)
+        (error
+         (setq zerostack--handoffs-in-flight (delete id zerostack--handoffs-in-flight))
+         (zerostack--retry-handoffs (error-message-string problem)))))))
+
+(defun zerostack-board--track-time (value)
+  (if value (format-time-string "%Y-%m-%d %H:%M" (date-to-time value)) "never"))
+
+(defun zerostack-board--insert-track (host track)
+  (let* ((status (plist-get track :status))
+         (unread (plist-get track :unread))
+         (latest (car (last (plist-get track :history))))
+         (item (list :type 'track :host host :id (plist-get track :id) :track track)))
+    (zerostack-board--insert-row
+     (format "  %s %s   %s · %s%s%s"
+             (if unread "●" " ") (plist-get track :title) (plist-get track :autonomy)
+             (if (equal status "active")
+                 (concat "next " (zerostack-board--track-time (plist-get track :next_check)))
+               status)
+             (if-let* ((every (plist-get track :interval))) (concat " · every " every) "")
+             (if (plist-get track :run_id) " · pending" ""))
+     (and unread 'zerostack-bold-face) item)
+    (when latest
+      (zerostack-board--insert-row
+       (concat "    " (truncate-string-to-width
+                       (zerostack-board--one-line (plist-get latest :text)) 120 nil nil "…"))
+       'zerostack-muted-face item))))
+
+(defun zerostack-board--insert-tracks (snapshot)
+  "Select one owner's data, even when other machines return their own tracks."
+  (let* ((host (plist-get (cdr snapshot) :agent-host))
+         (machine (and host (zerostack-board--machine host)))
+         (owner (if host (and machine (zerostack-machine-snapshot machine)) snapshot))
+         (data (plist-get (cdr owner) :tracks-json))
+         (err (cond ((and host (not machine)) "host not enabled")
+                    ((and machine (zerostack-machine-error machine))
+                     (if data "unreachable · stale" "unreachable"))
+                    ((plist-get (cdr owner) :agent-host) "not the owner; check remote configuration")
+                    ((plist-get (cdr owner) :tracks-error))
+                    ((and host owner (not data)) "host does not support tracks"))))
+    (when (or host data err)
+      (insert (propertize (concat "Tracks" (if host (concat " · " host) "")) 'face 'zerostack-heading-face)
+              (propertize "   a agent · RET details · t actions" 'face 'zerostack-muted-face))
+      (cond (err (insert (propertize (concat "   " err) 'face 'zerostack-error-face)))
+            ((not owner) (insert "   connecting…")))
+      (insert "\n")
+      (when data
+        (condition-case problem
+            (let* ((tracks (json-parse-string data :object-type 'plist :array-type 'list
+                                             :null-object nil :false-object nil))
+                   (done 0))
+              (dolist (track tracks)
+                (if (and (equal (plist-get track :status) "completed")
+                         (not (plist-get track :unread)) (not zerostack-board--show-completed))
+                    (cl-incf done)
+                  (zerostack-board--insert-track host track)))
+              (when (or (> done 0) zerostack-board--show-completed)
+                (insert-text-button (if zerostack-board--show-completed "  Hide completed"
+                                      (format "  Show %d completed" done))
+                                    'follow-link t 'action
+                                    (lambda (_)
+                                      (setq zerostack-board--show-completed (not zerostack-board--show-completed))
+                                      (zerostack-board--redraw)))
+                (insert "\n")))
+          (error (insert (format "  Invalid tracks: %s\n" (error-message-string problem))))))
+      (insert "\n"))))
+
+(defun zerostack-board--track-link (host id)
+  "Link only to an existing session on the indicated machine in this board."
+  (let* ((machine (and host (zerostack-board--machine host)))
+         (zerostack-board--snapshot (if host (and machine (zerostack-machine-snapshot machine))
+                                     zerostack-board--snapshot))
+         (zerostack--host host)
+         (session (cl-find id (zerostack-board--all-sessions)
+                           :key (lambda (s) (plist-get s :id)) :test #'equal))
+         (label (format "%s · %s" (or host "localhost") id)))
+    (if session
+        (let ((link (zerostack-board--session-item session nil)))
+          (with-current-buffer standard-output
+            (insert-text-button (format "%s  %s" label (plist-get link :title))
+                                'follow-link t 'action (lambda (_) (zerostack-board--open-session link)))))
+      (princ (concat "Linked session unavailable: " label)))
+    (princ "\n")))
+
+(defun zerostack-board--track-details (item)
+  (let ((track (plist-get item :track)) (host (plist-get item :host)))
+    (with-help-window "*zerostack track*"
+      (princ (format "%s  ·  %s  ·  %s\n%s on %s\n\n%s\n\nLast check: %s   Interval: %s\n"
+                     (plist-get track :title) (plist-get track :status) (plist-get track :autonomy)
+                     (plist-get track :id) (or host "localhost") (plist-get track :instructions)
+                     (zerostack-board--track-time (plist-get track :last_check))
+                     (or (plist-get track :interval) "once")))
+      (when-let* ((origin (plist-get track :origin))
+                  (source (plist-get origin :host)))
+        (zerostack-board--track-link (unless (equal source "localhost") source)
+                                     (plist-get origin :session)))
+      (dolist (id (plist-get track :sessions))
+        (zerostack-board--track-link host id))
+      (dolist (entry (reverse (plist-get track :history)))
+        (princ (format "\n%s\n%s\n" (zerostack-board--track-time (plist-get entry :at)) (plist-get entry :text)))))))
+
+(defun zerostack-board-track-action ()
+  "Check, edit, snooze or change the state of the track at point."
+  (interactive)
+  (let* ((item (zerostack-board--item-at-point)) (track (plist-get item :track)))
+    (unless track (user-error "Select a track first"))
+    (let* ((host (zerostack--agent-host))
+           (action (completing-read "Track: " '("check" "dismiss" "snooze" "pause" "resume" "complete"
+                                                "autonomy" "interval" "instructions" "title") nil t))
+           (edit (member action '("autonomy" "interval" "instructions" "title")))
+           (args (list "track" (if edit "update" action) (plist-get track :id))))
+      (unless (equal host (plist-get item :host)) (user-error "Agent host changed; refresh the board"))
+      (zerostack--agent-request
+       host (append args
+                    (cond ((equal action "snooze") (list (read-string "Until (2h, 1d, RFC 3339): ")))
+                          (edit (list (concat "--" action "="
+                                              (if (equal action "autonomy") (zerostack--track-autonomy)
+                                                (read-string (concat action ": ")
+                                                             (plist-get track (intern (concat ":" action))))))))))))))
+
 (defun zerostack-board--render (snapshot)
   "Render board SNAPSHOT as a tree."
   (unless (eq (car-safe snapshot) 'zerostack-board)
@@ -1285,6 +1551,7 @@ TOTAL counts only items subject to pagination, not those matching PREDICATE."
       (insert (propertize "Local defaults  " 'face 'zerostack-muted-face)))
     (zerostack-board--insert-config-controls snapshot)
     (insert "\n")
+    (zerostack-board--insert-tracks snapshot)
     (if (not zerostack-board--machines)
         (zerostack-board--insert-tree snapshot)
       (insert (propertize "TAB fold machine  ·  c on an SSH host selects a directory  ·  R restarts idle sessions on one machine\n"
@@ -2023,6 +2290,7 @@ Return non-nil when DIRECTORY was newly added."
   "Open board ITEM, using its host even for a collapsed child."
   (pcase (plist-get item :type)
     ('machine (zerostack-board-toggle-machine))
+    ('track (zerostack-board--track-details item))
     ((or 'project 'worktree 'workspace)
      (if-let* ((child (or (plist-get item :workspace-item) (plist-get item :session-item))))
          (zerostack-board-open-at-point-for-item child)
@@ -2558,7 +2826,8 @@ Return non-nil when DIRECTORY was newly added."
                  :filter #'zerostack--process-filter
                  :sentinel #'zerostack--process-sentinel
                  :noquery t))))
-    (setq zerostack--process proc)
+    (when (timerp zerostack--handoff-retry) (cancel-timer zerostack--handoff-retry))
+    (setq zerostack--process proc zerostack--handoffs-in-flight nil zerostack--handoff-retry nil)
     (when zerostack--server-process
       (process-put zerostack--server-process 'zerostack-buffer (current-buffer)))
     (zerostack-send-hello)
@@ -3156,7 +3425,7 @@ addEventListener('message',e=>{
   (interactive)
   (apply #'zerostack--send-command 'attach
          :request (zerostack--next-request) :cols zerostack--cols
-         (when (zerostack--html-capable-p) '(:html t)))
+         :handoffs t (when (zerostack--html-capable-p) '(:html t)))
   (zerostack--request-metadata))
 
 (defun zerostack-render ()
@@ -4493,6 +4762,7 @@ _F_ fork        _/_ all commands
 (defun zerostack--handle-event (plist)
   "Handle event PLIST."
   (pcase (plist-get plist :type)
+    ('track-handoff (zerostack--relay-handoff plist))
     ((or 'html_preview 'html_render) (zerostack--html-request plist))
     ('session-render
      (zerostack--clear-render-caches)
@@ -4754,7 +5024,13 @@ _F_ fork        _/_ all commands
     (insert (propertize " " 'read-only t 'rear-nonsticky t))
     (zerostack--insert-permission-button "deny" permission 'deny)
     (unless (string-empty-p input)
-      (insert (propertize (format "  %s" (zerostack--status-text input))
+      ;; The generic status excerpt is too short to review what the assistant
+      ;; will store or send to another machine. Show the complete arguments.
+      (insert (propertize (if (member tool '("track_propose" "track_create" "track_update"))
+                              (concat "\n  " (if (equal tool "track_propose")
+                                                 "Send to personal agent: " "Save: ")
+                                      input)
+                            (format "  %s" (zerostack--status-text input)))
                           'face 'zerostack-muted-face
                           'read-only t
                           'rear-nonsticky t)))))

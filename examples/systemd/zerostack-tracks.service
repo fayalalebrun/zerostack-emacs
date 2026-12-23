@@ -1,0 +1,8 @@
+[Unit]
+Description=Check due Zerostack tracks on the personal agent host
+
+[Service]
+Type=oneshot
+# Adjust this to the stable installation on this host, not an SSH upload.
+ExecStart=%h/.cargo/bin/zerostack track run-due
+UMask=0077

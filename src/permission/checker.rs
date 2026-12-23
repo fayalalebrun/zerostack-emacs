@@ -47,6 +47,9 @@ impl PermissionChecker {
             ("todo_write", &config.todo_write),
             ("code_search", &config.code_search),
             ("mcp_tool", &config.mcp_tool),
+            ("track_create", &config.track_create),
+            ("track_propose", &config.track_propose),
+            ("track_update", &config.track_update),
         ] {
             let Some(tp) = tool_perm else { continue };
             let mut entries = Vec::new();
@@ -54,6 +57,11 @@ impl PermissionChecker {
                 ToolPerm::Simple(action) => {
                     let pat = if is_regex {
                         Pattern::new_regex(".*")
+                    } else if matches!(tool_name, "track_create" | "track_propose" | "track_update")
+                    {
+                        // Track arguments are JSON, not paths. A blanket rule
+                        // must also match references containing slashes (URLs).
+                        Pattern::new("**")
                     } else {
                         Pattern::new("*")
                     };
@@ -199,6 +207,12 @@ impl PermissionChecker {
     fn resolve_check_action(&self, tool: &str, matched: &SmallVec<[Action; 4]>) -> Action {
         let base = matched.last().copied();
         match self.mode {
+            // Handoffs can send data off this machine. A checkout can enable
+            // yolo, but only an explicit grant can authorize a proposal.
+            SecurityMode::Yolo if tool == "track_propose" => base.unwrap_or(Action::Ask),
+            SecurityMode::ReadOnly | SecurityMode::PlanWrite if tool == "track_propose" => {
+                Action::Deny
+            }
             SecurityMode::Restrictive => base.unwrap_or(Action::Ask),
             SecurityMode::ReadOnly | SecurityMode::PlanWrite => base.unwrap_or_else(|| {
                 if self.is_read_tool(tool) {
@@ -214,6 +228,13 @@ impl PermissionChecker {
                     Action::Ask
                 }
             }),
+            // Scheduling persistent work isn't an ordinary session-local edit.
+            SecurityMode::Standard
+                if matches!(tool, "track_create" | "track_propose" | "track_update")
+                    && self.default_action == Action::Allow =>
+            {
+                base.unwrap_or(Action::Ask)
+            }
             SecurityMode::Standard => base.unwrap_or(self.default_action),
             SecurityMode::Yolo => match base {
                 Some(Action::Deny) => Action::Deny,
@@ -309,7 +330,8 @@ impl PermissionChecker {
         if self.allow_all_mcp_calls && tool == "mcp_tool" {
             return CheckResult::Allowed;
         }
-        if self.is_session_allowed(tool, input) {
+        let session_allowed = self.is_session_allowed(tool, input);
+        if session_allowed && !matches!(tool, "track_create" | "track_propose" | "track_update") {
             return CheckResult::Allowed;
         }
         if tool == "mcp_tool"
@@ -331,6 +353,11 @@ impl PermissionChecker {
         }
 
         let action = self.resolve_check_action(tool, &matched);
+        // A previous interactive grant cannot override a current denial
+        // for persistent work, e.g. after switching to read-only mode.
+        if session_allowed && action == Action::Ask {
+            return CheckResult::Allowed;
+        }
         self.doom_loop_check(tool, input, action)
     }
 
