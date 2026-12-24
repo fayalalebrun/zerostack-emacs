@@ -559,6 +559,10 @@ pub struct Session {
     /// persisted.
     #[serde(skip)]
     pub overhead_tokens: u64,
+    /// Immutable model-only prefix for a temporary side chat. Never replay it
+    /// as UI rows, count it as a new turn, or serialize it to a transcript.
+    #[serde(skip)]
+    pub btw_history: Option<std::sync::Arc<Vec<rig::completion::Message>>>,
 }
 
 fn encode_url(value: &str) -> String {
@@ -710,6 +714,7 @@ impl Session {
             reasoning_effort: None,
             service_tier: None,
             overhead_tokens: 0,
+            btw_history: None,
         }
     }
 

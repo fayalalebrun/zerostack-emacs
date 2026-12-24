@@ -1,5 +1,7 @@
 #[cfg(unix)]
 mod imp {
+    mod btw;
+    pub use btw::serve_btw;
     mod commands;
     mod login;
     pub use login::board_login;
@@ -25,7 +27,7 @@ mod imp {
 
     use crate::agent::runner::convert_history;
     use crate::agent::tools::bash::{LiveToolOutputRequest, set_live_tool_output_sender};
-    use crate::agent::tools::html;
+    use crate::agent::tools::{html, shell};
     use crate::cli::Cli;
     use crate::config::{self, Config};
     use crate::context::ContextFiles;
@@ -117,12 +119,14 @@ mod imp {
         permission: Option<PermCheck>,
         ask_tx: Option<AskSender>,
         sandbox: Sandbox,
+        shell: shell::SharedShell,
         status_signals: Option<StatusSignals>,
         #[cfg(feature = "mcp")]
         mcp_manager: Mutex<Option<crate::extras::mcp::McpClientManager>>,
         events: broadcast::Sender<String>,
         mutable: Mutex<MutableState>,
         read_only: bool,
+        btw: bool,
         registry_dir: PathBuf,
         socket_path: PathBuf,
     }
@@ -137,7 +141,6 @@ mod imp {
         // Only ordinary prompts accept follow-ups. Compaction, loops, and
         // subagent finalization have their own drivers and must never queue.
         queue: Option<std::collections::VecDeque<String>>,
-        side_question: Option<tokio::task::AbortHandle>,
 
         seq: u64,
         cols: usize,
@@ -722,11 +725,23 @@ mod imp {
         sandbox: Sandbox,
         status_signals: Option<StatusSignals>,
     ) -> anyhow::Result<()> {
-        let owner = crate::extras::tracks::personal_lock(&session.id, &cfg)?;
-        if owner.is_some() {
-            cli.agent_role = crate::cli::AgentRole::Personal;
-        }
-        let (server, registration, listener) = create_server(
+        let (_owner, registration, registry_dir) = if session.btw_history.is_some() {
+            // No session ownership, listening socket or registry entry. The
+            // source daemon owns both the personal lock and scratch cleanup.
+            let scratch =
+                crate::session::storage::buffer_storage().context("missing side buffer storage")?;
+            (None, None, scratch.clone())
+        } else {
+            let owner = crate::extras::tracks::personal_lock(&session.id, &cfg)?;
+            if owner.is_some() {
+                cli.agent_role = crate::cli::AgentRole::Personal;
+            }
+            let (registration, listener) = Registration::create(&session)?;
+            let dir = registration.dir.clone();
+            (owner, Some((registration, listener)), dir)
+        };
+        let server = create_server(
+            registry_dir,
             client,
             cli,
             cfg,
@@ -737,7 +752,7 @@ mod imp {
             sandbox,
             status_signals,
             false,
-        )?;
+        );
         if !server.cli.no_session {
             crate::session::storage::save_session(&*server.session.lock().await)?;
         }
@@ -757,6 +772,9 @@ mod imp {
         set_live_tool_output_sender(Some(live_output_tx));
         tokio::spawn(live_output_pump(server.clone(), live_output_rx));
 
+        let Some((registration, listener)) = registration else {
+            return btw::serve_client(server).await;
+        };
         eprintln!(
             "zerostack Emacs session {}",
             server.current_session_id().await
@@ -791,7 +809,9 @@ mod imp {
                 .as_millis();
             Duration::from_millis(deadline.saturating_sub(now.min(u64::MAX as u128) as u64))
         });
-        let (server, _registration, listener) = create_server(
+        let (registration, listener) = Registration::create(&session)?;
+        let server = create_server(
+            registration.dir.clone(),
             client,
             cli,
             cfg,
@@ -802,7 +822,7 @@ mod imp {
             sandbox,
             status_signals,
             true,
-        )?;
+        );
         if let Some(permission) = &server.permission {
             let session = server.session.lock().await;
             permission
@@ -896,6 +916,7 @@ mod imp {
 
     #[allow(clippy::too_many_arguments)]
     fn create_server(
+        registry_dir: PathBuf,
         client: AnyClient,
         cli: Cli,
         cfg: Config,
@@ -906,15 +927,18 @@ mod imp {
         sandbox: Sandbox,
         status_signals: Option<StatusSignals>,
         read_only: bool,
-    ) -> anyhow::Result<(Arc<Server>, Registration, UnixListener)> {
+    ) -> Arc<Server> {
         session.initialize_service_tier(&cli, &cfg);
         let initial_reasoning_enabled = session.reasoning_enabled;
         let initial_reasoning_effort = initial_reasoning_effort(&session, &cli);
         session.reasoning_effort = initial_reasoning_effort.clone();
-        let (registration, listener) = Registration::create(&session)?;
-        let socket_path = registration.socket_path.clone();
-        let registry_dir = registration.dir.clone();
-        let server = Arc::new(Server {
+        let btw = session.btw_history.is_some();
+        let socket_path = if btw {
+            PathBuf::new()
+        } else {
+            registry_dir.join("sock")
+        };
+        Arc::new(Server {
             html_clients: Mutex::default(),
             track_clients: Mutex::default(),
             track_ack: tokio::sync::Notify::new(),
@@ -928,13 +952,13 @@ mod imp {
             permission,
             ask_tx,
             sandbox,
+            shell: Default::default(),
             status_signals,
             #[cfg(feature = "mcp")]
             mcp_manager: Mutex::new(None),
             events: broadcast::channel(EVENT_BUFFER).0,
             mutable: Mutex::new(MutableState {
                 queue: None,
-                side_question: None,
                 seq: 0,
                 cols: DEFAULT_COLS,
                 line_count: 0,
@@ -957,10 +981,10 @@ mod imp {
                 finalizing: false,
             }),
             read_only,
+            btw,
             registry_dir,
             socket_path,
-        });
-        Ok((server, registration, listener))
+        })
     }
 
     pub fn session_socket_path(session_id: &str) -> PathBuf {
@@ -1097,6 +1121,10 @@ mod imp {
 
     impl Registration {
         fn create(session: &Session) -> anyhow::Result<(Self, UnixListener)> {
+            anyhow::ensure!(
+                session.btw_history.is_none(),
+                "cannot register a side buffer"
+            );
             let root = sessions_root();
             ensure_private_dir(&runtime_root())?;
             ensure_private_dir(&root)?;
@@ -1258,6 +1286,9 @@ mod imp {
         }
 
         async fn update_meta_from_session(&self) {
+            if self.btw {
+                return;
+            }
             let session = self.session.lock().await;
             let mut meta = SessionMeta::from_session(&session, &self.socket_path);
             meta.fast_mode =
@@ -1414,15 +1445,18 @@ mod imp {
             }
         });
 
-        let _ = client_tx
-            .send(format!(
+        let ready = if server.btw {
+            format!("(ready :protocol {PROTOCOL_VERSION})")
+        } else {
+            format!(
                 "(ready :protocol {} :session {} :pid {} :socket {})",
                 PROTOCOL_VERSION,
                 sexp_quote(&server.current_session_id().await),
                 std::process::id(),
                 sexp_quote(server.socket_path.to_string_lossy().as_ref()),
-            ))
-            .await;
+            )
+        };
+        let _ = client_tx.send(ready).await;
         crate::startup_profile::mark("emacs:client_ready_sent");
 
         // A private connection channel keeps HTML and replies off the broadcast stream.
@@ -1430,6 +1464,7 @@ mod imp {
         let mut pending: Option<(u64, html::Request)> = None;
         let mut next_id = 0u64;
         let mut login = login::Connection::default();
+        let mut side_chats = btw::Connection::default();
         loop {
             let line = tokio::select! {
                 line = reader.next_line() => line,
@@ -1455,6 +1490,13 @@ mod imp {
                         continue;
                     }
                     match parse_command(&line) {
+                        Ok(cmd)
+                            if matches!(cmd.name.as_str(), "btw" | "btw-send" | "btw-close") =>
+                        {
+                            if let Err(e) = side_chats.handle(&server, &cmd, &client_tx).await {
+                                send_error(&client_tx, request_arg(&cmd), &e.to_string()).await;
+                            }
+                        }
                         Ok(cmd) if !server.read_only && login::is_command(&cmd) => {
                             login
                                 .handle(&cmd, &server.cfg, Some(&server), &client_tx)
@@ -1515,6 +1557,7 @@ mod imp {
             .lock()
             .await
             .retain(|c| !c.same_channel(&client_tx));
+        drop(side_chats);
         drop(html_rx);
         drop(pending);
         drop(login);
@@ -1553,12 +1596,12 @@ mod imp {
             "file-drop" => handle_file_drop(&server, &cmd, out).await,
             "file-drop-all" => handle_file_drop_all(&server, &cmd, out).await,
             "file-list" => handle_file_list(&server, &cmd, out).await,
-            "queue" | "rename" | "clear" | "undo" | "retry" | "history" | "mode" | "btw"
-            | "btw-cancel" | "shell-command" | "mcp-login" | "mcp-logout" => {
+            "queue" | "rename" | "clear" | "undo" | "retry" | "history" | "mode"
+            | "shell-command" | "mcp-login" | "mcp-logout" => {
                 commands::handle(&server, &cmd, out).await
             }
             "prompt" => handle_prompt(server.clone(), &cmd, out).await,
-            "track-check" => tracks::handle(&server, &cmd, out).await,
+            "track-check" if !server.btw => tracks::handle(&server, &cmd, out).await,
             "track-ack" | "track-retry" => tracks::handle_relay(&server, &cmd, out).await,
             "compact" => handle_compact(&server, &cmd, out).await,
             "rewind" => handle_rewind(&server, &cmd, out).await,
@@ -1627,10 +1670,7 @@ mod imp {
         const BACKFILL_CHUNK_LINES: usize = 400;
 
         crate::startup_profile::mark("emacs:attach_start");
-        let session_id = server.current_session_id().await;
-        if let Err(e) = crate::extras::emacs_attention::dismiss(&session_id) {
-            tracing::warn!("failed to dismiss Emacs attention marker: {e}");
-        }
+        dismiss_attention_marker(server).await;
         if let Some(cols) = usize_arg(cmd, "cols") {
             server.mutable.lock().await.cols = cols.max(20);
         }
@@ -1689,7 +1729,9 @@ mod imp {
                 clients.retain(|c| !c.same_channel(out));
                 clients.push(out.clone());
             }
-            tracks::replay(server, out).await?;
+            if !server.btw {
+                tracks::replay(server, out).await?;
+            }
         }
         crate::startup_profile::mark("emacs:attach_sent");
         spawn_session_latex_render(Arc::clone(server), cols);
@@ -3366,7 +3408,7 @@ mod imp {
         extra_fields: &str,
     ) {
         if continues_after_auto_compact(outcome) {
-            clear_session_attention(server).await;
+            dismiss_attention_marker(server).await;
             let cols = server.mutable.lock().await.cols;
             let lines = render_session_lines(server, cols).await;
             server
@@ -3796,7 +3838,9 @@ mod imp {
             Some(session_id) => session_id,
             None => server.current_session_id().await,
         };
-        crate::extras::emacs_attention::dismiss(&session_id)?;
+        if !server.btw {
+            crate::extras::emacs_attention::dismiss(&session_id)?;
+        }
         send_ok(
             out,
             request_arg(cmd),
@@ -3877,14 +3921,14 @@ mod imp {
                 state.running = false;
                 state.driver_abort_handle = None;
                 drop(state);
-                mark_session_attention(&server).await;
+                mark_attention(&server, "after turn").await;
                 break;
             };
             state.turn += 1;
             state.last_error = None;
             current_turn = state.turn;
             drop(state);
-            clear_session_attention(&server).await;
+            dismiss_attention_marker(&server).await;
             if is_nudge {
                 server
                     .broadcast_event(
@@ -3957,24 +4001,10 @@ mod imp {
                 ss.send_stop();
             }
             if mark_attention_on_clear {
-                mark_session_attention(&server).await;
+                mark_attention(&server, "after turn").await;
             }
         }
         (cleared_current_turn, response)
-    }
-
-    async fn mark_session_attention(server: &Arc<Server>) {
-        let session_id = server.current_session_id().await;
-        if let Err(e) = crate::extras::emacs_attention::mark(&session_id) {
-            tracing::warn!("failed to mark Emacs attention: {e}");
-        }
-    }
-
-    async fn clear_session_attention(server: &Arc<Server>) {
-        let session_id = server.current_session_id().await;
-        if let Err(e) = crate::extras::emacs_attention::dismiss(&session_id) {
-            tracing::warn!("failed to clear Emacs attention: {e}");
-        }
     }
 
     #[cfg(feature = "loop")]
@@ -4157,6 +4187,7 @@ mod imp {
                 #[cfg(feature = "mcp")]
                 mcp_guard.as_ref(),
             );
+            let build = shell::CHAT_SHELL.scope(server.shell.clone(), build);
             crate::extras::tracks::tools::PROPOSER
                 .scope(
                     tracks::proposer(&server),
@@ -5206,6 +5237,9 @@ mod imp {
     }
 
     async fn dismiss_attention_marker(server: &Arc<Server>) {
+        if server.btw {
+            return;
+        }
         let session_id = server.current_session_id().await;
         if let Err(e) = crate::extras::emacs_attention::dismiss(&session_id) {
             tracing::warn!("failed to dismiss Emacs attention marker: {e}");
@@ -5213,6 +5247,9 @@ mod imp {
     }
 
     async fn mark_attention(server: &Arc<Server>, reason: &str) {
+        if server.btw {
+            return;
+        }
         let session_id = server.current_session_id().await;
         if let Err(e) = crate::extras::emacs_attention::mark(&session_id) {
             tracing::warn!("failed to mark Emacs attention {reason}: {e}");
@@ -5957,7 +5994,7 @@ mod imp {
             }
         }
 
-        if session.messages.is_empty() {
+        if session.messages.is_empty() && session.btw_history.is_none() {
             let cwd = std::env::current_dir().ok();
             let cwd_str = cwd
                 .as_ref()
@@ -9534,7 +9571,6 @@ mod imp {
         fn agent_ended_error_is_only_for_current_running_turn() {
             let mutable = MutableState {
                 queue: None,
-                side_question: None,
                 seq: 0,
                 cols: DEFAULT_COLS,
                 line_count: 0,
@@ -10423,8 +10459,7 @@ mod imp {
         }
 
         #[tokio::test]
-        async fn side_question_is_separate_from_running_turn_and_security_mode_changes_require_idle()
-         {
+        async fn security_mode_changes_require_idle() {
             let (mut server, _registration, _listener) = test_server(Default::default());
             let (permission, _, _) = crate::build_permission_checker(&server.cli, &server.cfg, &[]);
             Arc::get_mut(&mut server).unwrap().permission = permission;
@@ -10444,17 +10479,6 @@ mod imp {
                 server.permission.as_ref().unwrap().lock().unwrap().mode(),
                 crate::permission::SecurityMode::ReadOnly
             );
-            handle_command(
-                server.clone(),
-                parse_command(r#"(btw :request 3 :text "separate")"#).unwrap(),
-                &tx,
-            )
-            .await;
-            let responses = format!("{} {}", rx.recv().await.unwrap(), rx.recv().await.unwrap());
-            assert!(responses.contains(":report \"Side question\""));
-            assert!(responses.contains("separate") && responses.contains("1 input"));
-            assert!(server.mutable.lock().await.running);
-            assert!(server.session.lock().await.messages.is_empty());
         }
 
         #[tokio::test]
@@ -11939,7 +11963,7 @@ mod imp {
             let _ = std::fs::remove_dir_all(&registration.dir);
         }
 
-        fn test_server(
+        pub(super) fn test_server(
             prompts: Arc<std::sync::Mutex<Vec<String>>>,
         ) -> (Arc<Server>, Registration, UnixListener) {
             test_server_mode(prompts, false)
@@ -11973,13 +11997,13 @@ mod imp {
                 permission: None,
                 ask_tx: None,
                 sandbox: Sandbox::new(false, "bwrap"),
+                shell: Default::default(),
                 status_signals: None,
                 #[cfg(feature = "mcp")]
                 mcp_manager: Mutex::new(None),
                 events: broadcast::channel(EVENT_BUFFER).0,
                 mutable: Mutex::new(MutableState {
                     queue: None,
-                    side_question: None,
                     seq: 0,
                     cols: DEFAULT_COLS,
                     line_count: 0,
@@ -12002,6 +12026,7 @@ mod imp {
                     finalizing: false,
                 }),
                 read_only,
+                btw: false,
                 registry_dir: registration.dir.clone(),
                 socket_path,
             });
@@ -12067,7 +12092,7 @@ mod imp {
 
 #[cfg(unix)]
 pub use imp::{
-    board_login, cli_request, print_archive, print_sessions, serve, serve_subagent,
+    board_login, cli_request, print_archive, print_sessions, serve, serve_btw, serve_subagent,
     session_socket_path, wake_track,
 };
 

@@ -11,7 +11,7 @@ pub(crate) mod prompt;
 pub(crate) mod task_tool;
 pub(crate) mod workspace;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ModelOption {
     pub name: String,
     pub provider: String,

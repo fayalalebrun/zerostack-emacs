@@ -36,9 +36,25 @@ entry to the draft. Detaching preserves it. A daemon restart does not. `C-c C-c`
 interrupts the main turn and discards queued prompts. Loops and manual compaction
 do not take queued prompts. A rejected prompt returns to the input area.
 
-`C-c C-b` sends a read-only side question against a snapshot. The reply is
-separate from the transcript and shows its own token use. `cancel-btw`
-cancels this request without interrupting the main agent.
+`C-c C-b` or `C-c /` → `btw` opens a temporary side chat immediately. It
+starts with a snapshot of the main conversation, including any streaming
+answer, but shows only the side conversation. The main turn keeps running.
+Use `RET` for follow-ups, open `[activity]` for tool details, and answer
+permissions and questions just as in the main chat.
+
+The side chat uses the same model, enabled tools, security mode and sandbox
+as the main chat at launch. **Both chats share the workspace.** File edits
+and other tool effects are real; closing the buffer does not undo them.
+The side buffer has its own shell, queue, approvals and token accounting.
+`M-p` recalls only its own prompts. It has no separate session ID, board
+entry or saved transcript.
+
+`C-c C-c` interrupts the turn in the current buffer. From the main chat,
+`cancel-btw` interrupts the most recently opened active side buffer. Hiding
+the buffer keeps it available. **Killing it stops the side agent and its
+shell jobs and discards its history and temporary files.** Disconnecting
+the main chat also stops its side buffers. Both the client and daemon need
+BTW buffer support.
 
 ## Emacs questions
 
@@ -259,7 +275,9 @@ The socket protocol is one escaped S-expression per line. Core client commands:
 | `(attach :cols 100)` | Receive a full rendered session snapshot and pending permission requests. |
 | `(prompt :request 1 :text "...")` | Start one agent turn. Add `:queue t` to accept a follow-up when busy. |
 | `(queue :action list)` | Manage pending prompts: `list`, `pop`, `clear`. |
-| `(btw :text "…")`, `(btw-cancel)` | Ask or cancel a read-only side question. |
+| `(btw :request 2 :buffer t)` | Open a buffer channel on this connection. The daemon wraps native responses in `(btw :request 2 :form (…))`, starting with `ready`. No additional session or socket is opened. |
+| `(btw-send :target 2 :line "(attach :request 1)")` | Send a single native command to this buffer, including `prompt`, `abort`, permissions and question responses. |
+| `(btw-close :target 2)` | Discard this buffer, even during startup. The target is local to the requesting connection. |
 | `(history)`, `(retry)` | Recall prior user input. |
 | `(rename :name "…")`, `(undo)`, `(clear)` | Update a conversation while idle. |
 | `(mode :mode guarded)` | Change permission mode while idle. Omit the argument to query. |

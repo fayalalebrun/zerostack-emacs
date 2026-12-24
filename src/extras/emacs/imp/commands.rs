@@ -39,6 +39,18 @@ pub(super) async fn handle(
                 _ => anyhow::bail!("expected list, pop or clear"),
             }
         }
+        "history" if server.btw => {
+            let session = server.session.lock().await;
+            let prompts = session
+                .messages
+                .iter()
+                .rev()
+                .filter(|m| m.role == MessageRole::User)
+                .take(200)
+                .map(|m| &m.content)
+                .collect::<Vec<_>>();
+            format!(" :history {}", string_list_to_sexp(&prompts))
+        }
         "history" => {
             let history = crate::session::chat_history::load_history()?;
             let prompts = history
@@ -84,13 +96,6 @@ pub(super) async fn handle(
                 });
             }
             notice(&format!("security mode: {}", checker.mode()))
-        }
-        "btw" => side_question(server, cmd, out).await?,
-        "btw-cancel" => {
-            if let Some(handle) = server.mutable.lock().await.side_question.take() {
-                handle.abort();
-            }
-            notice("side question stopped")
         }
         "shell-command" => return shell(server, cmd, out).await,
         #[cfg(feature = "mcp")]
@@ -167,87 +172,6 @@ async fn change_session(server: &Arc<Server>, cmd: &Command) -> anyhow::Result<S
     Ok(reply)
 }
 
-async fn side_question(
-    server: &Arc<Server>,
-    cmd: &Command,
-    out: &mpsc::Sender<String>,
-) -> anyhow::Result<String> {
-    use crate::event::BtwEvent;
-    let text = string_arg(cmd, "text")
-        .filter(|s| !s.trim().is_empty())
-        .context("missing side question")?;
-    let (running, trace, reasoning_enabled, effort) = {
-        let state = server.mutable.lock().await;
-        let trace: Vec<CompactString> = state
-            .active_response
-            .iter()
-            .map(|(_, s)| s.as_str().into())
-            .collect();
-        (
-            state.running,
-            trace,
-            state.reasoning_enabled,
-            state.reasoning_effort.clone(),
-        )
-    };
-    let (provider, model, history) = {
-        let session = server.session.lock().await;
-        (
-            session.provider.clone(),
-            session.model.clone(),
-            crate::agent::runner::build_btw_snapshot(&session, &trace, running),
-        )
-    };
-    let effort = effort.or_else(|| {
-        config::resolve_reasoning_effort(&server.cli, &server.cfg, &provider, &model)
-            .map(Into::into)
-    });
-    let client = server.client.lock().await.clone();
-    let context = server.context.lock().await.clone();
-    let agent = crate::provider::build_btw_agent(
-        client.completion_model(model.to_string()),
-        &server.cli,
-        &server.cfg,
-        &context,
-        &server.permission,
-        &server.ask_tx,
-        reasoning_enabled,
-        effort.as_deref(),
-        config::resolve_temperature(&server.cli, &server.cfg, &model),
-        config::resolve_extra_body(&server.cfg, &model),
-    );
-    let (tx, mut rx) = mpsc::channel(1);
-    let mut state = server.mutable.lock().await;
-    anyhow::ensure!(
-        state
-            .side_question
-            .as_ref()
-            .is_none_or(|task| task.is_finished()),
-        "a side question is already running"
-    );
-    state.side_question = Some(agent.spawn_btw(text.clone(), history, tx, 1).abort_handle);
-    let out = out.clone();
-    tokio::spawn(async move {
-        let reply = match rx.recv().await {
-            Some(BtwEvent::Done {
-                response, usage, ..
-            }) => report(
-                "Side question",
-                &format!(
-                    "{text}\n\n{response}\n\n{} input · {} output tokens",
-                    usage.input_tokens, usage.output_tokens
-                ),
-            ),
-            Some(BtwEvent::Error { message, .. }) => notice(&format!("side question: {message}")),
-            None => return,
-        };
-        send_ok(&out, None, reply).await;
-    });
-    Ok(notice("asking side question…"))
-}
-
-/// Explicit user command, separate from prompts. Use normal shell permissions,
-/// cancellation and sandboxing; never block the socket waiting for approval.
 async fn shell(
     server: &Arc<Server>,
     cmd: &Command,

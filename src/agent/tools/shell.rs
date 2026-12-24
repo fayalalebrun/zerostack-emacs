@@ -76,10 +76,21 @@ impl LiveOutput {
 
 struct PersistentShell {
     child: Child,
+    group: Option<u32>,
     stdin: ChildStdin,
     lines: Lines<BufReader<ChildStdout>>,
     nonce: String,
     next_id: u64,
+}
+
+impl Drop for PersistentShell {
+    fn drop(&mut self) {
+        // Child::kill_on_drop only stops bash. Its jobs share the private
+        // process group created by Sandbox, even if bash already exited.
+        if let Some(group) = self.group {
+            crate::sandbox::kill_process_group(group);
+        }
+    }
 }
 
 impl PersistentShell {
@@ -103,6 +114,7 @@ impl PersistentShell {
             .take()
             .ok_or_else(|| std::io::Error::other("shell has no stdout"))?;
         Ok(PersistentShell {
+            group: child.id(),
             child,
             stdin,
             lines: BufReader::new(stdout).lines(),
@@ -183,15 +195,23 @@ fn timeout_message(timeout: Duration) -> String {
     )
 }
 
+#[derive(Default)]
+pub(crate) struct ShellState {
+    shell: Option<PersistentShell>,
+    stale_reason: Option<String>,
+}
+
+// Interactive agents are rebuilt every turn. Share only the shell state with
+// the next turn in this chat, never permissions or another buffer's shell.
+pub(crate) type SharedShell = std::sync::Arc<Mutex<ShellState>>;
+tokio::task_local! { pub(crate) static CHAT_SHELL: SharedShell; }
+
 #[derive(Clone)]
 pub struct ShellTool {
     pub permission: Option<PermCheck>,
     pub ask_tx: Option<AskSender>,
     pub sandbox: Sandbox,
-    /// `None` until the first command starts a shell.
-    shell: std::sync::Arc<Mutex<Option<PersistentShell>>>,
-    /// Why the last call left the shell unusable, reported once on the next call.
-    stale_reason: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    state: SharedShell,
 }
 
 impl ShellTool {
@@ -200,8 +220,7 @@ impl ShellTool {
             permission,
             ask_tx,
             sandbox,
-            shell: std::sync::Arc::new(Mutex::new(None)),
-            stale_reason: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            state: CHAT_SHELL.try_with(Clone::clone).unwrap_or_default(),
         }
     }
 
@@ -215,38 +234,31 @@ impl ShellTool {
         reset: bool,
         live: Option<&Path>,
     ) -> Result<String, ToolError> {
-        let mut guard = self.shell.lock().await;
+        let mut state = self.state.lock().await;
         if reset {
-            if let Some(shell) = guard.take() {
+            if let Some(shell) = state.shell.take() {
                 shell.kill().await;
             }
-            *self.stale_reason.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            state.stale_reason = None;
         }
-        if guard.is_none() {
-            match PersistentShell::spawn(&self.sandbox).await {
-                Ok(shell) => *guard = Some(shell),
-                Err(error) => {
-                    return Err(ToolError::Msg(format!("failed to start shell: {error}")));
-                }
-            }
-        }
-
+        // Own the shell while awaiting output. Cancelling this call must drop
+        // the whole process group, not leave a busy shell for the next turn.
+        let mut shell = match state.shell.take() {
+            Some(shell) => shell,
+            None => PersistentShell::spawn(&self.sandbox)
+                .await
+                .map_err(|error| ToolError::Msg(format!("failed to start shell: {error}")))?,
+        };
         let mut prefix = String::new();
-        if let Some(reason) = self
-            .stale_reason
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(reason) = state.stale_reason.take() {
             prefix.push_str(&format!("[previous command] {reason}\n"));
         }
-
-        let shell = guard.as_mut().expect("shell was just created");
         match shell
             .exec(command, timeout, live.and_then(LiveOutput::open))
             .await
         {
             Ok((output, status)) => {
+                state.shell = Some(shell);
                 prefix.push_str(&output);
                 if status != 0 {
                     prefix.push_str(&format!("\n[exit status: {status}]"));
@@ -256,10 +268,8 @@ impl ShellTool {
             Err(error) => {
                 // A timeout or a dead shell leaves the process in an unknown
                 // state, so drop it: the next call starts clean and says why.
-                if let Some(shell) = guard.take() {
-                    shell.kill().await;
-                }
-                *self.stale_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
+                shell.kill().await;
+                state.stale_reason = Some(error.clone());
                 Err(ToolError::Msg(error))
             }
         }

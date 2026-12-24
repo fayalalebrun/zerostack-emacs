@@ -1,4 +1,4 @@
-//! Tests for the parallel, read-only `btw` side question.
+//! Tests for the parallel `btw` side chat.
 //!
 //! The behavioural guarantees we care about are about the *snapshot*: a side
 //! question forks the committed history (plus an in-flight turn trace when the

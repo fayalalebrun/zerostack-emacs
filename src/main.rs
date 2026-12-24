@@ -110,6 +110,10 @@ async fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--veles-worker")) {
         return agent::tools::veles::run_worker();
     }
+    #[cfg(unix)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--emacs-btw")) {
+        return extras::emacs::serve_btw().await;
+    }
     // Emit only the matching bundled client, without loading project configuration.
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--emacs-client")) {
         print!("{}", include_str!("../emacs/zerostack.el"));
@@ -425,11 +429,10 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("interactive Zerostack requires Unix sockets; use -p for one-shot output");
     }
     docs::ensure_global()?;
-    let allow_missing_startup_key = allow_missing_startup_key(&cli);
     let context = context::load(cli.resolve_no_context_files(&cfg));
     crate::startup_profile::mark("context:loaded");
 
-    let (mut provider, mut model) = cli.resolve_provider_model(&cfg);
+    let (provider, model) = cli.resolve_provider_model(&cfg);
 
     let mut session = session::Session::with_name(
         &provider,
@@ -519,6 +522,27 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    run_session(cli, cfg, context, session, RuntimeOverrides::default()).await
+}
+
+/// Live choices made after startup, inherited by a temporary side chat.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct RuntimeOverrides {
+    mode: Option<SecurityMode>,
+    #[cfg(feature = "subagents")]
+    models: Option<Vec<extras::subagents::ModelOption>>,
+    #[cfg(feature = "subagents")]
+    model_override: bool,
+}
+
+async fn run_session(
+    cli: cli::Cli,
+    cfg: config::Config,
+    context: context::ContextFiles,
+    mut session: session::Session,
+    runtime: RuntimeOverrides,
+) -> anyhow::Result<()> {
+    let (mut provider, mut model) = cli.resolve_provider_model(&cfg);
     session.initialize_service_tier(&cli, &cfg);
 
     crate::agent::tools::goal::set_goal_state(session.goal.clone());
@@ -537,7 +561,7 @@ async fn main() -> anyhow::Result<()> {
         session.update_context_window(cw);
     }
 
-    let client = if allow_missing_startup_key {
+    let client = if allow_missing_startup_key(&cli) {
         provider::create_client_allow_missing_api_key(
             &provider,
             cli.api_key.as_deref(),
@@ -560,8 +584,9 @@ async fn main() -> anyhow::Result<()> {
     {
         let task_max_turns = cfg.task_max_turns.unwrap_or(20);
         let fallback_provider = cfg.subagent_provider.as_deref().unwrap_or(&provider);
-        let mut model_options =
-            crate::extras::subagents::resolve_model_options(&cfg, fallback_provider, &model);
+        let mut model_options = runtime.models.unwrap_or_else(|| {
+            crate::extras::subagents::resolve_model_options(&cfg, fallback_provider, &model)
+        });
         let default_option = model_options
             .first()
             .cloned()
@@ -619,6 +644,9 @@ async fn main() -> anyhow::Result<()> {
             #[cfg(feature = "archmd")]
             context.architecture.clone(),
         );
+        if runtime.model_override {
+            extras::subagents::mark_runtime_model_override();
+        }
     }
 
     let sandbox = sandbox::Sandbox::new(
@@ -655,6 +683,9 @@ async fn main() -> anyhow::Result<()> {
             .map(|e| (e.tool.to_string(), e.pattern.to_string()))
             .collect();
         let mut guard = perm.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mode) = runtime.mode {
+            guard.set_mode(mode);
+        }
         guard.allow_session_tool_outputs(&session.id);
         guard.load_session_allowlist(&allowlist);
     }

@@ -15,14 +15,33 @@ pub fn session_path(session_id: &str) -> PathBuf {
     session_dir().join(format!("{}.json", safe_path_component(session_id)))
 }
 
+// A BTW worker has its own process. Its render artifacts, new media and
+// tool logs share a single temporary root; global config and auth do not.
+static BUFFER_STORAGE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(unix)]
+pub(crate) fn use_buffer_storage(path: PathBuf) -> anyhow::Result<()> {
+    BUFFER_STORAGE
+        .set(path)
+        .map_err(|_| anyhow::anyhow!("buffer storage already initialized"))
+}
+
+pub(crate) fn buffer_storage() -> Option<&'static PathBuf> {
+    BUFFER_STORAGE.get()
+}
+
 pub fn tool_output_dir(session_id: &str) -> PathBuf {
-    dirs_path()
+    buffer_storage()
+        .cloned()
+        .unwrap_or_else(dirs_path)
         .join("tool-outputs")
         .join(safe_path_component(session_id))
 }
 
 pub fn media_dir(session_id: &str) -> PathBuf {
-    dirs_path()
+    buffer_storage()
+        .cloned()
+        .unwrap_or_else(dirs_path)
         .join("media")
         .join(safe_path_component(session_id))
 }
@@ -125,7 +144,7 @@ fn previous_compaction_archive_in(
     root: &std::path::Path,
     session: &Session,
 ) -> anyhow::Result<Option<PathBuf>> {
-    if session.compactions.is_empty() {
+    if session.btw_history.is_some() || session.compactions.is_empty() {
         return Ok(None);
     }
     let dir = root
@@ -153,6 +172,10 @@ fn previous_compaction_archive_in(
 }
 
 fn serialize_session(session: &Session) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        session.btw_history.is_none(),
+        "a side buffer cannot be saved"
+    );
     let mut session = session.clone();
     session.goal = crate::agent::tools::goal::current_goal_state();
     Ok(serde_json::to_string(&session)?)

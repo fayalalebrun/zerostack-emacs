@@ -51,9 +51,19 @@ package installation is required. Arguments are data, never Lisp source.
 Each daemon owns one session. Prompts go over a local socket. `run_prompt`
 serializes ordinary turns and accepts queued follow-ups under the same lock.
 The agent runner streams events to the daemon, which checks permissions,
-persists the session and sends rendered lines to attached clients. Side
-questions use a separate read-only runner. Closing a client leaves the daemon
-and queue running. Worktree merges require an explicit user action.
+persists the session and sends rendered lines to attached clients. Closing a
+client leaves the main daemon and queue running. Worktree merges require an
+explicit user action.
+
+`btw` is a buffer-scoped channel on the existing Emacs connection, not a
+session fork. The daemon passes an in-memory snapshot to an isolated worker
+so shell state and live tool events cannot cross chats. The worker uses the
+normal agent builder and renderer over an anonymous stream. It has no new
+session identity, listener, registry entry or saved conversation. Each chat
+owns its shell across agent rebuilds. Killing the buffer or losing the
+connection stops the worker and its shell process group. The source removes
+temporary tool and media files, not workspace edits.
+(`src/extras/emacs/imp/btw.rs`)
 
 ### Personal agent and Tracks
 

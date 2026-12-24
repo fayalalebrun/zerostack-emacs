@@ -287,7 +287,7 @@ fn configure_child_lifetime(cmd: &mut Command) {
     cmd.process_group(0);
 }
 
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         let group = format!("-{}", pid);

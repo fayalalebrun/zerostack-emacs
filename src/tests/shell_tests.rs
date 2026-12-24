@@ -61,6 +61,73 @@ async fn exported_variables_survive_between_calls() {
 }
 
 #[tokio::test]
+async fn background_jobs_survive_followups_but_not_their_chat() {
+    use crate::agent::tools::shell::{CHAT_SHELL, SharedShell};
+
+    let chat = SharedShell::default();
+    let marker = std::env::temp_dir().join(format!("zs-shell-{}", uuid::Uuid::new_v4()));
+    let command = format!(
+        "(sleep 1; echo leaked > '{}') & export ZS_CHAT_JOB=$!",
+        marker.display()
+    );
+    let timeout = Duration::from_secs(5);
+    // Each new prompt builds a fresh agent and tool, even in the same chat.
+    let first = CHAT_SHELL.sync_scope(chat.clone(), tool);
+    first.run_for_test(&command, timeout, false).await.unwrap();
+    drop(first);
+    let followup = CHAT_SHELL.sync_scope(chat.clone(), tool);
+    let status = followup
+        .run_for_test("kill -0 \"$ZS_CHAT_JOB\" && echo alive", timeout, false)
+        .await
+        .unwrap();
+    assert!(status.contains("alive"), "{status}");
+    drop(followup);
+    let other = CHAT_SHELL.sync_scope(SharedShell::default(), tool);
+    let isolated = other
+        .run_for_test("echo ${ZS_CHAT_JOB:-isolated}", timeout, false)
+        .await
+        .unwrap();
+    assert!(isolated.contains("isolated"), "{isolated}");
+    drop(chat);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!marker.exists(), "chat left a background job running");
+}
+
+#[tokio::test]
+async fn cancelling_a_running_shell_call_stops_descendants_and_allows_a_clean_followup() {
+    let tool = tool();
+    let marker = std::env::temp_dir().join(format!("zs-shell-{}", uuid::Uuid::new_v4()));
+    let command = format!(
+        "(sleep 1; echo leaked >> '{0}') & echo started > '{0}'; wait",
+        marker.display()
+    );
+    let call = tokio::spawn({
+        let tool = tool.clone();
+        async move {
+            tool.run_for_test(&command, Duration::from_secs(5), false)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    let next = tool
+        .run_for_test("echo fresh", Duration::from_secs(5), false)
+        .await
+        .unwrap();
+    assert!(next.contains("fresh"), "{next}");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let contents = std::fs::read_to_string(&marker).unwrap();
+    let _ = std::fs::remove_file(marker);
+    assert_eq!(contents, "started\n");
+}
+#[tokio::test]
 async fn output_is_captured_per_call() {
     let tool = tool();
     let first = reason(

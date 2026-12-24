@@ -21,7 +21,7 @@ use rig::streaming::{Item, StreamEvent};
 use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep, sleep_until};
 
-use crate::event::{AgentEvent, BtwEvent, ProviderCall, TokenUsage};
+use crate::event::{AgentEvent, ProviderCall, TokenUsage};
 use crate::session::{
     MessageRole, ProviderReasoning, Session, SessionMessage, assistant_message_with_reasoning,
 };
@@ -136,12 +136,6 @@ pub struct PrintRunResult {
     pub usage: TokenUsage,
     pub context_usage: TokenUsage,
     pub provider_calls: Vec<ProviderCall>,
-}
-
-/// Handle to an in-flight `btw` side-question task. The `abort_handle` lets the
-/// UI cancel the side question (e.g. on Ctrl-C) without touching the main agent.
-pub struct BtwRunner {
-    pub abort_handle: tokio::task::AbortHandle,
 }
 
 fn done_usages(
@@ -359,78 +353,14 @@ fn prepare_retry_continuation(
     *prompt = PROVIDER_RETRY_CONTINUE_PROMPT.to_string();
 }
 
-/// Spawn an isolated, single-turn, tool-less side-question run. The full result
-/// is delivered as a single [`BtwEvent::Done`] (or [`BtwEvent::Error`]) tagged
-/// with `id`. Unlike [`spawn_agent`], it never registers a subagent event sink
-/// and never mutates the session.
-pub fn spawn_btw(
-    agent: Agent,
-    prompt: String,
-    history: Vec<Message>,
-    event_tx: mpsc::Sender<BtwEvent>,
-    id: u32,
-) -> BtwRunner {
-    let join = tokio::spawn(async move {
-        let mut stream = agent
-            .prompt(prompt)
-            .history(history)
-            .tool_concurrency(8)
-            .stream();
-        let mut acc = String::new();
-
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(MultiTurnStreamItem::StreamAssistantItem(Item::Event(StreamEvent::Text {
-                    text,
-                    ..
-                }))) => acc.push_str(&text),
-                Ok(MultiTurnStreamItem::FinalResponse(res)) => {
-                    let response_text = res.output();
-                    let usage = res.usage();
-                    let response = if response_text.is_empty() {
-                        CompactString::from(acc.as_str())
-                    } else {
-                        CompactString::from(response_text)
-                    };
-                    let _ = event_tx
-                        .send(BtwEvent::Done {
-                            id,
-                            response,
-                            usage: usage.into(),
-                        })
-                        .await;
-                    return;
-                }
-                Err(e) => {
-                    let _ = event_tx
-                        .send(BtwEvent::Error {
-                            id,
-                            message: CompactString::new(e.to_string()),
-                        })
-                        .await;
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        let _ = event_tx
-            .send(BtwEvent::Error {
-                id,
-                message: CompactString::new("side question ended without a response"),
-            })
-            .await;
-    });
-
-    BtwRunner {
-        abort_handle: join.abort_handle(),
-    }
-}
-
 pub fn convert_history(session: &Session) -> Vec<Message> {
     crate::agent::tools::set_active_session_id(Some(session.id.to_string()));
     crate::agent::tools::reset_read_context_loaded(session.loaded_read_context_paths());
-    convert_history_inner(session)
+    let mut history = convert_history_inner(session);
+    if let Some(prefix) = &session.btw_history {
+        history.splice(0..0, prefix.iter().cloned());
+    }
+    history
 }
 
 /// Rebuild from recorded results rather than executing any tool again.

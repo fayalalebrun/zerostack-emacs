@@ -530,7 +530,7 @@ a routing strategy:
 shallow-merged (top-level keys win on collision) and works for **every**
 provider — OpenAI, Anthropic, Gemini, Ollama, OpenRouter, and any custom
 provider — not just OpenRouter. The same value is applied to the main agent and
-the isolated `btw` agent so they behave identically.
+temporary `btw` chats.
 
 It can be set at two levels, resolved most-specific first:
 
@@ -610,8 +610,9 @@ An explicit setting overrides `extra_body.service_tier`: `fast` sends
 existing `extra_body` behavior remains unchanged. There is no per-quick-model
 typed tier setting.
 
-Fast mode applies to main-agent turns, including print and loop turns.
-This typed setting does not affect compaction, explore agents, or `btw`.
+Fast mode applies to main-agent turns, including print and loop turns. A
+`btw` chat inherits the current selection when opened. This typed setting
+does not affect compaction or explore agents.
 Process-isolated task subagents explicitly use standard processing, even when the parent or global
 config selects Fast mode. This avoids an implicit increase in their credit use.
 

@@ -63,7 +63,7 @@ impl From<PermissionConfig> for PermissionConfigs {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, Deserialize)]
 pub enum SecurityMode {
     Standard,
     Restrictive,

@@ -381,8 +381,11 @@ file name. Select **attach** to send file contents.
 
 While the agent is busy, `RET` queues an ordinary follow-up in the daemon.
 `C-c C-q` lists the queue, pops the last item into the draft, or clears it.
-`C-c C-b` asks a read-only side question. Its answer and token usage appear
-in a separate buffer, outside the main conversation. See [Commands](docs/COMMANDS.md).
+`C-c C-b` opens a temporary side chat immediately, even during a turn. It uses
+normal chat formatting, live activity details, tools and permission prompts.
+It does not create another session. Kill the buffer to discard its history.
+**Both chats work in the same directory**; file changes are not undone.
+See [Commands](docs/COMMANDS.md).
 
 Saved sessions live under `$XDG_DATA_HOME/zerostack/sessions/`. `-r` lists
 sessions. `-c` opens the latest, and `--session` accepts an ID prefix or name.

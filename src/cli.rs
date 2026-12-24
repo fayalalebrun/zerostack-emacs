@@ -6,7 +6,7 @@ use crate::config::types::EditSystem;
 
 /// Only the session daemon chooses a role; prompt text, CLI flags and model
 /// output cannot request different background capabilities.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AgentRole {
     #[default]
     Ordinary,
@@ -14,7 +14,7 @@ pub enum AgentRole {
     TrackCheck,
 }
 
-#[derive(Parser, Debug, Default, Clone)]
+#[derive(Parser, Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 #[command(name = "zerostack", version, about = "Minimal coding agent")]
 pub struct Cli {
     #[arg(short = 'p', long = "print", help = "Print response and exit")]
@@ -292,6 +292,7 @@ pub struct Cli {
     pub message: Vec<String>,
 
     #[command(subcommand)]
+    #[serde(skip)]
     pub command: Option<Command>,
 }
 

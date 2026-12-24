@@ -18,7 +18,7 @@ const PROJECT_SKILL_DIRS: &[&[&str]] = &[
     &[".agents", "skills"],
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Skill {
     pub name: String,
     pub description: String,

@@ -272,6 +272,9 @@ math macros while keeping the original LaTeX source and artifact link intact."
 (defvar-local zerostack--host nil "SSH alias of this session; nil for local sessions.")
 (defvar-local zerostack--remote-log nil)
 (defvar-local zerostack--process nil)
+(defvar-local zerostack--btw-sides nil)
+(defvar-local zerostack--btw-source nil)
+(defvar-local zerostack--btw-request nil)
 (defvar-local zerostack--server-process nil)
 (defvar-local zerostack--server-args nil)
 (defvar-local zerostack--startup-timer nil)
@@ -465,6 +468,8 @@ Optional INPUT goes to stdin, never into command arguments."
   "Major mode for native zerostack sessions."
   (setq-local zerostack--host (zerostack--directory-host))
   (add-hook 'completion-at-point-functions #'zerostack--file-completion nil t)
+  (add-hook 'kill-buffer-hook #'zerostack--btw-disconnected nil t)
+  (add-hook 'change-major-mode-hook #'zerostack--btw-disconnected nil t)
   (setq-local zerostack--cols zerostack-default-cols)
   (setq-local zerostack--session-title nil)
   (setq-local zerostack--cwd (zerostack--native-path zerostack--host default-directory))
@@ -597,6 +602,7 @@ Optional INPUT goes to stdin, never into command arguments."
 
 (defun zerostack--delete-current-processes ()
   "Delete processes and timers owned by the current zerostack buffer."
+  (zerostack--btw-disconnected)
   (when zerostack--startup-timer
     (cancel-timer zerostack--startup-timer)
     (setq zerostack--startup-timer nil))
@@ -1393,11 +1399,18 @@ This may use SSH. It never runs checks or acknowledges findings."
                  (with-current-buffer chat
                    (when (eq connection zerostack--process)
                      (setq zerostack--handoff-retry nil)
-                     (when (process-live-p connection) (zerostack--request 'track-retry)))))))))))
+                     (when (or zerostack--btw-source (process-live-p connection)) (zerostack--request 'track-retry)))))))))))
+
+(defun zerostack--handoff-session ()
+  "A BTW proposal belongs to the source session, not a new identity."
+  (if (buffer-live-p zerostack--btw-source)
+      (buffer-local-value 'zerostack--session zerostack--btw-source)
+    zerostack--session))
 
 (defun zerostack--relay-handoff (event)
   "Relay a permission-checked draft.  Only the local CLI selects the owner."
-  (let* ((connection zerostack--process) (session zerostack--session)
+  (let* ((connection (or zerostack--btw-source zerostack--process))
+         (session (zerostack--handoff-session))
          (id (plist-get event :id)) (payload (plist-get event :proposal))
          (draft (and (stringp payload) (<= (string-bytes payload) 131072)
                      (json-parse-string payload :object-type 'plist))))
@@ -1411,7 +1424,8 @@ This may use SSH. It never runs checks or acknowledges findings."
            nil (append (list "track-handoff" "relay" session)
                        (when zerostack--host (list (concat "--source=" zerostack--host))))
            (lambda (out err)
-             (when (and (eq connection zerostack--process) (equal session zerostack--session))
+             (when (and (eq connection (or zerostack--btw-source zerostack--process))
+                        (equal session (zerostack--handoff-session)))
                (setq zerostack--handoffs-in-flight (delete id zerostack--handoffs-in-flight))
                (let ((receipt (and (not err) (ignore-errors (json-parse-string out :object-type 'plist)))))
                  (if (and (equal id (plist-get receipt :track_id))
@@ -2846,6 +2860,7 @@ Return non-nil when DIRECTORY was newly added."
   (when (buffer-live-p (process-buffer process))
     (with-current-buffer (process-buffer process)
       (when (and (eq process zerostack--process) (not (process-live-p process)))
+        (zerostack--btw-disconnected)
         (zerostack--restore-prompts)
         (zerostack--reset-execution))
       (zerostack--append-local-line
@@ -3608,15 +3623,109 @@ This entry point is called only by the standalone launcher, never on load."
   (interactive (list (completing-read "Prompt queue: " '("list" "pop" "clear") nil t)))
   (zerostack--request 'queue :action action))
 
+;; Use the existing chat connection, not a second session.  The buffer owns
+;; the channel and all of its native renderer, prompt and permission state.
+(define-derived-mode zerostack-btw-mode zerostack-mode "Zerostack BTW"
+  "Temporary chat sharing the source workspace, but not its transcript."
+  (setq-local header-line-format " BTW  ·  Temporary chat  ·  Shared workspace"))
+(define-key zerostack-btw-mode-map (kbd "C-c C-c") #'zerostack-btw-cancel)
+
+(defun zerostack--btw-disconnected ()
+  "Release this chat's temporary workers, including launches still in flight."
+  (when zerostack--btw-source
+    (let ((source zerostack--btw-source) (id zerostack--btw-request))
+      (setq zerostack--btw-source nil zerostack--btw-request nil
+            zerostack--initial-prompt nil zerostack--send-function nil)
+      (when (buffer-live-p source)
+        (with-current-buffer source
+          (setq zerostack--btw-sides (assq-delete-all id zerostack--btw-sides))
+          (when (or zerostack--send-function (process-live-p zerostack--process))
+            (ignore-errors (zerostack--send-command 'btw-close :target id)))))))
+  (let ((sides zerostack--btw-sides))
+    (setq zerostack--btw-sides nil)
+    (dolist (entry sides)
+      (when (buffer-live-p (cdr entry))
+        (with-current-buffer (cdr entry)
+          (zerostack-disconnect))))))
+
+(defun zerostack--btw-send (line)
+  "Send one native protocol LINE on this buffer's private channel."
+  (let ((id zerostack--btw-request) (side (current-buffer)))
+    (with-current-buffer zerostack--btw-source
+      (unless (eq side (alist-get id zerostack--btw-sides))
+        (user-error "Side buffer is no longer connected"))
+      (zerostack--send-command 'btw-send :target id :line (string-remove-suffix "\n" line)))))
+
+(defun zerostack--btw-reply (plist)
+  "Dispatch PLIST only to the requesting buffer, ignoring late replies."
+  (when-let* ((id (plist-get plist :request))
+              (side (alist-get id zerostack--btw-sides))
+              ((buffer-live-p side))
+              ;; A plain error can be a launch rejection from an older daemon.
+              ;; Once ready, only tagged BTW replies belong to this buffer.
+              ((or (plist-member plist :form) (plist-member plist :error)
+                   (not (buffer-local-value 'zerostack--send-function side)))))
+    (with-current-buffer side
+      (let ((form (plist-get plist :form)))
+        (cond
+         ((eq (car-safe form) 'ready)
+          ;; No session identity, second socket, or normal chat deduplication.
+          (unless zerostack--send-function
+            (setq zerostack--protocol (plist-get (cdr form) :protocol)
+                  zerostack--send-function #'zerostack--btw-send)
+            (zerostack-attach)))
+         (form (zerostack--handle-form form))
+         (t
+          (let ((reason (or (plist-get plist :error) (plist-get plist :message))))
+            (zerostack-disconnect)
+            (zerostack--set-status
+             (if (or (null reason) (member reason '("missing side question" "reload the Emacs client to open a BTW chat")))
+                 "Restart the session daemon for BTW buffer support"
+               (format "Side chat failed: %s" reason))))))))
+    t))
+
 (defun zerostack-btw (question)
-  "Ask a read-only side QUESTION without changing the conversation."
-  (interactive "sSide question: ")
-  (zerostack--request 'btw :text question))
+  "Open a temporary native chat for QUESTION without changing this transcript."
+  (interactive (list (read-string "Side question: " nil t)))
+  (when (derived-mode-p 'zerostack-btw-mode) (user-error "Open BTW from the main chat"))
+  (when (string-empty-p (string-trim question)) (user-error "Empty side question"))
+  (unless (or zerostack--send-function (process-live-p zerostack--process))
+    (user-error "Not connected"))
+  (let ((source (current-buffer)) (id (zerostack--next-request))
+        (host zerostack--host) (cols zerostack--cols)
+        (side (generate-new-buffer (format "*zerostack: BTW: %s*"
+                                           (or zerostack--session-title zerostack--session "session")))))
+    (with-current-buffer side
+      (zerostack-btw-mode)
+      (setq zerostack--host host zerostack--cols cols
+            zerostack--btw-source source zerostack--btw-request id
+            zerostack--initial-prompt (substring-no-properties question))
+      ;; Show the question without waiting for the first round trip.
+      ;; The normal attach and user-render replace this provisional line.
+      (zerostack--replace-lines 0 (list (list :face 'zs-user :text zerostack--initial-prompt)))
+      (zerostack--set-status "Starting side chat…"))
+    (push (cons id side) zerostack--btw-sides)
+    (display-buffer side)
+    (when (eq side (alist-get id zerostack--btw-sides))
+      (condition-case err
+          (zerostack--send-command 'btw :request id :buffer t)
+        (error (zerostack--btw-reply (list :request id :message (error-message-string err))))))
+    side))
 
 (defun zerostack-btw-cancel ()
-  "Cancel only the side question."
+  "Interrupt this side chat or the most recent active one from its source."
   (interactive)
-  (zerostack--request 'btw-cancel))
+  (let ((side (if (derived-mode-p 'zerostack-btw-mode) (current-buffer)
+                (cl-loop for (_ . buffer) in zerostack--btw-sides
+                         when (and (buffer-live-p buffer)
+                                   (with-current-buffer buffer
+                                     (or zerostack--initial-prompt (zerostack--execution-active-p))))
+                         return buffer))))
+    (unless side (user-error "No side question running"))
+    (with-current-buffer side
+      (if zerostack--initial-prompt
+          (progn (zerostack-disconnect) (zerostack--set-status "Cancelled"))
+        (zerostack-abort)))))
 
 (defun zerostack-security-mode (mode)
   "Set session permission MODE."
@@ -3656,7 +3765,8 @@ This entry point is called only by the standalone launcher, never on load."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (if (null history) (message "No prompt history")
-        (zerostack--insert-input (completing-read "Recall prompt: " history nil t))))))
+        (zerostack--insert-input (completing-read "Recall prompt: " history nil t nil
+                                                  (and zerostack--btw-source t)))))))
 
 (defun zerostack-shell-command (command)
   "Run COMMAND in the session workspace.  Save the result in the chat."
@@ -4729,6 +4839,8 @@ _F_ fork        _/_ all commands                          _b_ login
 (defun zerostack-restart-daemon ()
   "Restart this buffer's zerostack daemon without closing the buffer."
   (interactive)
+  (when (derived-mode-p 'zerostack-btw-mode)
+    (user-error "Temporary side chats cannot be restarted"))
   (when (zerostack--startup-active-p)
     (user-error "Wait for daemon startup before restarting"))
   (let ((args (if zerostack--session
@@ -4867,9 +4979,12 @@ _F_ fork        _/_ all commands                          _b_ login
      (unless (and (memq (car-safe form) '(login error)) (zerostack--login-reply (cdr form)))
        (zerostack--login-finish "Unexpected login response")))
     ('ready (zerostack--handle-ready (cdr form)))
+    ('btw (zerostack--btw-reply (cdr form)))
     ('ok (zerostack--handle-ok (cdr form)))
     ('login (zerostack--login-reply (cdr form)))
-    ('error (unless (zerostack--login-reply (cdr form)) (zerostack--handle-error (cdr form))))
+    ('error (unless (or (zerostack--login-reply (cdr form))
+                        (zerostack--btw-reply (cdr form)))
+              (zerostack--handle-error (cdr form))))
     ('sessions (zerostack--handle-sessions (cdr form)))
     ('status (zerostack--handle-status (cdr form)))
     ('timing (zerostack--handle-timing (cdr form)))
@@ -4981,7 +5096,7 @@ _F_ fork        _/_ all commands                          _b_ login
       (zerostack--restore-prompts request)
       ;; A rejected follow-up does not terminate the active turn.  Ask for
       ;; current activity instead of dismissing permissions or loop state.
-      (when (process-live-p zerostack--process) (zerostack--request-metadata)))
+      (when (or zerostack--btw-source (process-live-p zerostack--process)) (zerostack--request-metadata)))
      ((equal zerostack--status "compacting...")
       (zerostack--set-thinking nil)
       (zerostack--set-status nil))))

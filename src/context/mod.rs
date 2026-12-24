@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 pub mod skills;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ContextFiles {
     pub agents: Option<String>,
     pub skills: Vec<skills::Skill>,

@@ -129,13 +129,16 @@ pub fn in_agent_directory() -> bool {
         .is_ok_and(|p| store::directory().canonicalize().as_ref().ok() == Some(&p))
 }
 
+pub(crate) fn is_personal_session(id: &str, cfg: &Config) -> Result<bool> {
+    Ok(host(cfg).is_none()
+        && in_agent_directory()
+        && Store::read()?.agent_session.as_deref() == Some(id))
+}
+
 /// The ordinary launcher and board can also resume the personal session. Hold
 /// this process lock through the listener's lifetime, regardless of entry point.
 pub fn personal_lock(id: &str, cfg: &Config) -> Result<Option<fs::File>> {
-    if host(cfg).is_some()
-        || !in_agent_directory()
-        || Store::read()?.agent_session.as_deref() != Some(id)
-    {
+    if !is_personal_session(id, cfg)? {
         return Ok(None);
     }
     let file = store::lock_file("agent-daemon.lock")?;
