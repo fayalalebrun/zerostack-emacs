@@ -366,3 +366,22 @@ fn discovered_efforts_and_windows_are_provider_specific() {
     }
     assert!(capabilities("openai", model).is_none());
 }
+
+#[test]
+fn running_session_picks_up_another_process_refresh() {
+    let dir = TestDirectory::new();
+    let cache = dir.cache();
+    for (age, id) in [(60, "old"), (0, "new")] {
+        write_record(
+            &dir.0,
+            "scope",
+            &Record {
+                version: CACHE_VERSION,
+                fetched_at: now() - age,
+                models: vec![model(id)],
+            },
+        )
+        .unwrap();
+        assert_eq!(cache.snapshot("scope").unwrap().models[0].id, id);
+    }
+}

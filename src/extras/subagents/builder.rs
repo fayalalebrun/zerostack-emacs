@@ -6,6 +6,7 @@ use rig::agent::{Agent, AgentBuilder};
 #[allow(clippy::too_many_arguments)]
 fn build_explore_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>(
     model: M,
+    audio_route: tools::read::AudioRoute,
     max_turns: usize,
     max_tokens: Option<u64>,
     max_text_file_size: u64,
@@ -41,11 +42,14 @@ fn build_explore_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>
     }
 
     let context_tracker = tools::new_context_tracker(std::iter::empty());
+    let model = model.into();
+    let audio_model = model.id().unwrap_or_default().to_owned();
     let mut builder = AgentBuilder::new(model)
         .preamble(&preamble)
         .default_max_turns(max_turns)
         .tool(
             tools::ReadTool::new(None, None, Some(max_text_file_size), max_read_lines)
+                .with_audio(audio_route, &audio_model)
                 .with_context_tracker(context_tracker.clone()),
         )
         .tool(
@@ -99,6 +103,7 @@ pub(crate) async fn build_explore_agent(
     match model {
         AnyModel::OpenRouter(m, extra) => AnyAgent::OpenRouter(build_explore_agent_inner(
             m,
+            crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
             None,
             max_text_file_size,
@@ -114,6 +119,7 @@ pub(crate) async fn build_explore_agent(
         AnyModel::OpenAI(m) => AnyAgent::OpenAI(match m {
             OpenAiModel::Responses(m) => OpenAiAgent::Responses(build_explore_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Responses,
                 max_turns,
                 None,
                 max_text_file_size,
@@ -128,6 +134,7 @@ pub(crate) async fn build_explore_agent(
             )),
             OpenAiModel::Completions(m) => OpenAiAgent::Completions(build_explore_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 max_turns,
                 None,
                 max_text_file_size,
@@ -143,6 +150,7 @@ pub(crate) async fn build_explore_agent(
             OpenAiModel::Codex(m) => OpenAiAgent::Codex(
                 build_explore_agent_inner(
                     m,
+                    crate::agent::tools::read::AudioRoute::Codex,
                     max_turns,
                     None,
                     max_text_file_size,
@@ -160,6 +168,7 @@ pub(crate) async fn build_explore_agent(
             OpenAiModel::OpenCodeGoResponses(m, model) => {
                 OpenAiAgent::Responses(build_explore_agent_inner(
                     m,
+                    crate::agent::tools::read::AudioRoute::Unsupported,
                     max_turns,
                     None,
                     max_text_file_size,
@@ -176,6 +185,7 @@ pub(crate) async fn build_explore_agent(
             OpenAiModel::OpenCodeGoCompletions(m, model) => {
                 OpenAiAgent::OpenCodeGoCompletions(build_explore_agent_inner(
                     m,
+                    crate::agent::tools::read::AudioRoute::Unsupported,
                     max_turns,
                     None,
                     max_text_file_size,
@@ -193,6 +203,7 @@ pub(crate) async fn build_explore_agent(
         AnyModel::OpenCodeGoMessages(m, model) => {
             let agent = build_explore_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 max_turns,
                 Some(crate::cli::Cli::default().resolve_max_tokens(cfg)),
                 max_text_file_size,
@@ -209,6 +220,7 @@ pub(crate) async fn build_explore_agent(
         }
         AnyModel::Anthropic(m) => AnyAgent::Anthropic(build_explore_agent_inner(
             m,
+            crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
             None,
             max_text_file_size,
@@ -223,6 +235,7 @@ pub(crate) async fn build_explore_agent(
         )),
         AnyModel::Gemini(m) => AnyAgent::Gemini(build_explore_agent_inner(
             m,
+            crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
             None,
             max_text_file_size,
@@ -237,6 +250,7 @@ pub(crate) async fn build_explore_agent(
         )),
         AnyModel::Ollama(m) => AnyAgent::Ollama(build_explore_agent_inner(
             m,
+            crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
             None,
             max_text_file_size,

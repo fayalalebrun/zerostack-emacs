@@ -130,6 +130,8 @@ impl Session {
             msg.estimated_tokens -= charge;
             self.total_estimated_tokens = self.total_estimated_tokens.saturating_sub(charge);
         }
+        tracing::debug!(model = %self.model, active = usage.clips, evicted = removed.clips,
+            bytes = usage.bytes, measured_ms = usage.ms, unmeasured = usage.unknown, "audio preflight");
         *USAGE.lock().unwrap_or_else(|e| e.into_inner()) = Some(usage);
         (removed.clips > 0).then(|| {
             format!(

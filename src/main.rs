@@ -872,6 +872,9 @@ async fn run_subagent_child(
 ) -> anyhow::Result<()> {
     use std::io::Write;
 
+    if let Some(note) = session.preflight_audio() {
+        tracing::info!("{note}");
+    }
     let history = agent::runner::convert_history(session);
     session.name = format!("subagent: {}", prompt.chars().take(64).collect::<String>()).into();
     session.add_message(MessageRole::User, prompt);
@@ -906,6 +909,7 @@ async fn run_subagent_child(
                 call_id,
                 name,
                 output,
+                media: _media,
                 loaded_context,
                 duration_ms,
                 is_error,
@@ -919,6 +923,8 @@ async fn run_subagent_child(
                     loaded_context,
                     duration_ms,
                 );
+                #[cfg(feature = "multimodal")]
+                session.attach_tool_media(&_media)?;
                 if let Some(result) = session
                     .messages
                     .last_mut()

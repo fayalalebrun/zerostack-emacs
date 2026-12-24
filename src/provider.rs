@@ -661,6 +661,16 @@ fn ensure_codex_instructions(
     }
     resolve_codex_effort(object);
     normalize_codex_input_content(object.get_mut("input"));
+    if let Some(input) = object.get("input").and_then(serde_json::Value::as_array) {
+        let count = input
+            .iter()
+            .filter_map(|item| item.get("output").or_else(|| item.get("content")))
+            .filter_map(serde_json::Value::as_array)
+            .flatten()
+            .filter(|part| part["type"] == "input_audio")
+            .count();
+        tracing::debug!(included = count, "Codex request audio parts");
+    }
     serde_json::to_vec(&value)
         .map(bytes::Bytes::from)
         .map_err(|e| http_client::Error::Permanent(Box::new(e)))
@@ -1076,12 +1086,6 @@ fn opencode_go_reasoning_params(
 
 /// Whether this provider route can carry an audio part at all.
 ///
-/// The model is only half the answer. The wire is the other half: rig encodes
-/// audio as `input_audio` on OpenAI chat completions, and the Responses API used
-/// by the codex route has no audio part, so rig substitutes a text placeholder
-/// ("(audio omitted: the provider cannot receive it in this form)") instead of
-/// the recording. A model that accepts audio on a route that cannot carry it
-/// hears nothing, and nothing fails, which is the worst combination.
 pub fn provider_carries_audio(provider: &str) -> bool {
     // The codex route is included because this tree patches its encoder: the
     // vendored rig-core sends inline `input_audio` on the Responses API.
@@ -2109,6 +2113,7 @@ async fn build_openai_agent(
         OpenAiModel::Responses(m) => OpenAiAgent::Responses(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Responses,
                 cli,
                 cfg,
                 context,
@@ -2129,6 +2134,7 @@ async fn build_openai_agent(
         OpenAiModel::Completions(m) => OpenAiAgent::Completions(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2149,6 +2155,7 @@ async fn build_openai_agent(
         OpenAiModel::Codex(m) => OpenAiAgent::Codex(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Codex,
                 cli,
                 cfg,
                 context,
@@ -2168,6 +2175,7 @@ async fn build_openai_agent(
         OpenAiModel::OpenCodeGoResponses(m, model) => OpenAiAgent::Responses(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2193,6 +2201,7 @@ async fn build_openai_agent(
         OpenAiModel::OpenCodeGoCompletions(m, model) => OpenAiAgent::OpenCodeGoCompletions(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2238,6 +2247,7 @@ pub async fn build_agent(
         AnyModel::OpenRouter(m, routing) => AnyAgent::OpenRouter(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2274,6 +2284,7 @@ pub async fn build_agent(
         AnyModel::OpenCodeGoMessages(m, model) => AnyAgent::Anthropic(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2299,6 +2310,7 @@ pub async fn build_agent(
         AnyModel::Anthropic(m) => AnyAgent::Anthropic(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2316,6 +2328,7 @@ pub async fn build_agent(
         AnyModel::Gemini(m) => AnyAgent::Gemini(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2333,6 +2346,7 @@ pub async fn build_agent(
         AnyModel::Ollama(m) => AnyAgent::Ollama(
             builder::build_agent_inner(
                 m,
+                crate::agent::tools::read::AudioRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2409,7 +2423,7 @@ impl TestAgent {
                             call_id: None,
                             name: name.into(),
                             output: output.into(),
-                            images: Vec::new(),
+                            media: Vec::new(),
                             loaded_context: Vec::new(),
                             duration_ms: 1,
                             display_artifact: None,

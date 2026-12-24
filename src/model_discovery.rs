@@ -230,11 +230,19 @@ impl Cache {
     }
 
     fn snapshot(&self, key: &str) -> Option<Record> {
+        // A different session can refresh this account while we are running.
+        // Reconcile at discovery boundaries, never once per attachment.
+        let disk = read_record(&self.directory.join(format!("{key}.json")));
         let mut slots = self.slots.lock().unwrap();
-        slots
-            .entry(key.to_string())
-            .or_insert_with(|| read_record(&self.directory.join(format!("{key}.json"))))
-            .clone()
+        let slot = slots.entry(key.to_string()).or_default();
+        if let Some(record) = disk
+            && slot
+                .as_ref()
+                .is_none_or(|old| old.fetched_at <= record.fetched_at)
+        {
+            *slot = Some(record);
+        }
+        slot.clone()
     }
 
     async fn refresh<F, Fut>(

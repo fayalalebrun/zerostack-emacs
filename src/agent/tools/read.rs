@@ -47,7 +47,28 @@ fn source_artifact(path: &str, contents: String, truncated: bool) -> crate::even
 /// the usual fix is one ffmpeg line.
 const MAX_INLINE_AUDIO_BYTES: u64 = 8 * 1024 * 1024;
 
+#[cfg(feature = "multimodal")]
+pub(crate) fn audio_part(path: &str, mime: &str, bytes: &[u8]) -> rig::message::ToolResultContent {
+    let filename = std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio");
+    let url = format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes));
+    rig::message::ToolResultContent::Json {
+        value: serde_json::json!({"zerostack_audio": {"filename": filename, "url":url}}),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum AudioRoute {
+    Codex,
+    Responses,
+    Unsupported,
+}
+
 pub struct ReadTool {
+    #[cfg(feature = "multimodal")]
+    audio: (AudioRoute, String),
     pub permission: Option<PermCheck>,
     pub ask_tx: Option<AskSender>,
     pub max_lines: u64,
@@ -62,11 +83,42 @@ impl ReadTool {
         max_lines: u64,
     ) -> Self {
         ReadTool {
+            #[cfg(feature = "multimodal")]
+            audio: (AudioRoute::Unsupported, String::new()),
             permission,
             ask_tx,
             max_lines,
             context_tracker: None,
         }
+    }
+
+    pub fn with_audio(self, route: AudioRoute, model: &str) -> Self {
+        #[cfg(feature = "multimodal")]
+        return Self {
+            audio: (route, model.to_owned()),
+            ..self
+        };
+        #[cfg(not(feature = "multimodal"))]
+        {
+            let _ = (route, model);
+            self
+        }
+    }
+
+    #[cfg(feature = "multimodal")]
+    fn audio_refusal(&self) -> Option<String> {
+        let provider = match self.audio.0 {
+            AudioRoute::Codex => "openai-codex",
+            AudioRoute::Responses => "openai",
+            AudioRoute::Unsupported => {
+                return Some("This route cannot send audio tool results".into());
+            }
+        };
+        crate::extras::multimodal::media_refusal(
+            provider,
+            &self.audio.1,
+            crate::session::AttachmentKind::Audio,
+        )
     }
 
     pub fn with_context_tracker(mut self, tracker: ContextTracker) -> Self {
@@ -93,6 +145,14 @@ impl ReadTool {
             }),
         );
 
+        #[cfg(feature = "multimodal")]
+        let desc = if self.audio_refusal().is_none() {
+            format!(
+                "Listen to audio files (WAV, MP3, OGG, FLAC, M4A, AAC) by reading the file directly. The result includes native audio, not a transcript. {desc}"
+            )
+        } else {
+            desc
+        };
         (desc, params)
     }
 }
@@ -148,9 +208,7 @@ impl Tool for ReadTool {
             let detected_mime =
                 crate::extras::multimodal::detect_media(std::path::Path::new(&path));
             let image_path = detected_mime.is_some_and(|mime| mime.starts_with("image/"));
-            // Audio is detected by extension or by signature: it cannot ride the
-            // tool result, so it is registered for the session to attach and the
-            // tool returns a description instead of binary garbage.
+            // Detect audio by extension or signature.
             let audio_mime = crate::extras::multimodal::audio_mime_from_magic(&signature)
                 .or_else(|| detected_mime.filter(|mime| mime.starts_with("audio/")));
             if let Some(mime) = audio_mime {
@@ -176,38 +234,30 @@ impl Tool for ReadTool {
                         limit = MAX_INLINE_AUDIO_BYTES / (1024 * 1024)
                     )));
                 }
-                crate::extras::multimodal::remember_pending_media(
-                    std::path::Path::new(&path),
-                    mime,
-                );
-                let description = format!(
-                    "Read audio: {} ({mime}, {file_size} bytes). The recording is attached to this result; listen to it.",
-                    path
-                );
+                if let Some(reason) = self.audio_refusal() {
+                    return Err(ToolError::Msg(reason));
+                }
+                let mut bytes = Vec::with_capacity(file_size as usize);
+                (&mut file)
+                    .take(MAX_INLINE_AUDIO_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .await?;
+                if bytes.len() as u64 != file_size {
+                    return Err(ToolError::Msg(
+                        "Audio size changed during read. Retry the read.".into(),
+                    ));
+                }
+                let description = format!("Read audio: {path} ({mime}, {file_size} bytes).");
                 let description = match coaching {
                     Some(msg) => format!("{msg}\n\n{description}"),
                     None => description,
                 };
-                // The recording rides the same request: a tool result cannot carry
-                // audio, so the vendored Responses encoder turns this marker into a
-                // user message with the audio part, right after the function output.
-                // The session attachment is kept for replay and compaction.
-                let encoded = std::fs::read(&path)
-                    .ok()
-                    .map(|bytes| BASE64_STANDARD.encode(bytes));
-                let mut content = vec![rig::completion::message::ToolResultContent::Text(
-                    rig::completion::message::Text::new(description.clone()),
-                )];
-                if let Some(encoded) = encoded {
-                    content.push(rig::completion::message::ToolResultContent::Json {
-                        value: serde_json::json!({
-                            "zerostack_audio": {
-                                "description": description,
-                                "url": format!("data:{mime};base64,{encoded}"),
-                            }
-                        }),
-                    });
-                }
+                let content = vec![
+                    rig::completion::message::ToolResultContent::Text(
+                        rig::completion::message::Text::new(description),
+                    ),
+                    audio_part(&path, mime, &bytes),
+                ];
                 return Ok(rig::tool::ToolOutput::content(content)
                     .map_err(|error| ToolError::Msg(error.to_string()))?);
             }
@@ -442,10 +492,6 @@ mod tests {
     #[cfg(feature = "multimodal")]
     #[tokio::test]
     async fn an_audio_read_carries_the_recording_in_the_same_turn() {
-        // A tool result cannot carry audio, so the read hands the recording over
-        // as a JSON marker that the vendored Responses encoder turns into a user
-        // message in the same request. Without the marker part, the model hears
-        // nothing until the next turn.
         let path =
             std::env::temp_dir().join(format!("zerostack-read-audio-{}.wav", uuid::Uuid::new_v4()));
         let mut wav = Vec::new();
@@ -462,7 +508,9 @@ mod tests {
         wav.extend_from_slice(b"data");
         wav.extend_from_slice(&0u32.to_le_bytes());
         std::fs::write(&path, &wav).unwrap();
-        let tool = ReadTool::new(None, None, None, 2000);
+        let tool = ReadTool::new(None, None, None, 2000)
+            .with_audio(super::AudioRoute::Codex, "audio-test");
+        assert!(tool.description().contains("Listen to audio"));
         let output = tool
             .call(
                 &mut rig::tool::ToolContext::new(),

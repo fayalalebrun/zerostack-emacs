@@ -424,20 +424,18 @@ mod modality_gate {
 
 #[cfg(feature = "multimodal")]
 mod audio_delivery {
-    use crate::extras::multimodal::{
-        audio_mime_from_magic, clear_pending_media, remember_pending_media, take_pending_media_for,
-    };
+    use crate::extras::multimodal::audio_mime_from_magic;
     use crate::session::{AttachmentKind, MessageRole, Session};
 
-    /// The pending-media list is process-wide, so these tests serialize.
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn lock() -> std::sync::MutexGuard<'static, ()> {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        clear_pending_media();
-        guard
+    fn attach(session: &mut Session, path: &std::path::Path) {
+        let part = crate::agent::tools::read::audio_part(
+            path.to_str().unwrap(),
+            "audio/wav",
+            &std::fs::read(path).unwrap(),
+        );
+        let media = crate::agent::runner::tool_result_media(true, &[part]);
+        session.attach_tool_media(&media).unwrap();
     }
-
     fn wav_bytes(seconds: u32) -> Vec<u8> {
         // 44-byte canonical WAV header, mono 8 kHz 16-bit.
         let data_len = 8_000 * 2 * seconds;
@@ -488,36 +486,140 @@ mod audio_delivery {
         assert_eq!(audio_mime_from_magic(b"hello world\n"), None);
     }
 
-    #[test]
-    fn pending_media_is_taken_once_and_only_when_the_output_names_it() {
-        let _guard = lock();
-        let path = scratch("pending");
-        remember_pending_media(&path, "audio/wav");
-        assert!(
-            take_pending_media_for("Read audio: /nonexistent/other.wav (audio/wav, 10 bytes)")
-                .is_empty(),
-            "an unrelated result must not take the entry"
+    #[tokio::test]
+    async fn audio_tool_output_survives_followup_and_reload_on_the_responses_wire() {
+        use crate::agent::{
+            runner,
+            tools::{ReadArgs, ReadTool, read::AudioRoute},
+        };
+        use base64::Engine;
+        use rig::message::{Message, UserContent};
+        use rig::tool::Tool;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+        let path = scratch("wire");
+        let tool =
+            ReadTool::new(None, None, None, 2000).with_audio(AudioRoute::Codex, "audio-test");
+        let args = || ReadArgs {
+            path: path.display().to_string(),
+            offset: None,
+            limit: None,
+        };
+        let read = || async {
+            tool.call(&mut rig::tool::ToolContext::new(), args())
+                .await
+                .unwrap()
+                .into_content()
+        };
+        let (one, two) = tokio::join!(read(), read());
+        std::fs::remove_file(&path).unwrap();
+        let mut session = Session::new("openai-codex", "audio-test", 128000);
+        session.add_message(MessageRole::User, "Listen");
+        let mut live = vec![];
+        for (id, parts) in [("call_a", one), ("call_b", two)] {
+            session.add_tool_call_structured("read", &serde_json::json!({"path":path}), id, None);
+            session.add_tool_result_structured("read", "Read audio", id, None);
+            session
+                .attach_tool_media(&runner::tool_result_media(true, &parts))
+                .unwrap();
+            live.push(parts);
+        }
+        let mut history = runner::convert_history(&session);
+        let mut iter = live.into_iter();
+        for item in &mut history {
+            if let Message::User { content } = item
+                && let UserContent::ToolResult(result) = &mut content[0]
+            {
+                result.content = iter.next().unwrap();
+            }
+        }
+        assert!(iter.next().is_none());
+        session.add_message(MessageRole::Assistant, "Done");
+        let restored: Session =
+            serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        let expected = format!(
+            "data:audio/wav;base64,{}",
+            base64::prelude::BASE64_STANDARD.encode(wav_bytes(1))
         );
-
-        let described = format!("Read audio: {} (audio/wav, 16044 bytes)", path.display());
-        let taken = take_pending_media_for(&described);
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].mime, "audio/wav");
+        for history in [
+            history,
+            runner::convert_history(&session),
+            runner::convert_history(&restored),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = rig::providers::openai::OpenAIConfig::new("test")
+                .with_base_url(format!("http://{}", listener.local_addr().unwrap()))
+                .connect(rig::http_client::ReqwestClient::from(
+                    reqwest::Client::builder().no_proxy().build().unwrap(),
+                ));
+            let agent = rig::agent::AgentBuilder::new(client.responses("audio-test"))
+                .tool(
+                    ReadTool::new(None, None, None, 2000)
+                        .with_audio(AudioRoute::Codex, "audio-test"),
+                )
+                .build();
+            let run = runner::spawn_agent(agent, "continue".into(), history);
+            let body = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut reader = tokio::io::BufReader::new(listener.accept().await.unwrap().0);
+                let mut size = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, n)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        size = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).await.unwrap();
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await
+                    .unwrap();
+                body
+            })
+            .await
+            .unwrap();
+            drop(run);
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let results = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|v| v["type"] == "function_call_output")
+                .collect::<Vec<_>>();
+            assert_eq!(results.len(), 2);
+            for result in results {
+                assert_eq!(result["output"].as_array().unwrap().len(), 2);
+                assert_eq!(result["output"][1]["type"], "input_audio");
+                assert_eq!(result["output"][1]["audio_url"], expected);
+            }
+            assert!(!String::from_utf8(body).unwrap().contains("zerostack_audio"));
+        }
+        crate::model_discovery::seed_test_discovery();
+        session.model = "test-discovered".into();
+        let refused = format!("{:?}", runner::convert_history(&session));
+        assert!(refused.contains("unavailable in this request"));
+        assert!(!refused.contains("data:audio"));
         assert!(
-            take_pending_media_for(&described).is_empty(),
-            "an entry is consumed once, so a repeated read cannot attach twice"
+            !ReadTool::new(None, None, None, 2000)
+                .with_audio(AudioRoute::Codex, "test-discovered")
+                .description()
+                .contains("Listen to audio")
         );
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_dir_all(crate::session::storage::media_dir(&session.id)).unwrap();
     }
-
     #[test]
     fn a_read_recording_becomes_an_audio_attachment_on_the_tool_result() {
-        let _guard = lock();
         let path = scratch("attach");
-        remember_pending_media(&path, "audio/wav");
         let mut session = Session::new("openai", "gpt-6.3-astra", 128_000);
         let described = format!("Read audio: {} (audio/wav, 16044 bytes)", path.display());
         session.add_tool_result_structured("read", &described, "call-1", None);
+        attach(&mut session, &path);
 
         let record = session
             .messages
@@ -537,7 +639,6 @@ mod audio_delivery {
 
     #[test]
     fn a_text_read_attaches_nothing() {
-        let _guard = lock();
         let mut session = Session::new("openai", "gpt-6.3-astra", 128_000);
         session.add_tool_result_structured("read", "File: a.rs\n\nfn main() {}", "call-2", None);
         let record = session
@@ -550,12 +651,11 @@ mod audio_delivery {
 
     #[test]
     fn compaction_says_the_recording_is_gone() {
-        let _guard = lock();
         let path = scratch("compact");
-        remember_pending_media(&path, "audio/wav");
         let mut session = Session::new("openai", "gpt-6.3-astra", 128_000);
         let described = format!("Read audio: {} (audio/wav, 16044 bytes)", path.display());
         session.add_tool_result_structured("read", &described, "call-3", None);
+        attach(&mut session, &path);
         // Media is dropped with the messages that carried it, so the note must
         // appear in the summary the next turn reads.
         session.compress("summary".to_string(), 1, 100);

@@ -104,7 +104,8 @@ pub struct DisplayArtifact {
 }
 
 #[derive(Debug, Clone)]
-pub struct ToolResultImage {
+pub struct ToolResultMedia {
+    pub filename: Option<String>,
     pub data: Vec<u8>,
     pub mime: CompactString,
 }
@@ -125,7 +126,7 @@ pub enum AgentEvent {
         call_id: Option<CompactString>,
         name: CompactString,
         output: CompactString,
-        images: Vec<ToolResultImage>,
+        media: Vec<ToolResultMedia>,
         loaded_context: Vec<String>,
         duration_ms: u64,
         display_artifact: Option<DisplayArtifact>,

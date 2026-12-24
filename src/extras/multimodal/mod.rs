@@ -245,11 +245,7 @@ pub fn load_attachment(path: &Path) -> std::io::Result<MediaAttachment> {
 
 /// Why a piece of media cannot be delivered, or `None` when it can.
 ///
-/// Both halves must agree. The model decides from the catalog, and the provider
-/// decides from its wire: rig encodes audio on chat completions and has no audio
-/// part on the Responses API, where it substitutes a text placeholder. Reporting
-/// only the model half is what made a recording look attached while the model
-/// heard silence.
+/// Check both the catalog and the wire. Unknown modalities are not an explicit refusal.
 pub fn media_refusal(
     provider: &str,
     model: &str,
@@ -350,61 +346,4 @@ pub fn audio_mime_from_magic(signature: &[u8]) -> Option<&'static str> {
         return Some("audio/mp4");
     }
     None
-}
-
-/// A media file a tool has read and wants delivered to the model.
-///
-/// Tools cannot reach the session, and rig's tool-result content has no audio
-/// variant, so audio cannot ride a tool result the way an image can. A tool
-/// registers the file here; the session attaches it to the tool-result record,
-/// which is what `tool_result_messages` converts into a user message with audio.
-#[derive(Debug, Clone)]
-pub struct PendingMedia {
-    pub path: std::path::PathBuf,
-    pub mime: String,
-}
-
-static PENDING_MEDIA: std::sync::Mutex<Vec<PendingMedia>> = std::sync::Mutex::new(Vec::new());
-
-/// Record that a tool read `path` and wants `mime` delivered with its result.
-pub fn remember_pending_media(path: &Path, mime: &str) {
-    let mut guard = PENDING_MEDIA
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if guard.iter().any(|pending| pending.path == path) {
-        return;
-    }
-    guard.push(PendingMedia {
-        path: path.to_path_buf(),
-        mime: mime.to_string(),
-    });
-}
-
-/// Take the pending media a tool result refers to.
-///
-/// Matching is by the path appearing in the result text: the tool has already
-/// written the path into its output, and there is no call id to key on. An entry
-/// is consumed once, so a repeated read of the same file does not attach twice.
-pub fn take_pending_media_for(output: &str) -> Vec<PendingMedia> {
-    let mut guard = PENDING_MEDIA
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let mut taken = Vec::new();
-    let mut index = 0;
-    while index < guard.len() {
-        if output.contains(&guard[index].path.to_string_lossy().to_string()) {
-            taken.push(guard.remove(index));
-        } else {
-            index += 1;
-        }
-    }
-    taken
-}
-
-/// Clear the pending list. For tests.
-pub fn clear_pending_media() {
-    PENDING_MEDIA
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clear();
 }

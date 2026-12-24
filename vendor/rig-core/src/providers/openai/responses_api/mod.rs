@@ -94,47 +94,34 @@ fn unsendable(part: &str) -> EncodeError {
 }
 
 /// A tool result's `output`: one text as a string, anything else as its
-/// ordered parts, plus any inline audio the result carries.
-///
-/// ZeroStack patch: a function output cannot carry audio, so a tool hands it
-/// over as a `zerostack_audio` marker and the caller sends it as a user
-/// message right after the function output. That is what makes a recording
-/// usable in the turn that produced it.
-fn result_output(
-    content: &[ToolResultContent],
-) -> Result<(Value, Vec<String>), EncodeError> {
-    let mut audio = Vec::new();
-    let mut parts = Vec::new();
-    for part in content {
-        parts.push(match part {
-            ToolResultContent::Text(text) => json!({"type": "input_text", "text": text.text}),
-            ToolResultContent::Json { value } => match value.get("zerostack_audio") {
-                Some(block) => {
-                    if let Some(url) = block.get("url").and_then(Value::as_str) {
-                        audio.push(url.to_string());
-                    }
-                    let text = block
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(|text| text.to_string())
-                        .unwrap_or_else(|| value.to_string());
-                    json!({"type": "input_text", "text": text})
-                }
-                None => json!({"type": "input_text", "text": value.to_string()}),
-            },
-            ToolResultContent::Image(image) => {
-                image_part(image).ok_or_else(|| unsendable("tool-result image"))?
+/// ordered parts.
+fn result_output(read: bool, content: &[ToolResultContent]) -> Result<Value, EncodeError> {
+    let mut parts = content
+        .iter()
+        .map(|part| match part {
+            ToolResultContent::Text(text) => Ok(json!({"type": "input_text", "text": text.text})),
+            // ZeroStack: Rig has no audio variant for a tool result. Preserve
+            // the part in its original position inside the Responses output.
+            ToolResultContent::Json { value } if read && value.get("zerostack_audio").is_some() => {
+                let url = value["zerostack_audio"]["url"].as_str()
+                    .filter(|url| url.starts_with("data:audio/") && url.contains(";base64,"))
+                    .ok_or_else(|| unsendable("tool-result audio"))?;
+                Ok(json!({"type": "input_audio", "audio_url": url}))
             }
-        });
-    }
-    let mut parts = parts;
-    let output = match parts.as_mut_slice() {
+            ToolResultContent::Json { value } => {
+                Ok(json!({"type": "input_text", "text": value.to_string()}))
+            }
+            ToolResultContent::Image(image) => {
+                image_part(image).ok_or_else(|| unsendable("tool-result image"))
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match parts.as_mut_slice() {
         [part] if part.str("type") == Some("input_text") => {
             part.get_mut("text").map(Value::take).unwrap_or_default()
         }
         _ => Value::Array(parts),
-    };
-    Ok((output, audio))
+    })
 }
 
 /// The custom tools of a request: a call to one is a `custom_tool_call`,
@@ -190,7 +177,7 @@ fn input(
                         // result says so in its text.
                         UserContent::ToolResult(result) => {
                             let call_id = ids.spell(&result.call);
-                            let (output, audio) = result_output(&result.content)?;
+                            let output = result_output(result.name.as_str() == "read", &result.content)?;
                             items.push(
                                 if custom.calls.get(&call_id).copied().unwrap_or_else(|| {
                                     custom.tools.contains(result.name.as_str())
@@ -200,16 +187,6 @@ fn input(
                                     object! {"type": "function_call_output", "call_id": call_id, "output": output, "status": "completed"}
                                 },
                             );
-                            // ZeroStack patch: the audio a tool handed over rides the same
-                            // request as a user message, because a function output cannot
-                            // carry content parts on this API.
-                            for url in audio {
-                                items.push(json!({
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{"type": "input_audio", "audio_url": url}],
-                                }));
-                            }
                             continue;
                         }
                         UserContent::Image(image) => {

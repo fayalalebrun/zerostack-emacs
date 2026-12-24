@@ -26,7 +26,7 @@ there, and its audio work is a separate live/realtime client, not request conten
 
 ## The patch
 
-Two hunks in `patches/rig-core-audio.patch`, 42 lines total:
+The audio patch changes two files:
 
 1. `src/providers/openai/responses_api/wire.rs` — `encodes()` claims inline
    base64 audio. Without this the shaper substitutes the placeholder before the
@@ -99,63 +99,32 @@ The file was a synthetic 3 s 660 Hz WAV, so both the duration and the content
 came from the audio. A 0 s WAV returns `audio_too_short`, which is a further
 confirmation that the part is decoded rather than ignored.
 
-Not verified: the round trip from a zerostack tool result. Delivery happens on
-the turn after the read, because a tool result cannot carry audio (rig has no
-such content variant) and rig 0.47's hook API cannot inject a message after a tool
-call. A print-mode run (`-p ...`) is not a valid test: tool results are not
-persisted to the session there, so nothing is attached to replay.
+## Tool audio and replay
 
-A correct live check is therefore two turns in an interactive session: read the
-recording, then ask about it in the following message.
+For OpenAI Responses and Codex, `read` advertises native audio if the model
+catalog does not refuse it. A read checks the model again before it returns
+bytes. Other tool transports refuse audio instead of sending base64 as text.
+This does not change the separate user upload path.
 
-## Cost
+Rig has no audio variant in `ToolResultContent`. The live tool and history
+replay use `audio_part` to make the same internal JSON part. The Responses
+encoder replaces that part on `read` results with
+`{"type":"input_audio","audio_url":"data:audio/wav;base64,…"}` in the
+`function_call_output.output` array. The description appears once. No extra
+user message is necessary. A tool event carries the exact bytes to the session.
+It does not look up the original file by path. If the current model cannot
+receive the stored recording, the note applies only to the current request.
 
-`vendor/rig-core` is 8.4 MB of source. The patch is two hunks, so an upgrade is a
-rebase of 42 lines against a file that moves slowly (47 lines today). If upstream ever adds audio
-to the Responses encoder, delete `vendor/` and the `[patch.crates-io]` section.
-
-## Same-turn audio
-
-A recording read by a tool reaches the model in the **same turn**, which is what
-makes it usable: the answer arrives in the reply to the prompt that asked for the
-file, not one prompt later.
-
-It works in three steps:
-
-1. `read` returns the description as text plus a marker part:
-   `{"zerostack_audio": {"description": …, "url": "data:audio/wav;base64,…"}}`.
-   It still registers the session attachment, which stays the replay and
-   compaction record.
-2. `result_output` in the vendored encoder recognises the marker, keeps the
-   description as the function output's text, and collects the URL. The marker is
-   never sent to the API.
-3. Right after the `function_call_output` item, the encoder pushes a user message
-   carrying `{"type": "input_audio", "audio_url": url}`. A function output cannot
-   carry content parts, but a user message can, and the API accepts audio there.
-
-`rig-agent` needs no patch: the marker travels in `ToolResultContent::Json`, which
-already exists, so the loop and the crates.io crates are untouched.
-
-Verified, single turn, print mode, codex route:
-
-```
-file:    /tmp/qz-1.wav — 0.7 s at 300 Hz, then 0.7 s at 1200 Hz
-prompt:  use the read tool on /tmp/qz-1.wav, then answer: total duration, how
-         many distinct tones, does the pitch rise or fall
-answer:  1.4 seconds, 2 distinct tones, rising pitch.
-```
-
-The filename carries no hint, so all three facts came from the audio. Two earlier
-attempts to prove this were invalid and are recorded here so the mistake is not
-repeated: a 3 s file named `tone3s.wav` leaked its answer in the name, and a
-print-mode run before the marker existed had no audio in the request at all.
-
-Chat-completions routes still get audio only on the next turn: their tool
-messages carry text, and their audio encoding happens on user messages.
+The `audio_tool_output_survives_followup_and_reload_on_the_responses_wire`
+test captures local HTTP requests for two concurrent reads, a follow-up,
+and a session reload. It checks the payload against the original WAV bytes
+after the source file is gone. This tests serialization, not model perception.
+Use a neutral filename and ask about different features of a synthetic signal
+on each turn for a live listening check.
 
 ## Interactive audio window
 
-Before a new Emacs or terminal prompt, ZeroStack checks stored recordings and
+Before an Emacs prompt or a resumed child prompt, ZeroStack checks stored recordings and
 pending uploads on OpenAI and Codex routes. The local limits are 20 minutes
 of measured audio and 64 MiB of file data. WAV headers supply the duration.
 For other formats, `get_context_remaining` reports an upper bound on the time
@@ -168,6 +137,11 @@ keeps the current turn together. It saves the omission on that attachment,
 not on the file. Other uses of the same recording remain independent. Emacs
 shows the removal in the activity log. This does not change the file size
 limit for a single `read` call.
+
+Persistent Emacs sessions check the account cache at each prompt and refresh
+expired records. Debug logs show the preflight byte count, duration, and
+number of evictions. The Codex transport logs the number of encoded audio
+parts. These diagnostics do not contain audio bytes.
 
 ## Model catalog memory
 

@@ -978,59 +978,39 @@ impl Session {
                 duration_ms,
             }),
         });
-        // Media a tool registered while producing this result (audio) cannot ride
-        // the tool content, so it becomes an attachment on the record. The send
-        // path converts it into a user message and gates it on the model.
-        #[cfg(feature = "multimodal")]
-        let mut media_tokens = 0u64;
-        #[cfg(not(feature = "multimodal"))]
-        let media_tokens = 0u64;
-        #[cfg(feature = "multimodal")]
-        {
-            let pending = crate::extras::multimodal::take_pending_media_for(&content);
-            for media in pending {
-                let bytes = match std::fs::read(&media.path) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        tracing::warn!("failed to read pending media: {error}");
-                        continue;
-                    }
-                };
-                let filename = media
-                    .path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .unwrap_or("media")
-                    .to_string();
-                match crate::extras::multimodal::persist_bytes(
-                    &self.id,
-                    &filename,
-                    &media.mime,
-                    &bytes,
-                ) {
-                    Ok(attachment) => {
-                        media_tokens = media_tokens.saturating_add(attachment.token_estimate);
-                        if let Some(record) = self
-                            .messages
-                            .last_mut()
-                            .and_then(|message| message.tool_result.as_mut())
-                        {
-                            record.attachments.push(attachment);
-                        }
-                    }
-                    Err(error) => tracing::warn!("failed to persist pending media: {error}"),
-                }
-            }
-        }
-        self.total_estimated_tokens = self
-            .total_estimated_tokens
-            .saturating_add(tokens)
-            .saturating_add(media_tokens);
-        if let Some(message) = self.messages.last_mut() {
-            message.estimated_tokens = message.estimated_tokens.saturating_add(media_tokens);
-        }
+        self.total_estimated_tokens = self.total_estimated_tokens.saturating_add(tokens);
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
         content
+    }
+
+    /// Persist the exact bytes that the runner received, never a second file read.
+    #[cfg(feature = "multimodal")]
+    pub(crate) fn attach_tool_media(
+        &mut self,
+        media: &[crate::event::ToolResultMedia],
+    ) -> anyhow::Result<()> {
+        let msg = self.messages.last_mut().expect("tool result was added");
+        let result = msg.tool_result.as_mut().expect("tool result was added");
+        for (index, item) in media.iter().enumerate() {
+            let filename = item.filename.clone().unwrap_or_else(|| {
+                format!(
+                    "read-image-{}.{}",
+                    index + 1,
+                    item.mime.strip_prefix("image/").unwrap_or("image")
+                )
+            });
+            let attachment = crate::extras::multimodal::persist_bytes(
+                &self.id, &filename, &item.mime, &item.data,
+            )?;
+            msg.estimated_tokens = msg
+                .estimated_tokens
+                .saturating_add(attachment.token_estimate);
+            self.total_estimated_tokens = self
+                .total_estimated_tokens
+                .saturating_add(attachment.token_estimate);
+            result.attachments.push(attachment);
+        }
+        Ok(())
     }
 
     fn tool_result_content(&self, name: &str, output: &str) -> (String, Option<PathBuf>) {

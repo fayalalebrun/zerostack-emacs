@@ -432,7 +432,7 @@ fn convert_history_inner(session: &Session) -> Vec<Message> {
                         attachment,
                     ) {
                         messages.push(Message::user(format!(
-                            "[{} omitted: {} does not accept this input]",
+                            "[{} unavailable in this request: {} does not accept this input. Earlier delivery is unknown.]",
                             attachment.filename, session.model
                         )));
                         continue;
@@ -586,9 +586,14 @@ fn tool_result_messages(
 ) -> Option<Vec<Message>> {
     let result = msg.tool_result.as_ref()?;
     let mut output = tool_result_output(msg);
+    if result.name == "read" && !result.attachments.is_empty() {
+        output = output
+            .trim_end_matches(" The recording is attached to this result; listen to it.")
+            .to_string();
+    }
     let mut messages = Vec::new();
     #[cfg(feature = "multimodal")]
-    let mut images = Vec::new();
+    let mut parts = Vec::new();
     #[cfg(feature = "multimodal")]
     for attachment in &result.attachments {
         // A tool result can carry media the active model does not accept, for
@@ -600,10 +605,13 @@ fn tool_result_messages(
             ));
             continue;
         }
-        if !crate::extras::multimodal::model_accepts(provider, model, attachment) {
-            let reason = crate::extras::multimodal::media_refusal(provider, model, attachment.kind)
-                .unwrap_or_else(|| "not deliverable".to_string());
-            output.push_str(&format!("\n[{} omitted: {reason}]", attachment.filename));
+        if let Some(reason) =
+            crate::extras::multimodal::media_refusal(provider, model, attachment.kind)
+        {
+            output.push_str(&format!(
+                "\n[{} unavailable in this request: {reason}. Earlier delivery is unknown.]",
+                attachment.filename
+            ));
             continue;
         }
         match crate::extras::multimodal::load_persisted_attachment(session_id, attachment) {
@@ -615,18 +623,33 @@ fn tool_result_messages(
                 ) else {
                     unreachable!()
                 };
-                images.push(ToolResultContent::Image(image));
+                parts.push(ToolResultContent::Image(image));
+            }
+            Ok(crate::extras::multimodal::MediaAttachment::Audio { data, mime, .. })
+                if result.name == "read"
+                    && matches!(provider, "openai" | "openai-codex" | "codex") =>
+            {
+                parts.push(crate::agent::tools::read::audio_part(
+                    &attachment.filename,
+                    &mime,
+                    &data,
+                ));
             }
             Ok(media) => messages.extend(media_to_messages(&[media])),
             Err(error) => output.push_str(&format!(
-                "\n[failed to load image attachment {}: {error}]",
+                "\n[failed to load {} attachment {}: {error}]",
+                if attachment.mime.starts_with("audio/") {
+                    "audio"
+                } else {
+                    "image"
+                },
                 attachment.filename
             )),
         }
     }
     let mut content = vec![ToolResultContent::Text(Text::new(output))];
     #[cfg(feature = "multimodal")]
-    content.extend(images);
+    content.extend(parts);
     messages.insert(
         0,
         Message::User {
@@ -648,13 +671,29 @@ fn tool_result_messages(
 }
 
 #[cfg(feature = "multimodal")]
-fn tool_result_images(content: &[ToolResultContent]) -> Vec<crate::event::ToolResultImage> {
+pub(crate) fn tool_result_media(
+    read: bool,
+    content: &[ToolResultContent],
+) -> Vec<crate::event::ToolResultMedia> {
     use base64::Engine;
     use base64::prelude::BASE64_STANDARD;
 
     content
         .iter()
         .filter_map(|item| {
+            if read && let ToolResultContent::Json { value } = item {
+                let block = value.get("zerostack_audio")?;
+                let (mime, data) = block
+                    .get("url")?
+                    .as_str()?
+                    .strip_prefix("data:")?
+                    .split_once(";base64,")?;
+                return Some(crate::event::ToolResultMedia {
+                    filename: Some(block.get("filename")?.as_str()?.to_owned()),
+                    data: BASE64_STANDARD.decode(data).ok()?,
+                    mime: CompactString::new(mime),
+                });
+            }
             let ToolResultContent::Image(image) = item else {
                 return None;
             };
@@ -662,7 +701,8 @@ fn tool_result_images(content: &[ToolResultContent]) -> Vec<crate::event::ToolRe
                 return None;
             };
             let mime = image.media_type.as_ref()?.to_mime_type();
-            Some(crate::event::ToolResultImage {
+            Some(crate::event::ToolResultMedia {
+                filename: None,
                 data: BASE64_STANDARD.decode(data).ok()?,
                 mime: CompactString::new(mime),
             })
@@ -909,9 +949,12 @@ pub fn spawn_agent_in_turn(
                             }
                         }
                         #[cfg(feature = "multimodal")]
-                        let images = tool_result_images(&tool_result.content);
+                        let media = tool_result_media(
+                            tool_result.name.as_str() == "read",
+                            &tool_result.content,
+                        );
                         #[cfg(not(feature = "multimodal"))]
-                        let images = Vec::new();
+                        let media = Vec::new();
                         let name = tool_names
                             .remove(&tool_result.call)
                             .or_else(|| last_tool_name.take())
@@ -941,7 +984,7 @@ pub fn spawn_agent_in_turn(
                                     .map(|id| CompactString::new(id.as_str())),
                                 name: CompactString::new(name),
                                 output: CompactString::from(output.clone()),
-                                images: images.clone(),
+                                media,
                                 loaded_context,
                                 duration_ms,
                                 display_artifact,

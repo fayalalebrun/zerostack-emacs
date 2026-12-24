@@ -180,6 +180,7 @@ pub fn estimate_overhead(context: &ContextFiles, reasoning_enabled: bool) -> u64
 #[allow(clippy::too_many_arguments)]
 pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>(
     model: M,
+    audio_route: tools::read::AudioRoute,
     cli: &Cli,
     cfg: &Config,
     context: &ContextFiles,
@@ -209,6 +210,8 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         _ => build_preamble(context, reasoning_enabled),
     };
 
+    let model = model.into();
+    let audio_model = model.id().unwrap_or_default().to_owned();
     let mut builder = AgentBuilder::new(model).preamble(&preamble);
 
     if let Some(params) = additional_params {
@@ -258,12 +261,15 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         let max_find_results = cfg.resolve_max_find_results();
         let max_list_dir_entries = cfg.resolve_max_list_dir_entries();
         let mut builder = builder
-            .tool(tools::ReadTool::new(
-                permission.clone(),
-                ask_tx.clone(),
-                max_text_file_size,
-                max_read_lines,
-            ))
+            .tool(
+                tools::ReadTool::new(
+                    permission.clone(),
+                    ask_tx.clone(),
+                    max_text_file_size,
+                    max_read_lines,
+                )
+                .with_audio(audio_route, &audio_model),
+            )
             .tool(tools::WriteTool::new(
                 permission.clone(),
                 ask_tx.clone(),
