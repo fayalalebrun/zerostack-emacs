@@ -181,6 +181,7 @@ pub fn estimate_overhead(context: &ContextFiles, reasoning_enabled: bool) -> u64
 pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>(
     model: M,
     audio_route: tools::read::AudioRoute,
+    image_route: tools::ImageRoute,
     cli: &Cli,
     cfg: &Config,
     context: &ContextFiles,
@@ -211,7 +212,9 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
     };
 
     let model = model.into();
-    let audio_model = model.id().unwrap_or_default().to_owned();
+    let model_id = model.id().unwrap_or_default().to_owned();
+    #[cfg(not(feature = "multimodal"))]
+    let _ = image_route;
     let mut builder = AgentBuilder::new(model).preamble(&preamble);
 
     if let Some(params) = additional_params {
@@ -268,7 +271,7 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                     max_text_file_size,
                     max_read_lines,
                 )
-                .with_audio(audio_route, &audio_model),
+                .with_audio(audio_route, &model_id),
             )
             .tool(tools::WriteTool::new(
                 permission.clone(),
@@ -316,6 +319,21 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                 ask_tx.clone(),
             ))
             .tool(tools::context_remaining::ContextRemainingTool::new());
+
+        #[cfg(feature = "multimodal")]
+        if image_route == tools::ImageRoute::Codex {
+            let accepts_image = crate::extras::multimodal::media_refusal(
+                "openai-codex",
+                &model_id,
+                crate::session::AttachmentKind::Image,
+            )
+            .is_none();
+            builder = builder.tool(tools::GenerateImageTool::new(
+                permission.clone(),
+                ask_tx.clone(),
+                accepts_image,
+            ));
+        }
         if let Ok(Some(client)) = tools::html::CLIENT.try_with(Clone::clone) {
             let (preview, render) = tools::html::tools(client, permission.clone(), ask_tx.clone());
             builder = builder.tool(preview).tool(render);

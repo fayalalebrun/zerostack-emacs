@@ -28,6 +28,7 @@ pub struct PermissionConfig {
     pub read: Option<ToolPerm>,
     pub write: Option<ToolPerm>,
     pub edit: Option<ToolPerm>,
+    pub generate_image: Option<ToolPerm>,
     pub grep: Option<ToolPerm>,
     pub find_files: Option<ToolPerm>,
     pub list_dir: Option<ToolPerm>,

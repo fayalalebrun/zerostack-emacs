@@ -62,6 +62,22 @@ metadata snapshot. Model-specific reasoning controls, default models, and API
 compatibility rules remain separate from model discovery; a new model ID alone
 does not describe its API protocol or capabilities.
 
+## Image generation
+
+On the Codex route (`openai-codex` / `codex`) with a ChatGPT subscription,
+the agent can call `generate_image`. zerostack sends the request to the same
+Codex Images endpoint Codex uses,
+`https://chatgpt.com/backend-api/codex/images/generations`, with the refreshed
+subscription access token and account id. No API key is required, and the
+request counts against your plan's image quota. Image generation is not
+offered for API-key providers or custom providers, and plans without image
+access receive an error explaining the refusal.
+
+Generated images are saved in the workspace under `generated_images/` unless
+the model names another path. The picture is returned to the model as image
+tool content when the model accepts images, and is stored with the session like
+any other image attachment.
+
 ## OpenCode Go
 
 Subscribe to OpenCode Go, then run `zerostack auth login opencode-go` for Console

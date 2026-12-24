@@ -6,6 +6,8 @@ pub(crate) mod find_files;
 pub(crate) mod goal;
 pub(crate) mod grep;
 pub(crate) mod html;
+#[cfg(feature = "multimodal")]
+pub(crate) mod image_gen;
 pub(crate) mod interact;
 pub(crate) mod list_dir;
 pub(crate) mod read;
@@ -220,6 +222,8 @@ pub use edit::EditTool;
 pub use find_files::FindFilesTool;
 pub use goal::UpdateGoal;
 pub use grep::GrepTool;
+#[cfg(feature = "multimodal")]
+pub use image_gen::GenerateImageTool;
 pub use interact::{RequestUserInputTool, SleepTool};
 pub use list_dir::ListDirTool;
 pub use read::ReadTool;
@@ -228,6 +232,15 @@ pub use todo::WriteTodoList;
 #[cfg(feature = "veles")]
 pub use veles::VelesTool;
 pub use write::WriteTool;
+
+/// Whether the active route can generate images on the ChatGPT subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageRoute {
+    /// The Codex backend carries the subscription credential.
+    Codex,
+    /// Another provider; no image generation tool is registered.
+    Unsupported,
+}
 
 use std::io;
 

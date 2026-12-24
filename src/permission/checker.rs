@@ -41,6 +41,7 @@ impl PermissionChecker {
             ("read", &config.read),
             ("write", &config.write),
             ("edit", &config.edit),
+            ("generate_image", &config.generate_image),
             ("grep", &config.grep),
             ("find_files", &config.find_files),
             ("list_dir", &config.list_dir),

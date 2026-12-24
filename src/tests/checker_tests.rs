@@ -1430,3 +1430,32 @@ fn standard_respects_config_allow_over_cwd_auto_allow() {
         CheckResult::Allowed,
     ));
 }
+
+#[test]
+fn generate_image_permission_key_restricts_output_paths() {
+    let config = PermissionConfig {
+        generate_image: Some(ToolPerm::Granular(
+            [("/home/user/project/private/**".to_string(), Action::Deny)].into(),
+        )),
+        ..PermissionConfig::default()
+    };
+    let mut checker = PermissionChecker::new(
+        &configs_from(config),
+        SecurityMode::Standard,
+        Some(std::path::PathBuf::from("/home/user/project")),
+        default_modes(),
+    );
+    assert!(matches!(
+        checker.check_path("generate_image", "/home/user/project/out.png"),
+        CheckResult::Allowed,
+    ));
+    assert!(matches!(
+        checker.check_path("generate_image", "/home/user/project/private/out.png"),
+        CheckResult::Denied(_),
+    ));
+    let mut readonly = make_checker(SecurityMode::ReadOnly);
+    assert!(matches!(
+        readonly.check_path("generate_image", "/home/user/project/out.png"),
+        CheckResult::Denied(_),
+    ));
+}

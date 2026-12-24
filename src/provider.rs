@@ -28,7 +28,7 @@ use crate::permission::checker::PermCheck;
 use crate::sandbox::Sandbox;
 use crate::session::SessionMessage;
 
-const OPENAI_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+pub(crate) const OPENAI_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 pub(crate) const OPENCODE_GO_BASE_URL: &str = "https://opencode.ai/zen/go/v1";
 const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
 
@@ -561,24 +561,7 @@ impl CodexHttpClient {
         let auth = crate::auth::codex_request_auth()
             .await
             .map_err(to_http_error)?;
-        let bearer = HeaderValue::from_str(&format!("Bearer {}", auth.access_token))
-            .map_err(|e| to_http_error(e.into()))?;
-        headers.insert(reqwest::header::AUTHORIZATION, bearer);
-        let user_agent = HeaderValue::from_str(&format!(
-            "zerostack/{} ({}; {})",
-            env!("CARGO_PKG_VERSION"),
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ))
-        .map_err(|e| to_http_error(e.into()))?;
-        headers.insert(reqwest::header::USER_AGENT, user_agent);
-        let account =
-            HeaderValue::from_str(&auth.account_id).map_err(|e| to_http_error(e.into()))?;
-        headers.insert(HeaderName::from_static("chatgpt-account-id"), account);
-        headers.insert(
-            HeaderName::from_static("originator"),
-            HeaderValue::from_static("zerostack"),
-        );
+        insert_codex_headers(headers, &auth).map_err(to_http_error)?;
         if let Some(key) = self
             .prompt_cache_key
             .as_deref()
@@ -867,6 +850,38 @@ impl std::error::Error for CodexHttpError {}
 /// configuration, and body rewriting, not from a flaky transport.
 fn to_http_error(error: anyhow::Error) -> http_client::Error {
     http_client::Error::Permanent(Box::new(CodexHttpError(format!("{error:#}"))))
+}
+
+/// Insert the headers every Codex backend call carries for the ChatGPT
+/// subscription: bearer token, workspace account id, client identity, and user
+/// agent. Completion transports and the image tool share them.
+pub(crate) fn insert_codex_headers(
+    headers: &mut HeaderMap,
+    auth: &crate::auth::CodexRequestAuth,
+) -> anyhow::Result<()> {
+    let bearer = HeaderValue::from_str(&format!("Bearer {}", auth.access_token))?;
+    headers.insert(reqwest::header::AUTHORIZATION, bearer);
+    let user_agent = HeaderValue::from_str(&format!(
+        "zerostack/{} ({}; {})",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ))?;
+    headers.insert(reqwest::header::USER_AGENT, user_agent);
+    let account = HeaderValue::from_str(&auth.account_id)?;
+    headers.insert(HeaderName::from_static("chatgpt-account-id"), account);
+    headers.insert(
+        HeaderName::from_static("originator"),
+        HeaderValue::from_static("zerostack"),
+    );
+    Ok(())
+}
+
+/// Fresh header map for a Codex backend request.
+pub(crate) fn codex_headers(auth: &crate::auth::CodexRequestAuth) -> anyhow::Result<HeaderMap> {
+    let mut headers = HeaderMap::new();
+    insert_codex_headers(&mut headers, auth)?;
+    Ok(headers)
 }
 
 impl HttpClientExt for CodexHttpClient {
@@ -2114,6 +2129,7 @@ async fn build_openai_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Responses,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2135,6 +2151,7 @@ async fn build_openai_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2156,6 +2173,7 @@ async fn build_openai_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Codex,
+                crate::agent::tools::ImageRoute::Codex,
                 cli,
                 cfg,
                 context,
@@ -2176,6 +2194,7 @@ async fn build_openai_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2202,6 +2221,7 @@ async fn build_openai_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2248,6 +2268,7 @@ pub async fn build_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2285,6 +2306,7 @@ pub async fn build_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2311,6 +2333,7 @@ pub async fn build_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2329,6 +2352,7 @@ pub async fn build_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,
@@ -2347,6 +2371,7 @@ pub async fn build_agent(
             builder::build_agent_inner(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
+                crate::agent::tools::ImageRoute::Unsupported,
                 cli,
                 cfg,
                 context,

@@ -470,6 +470,29 @@ Remaining: 88000 tokens
 Useful before a wide search, a whole-file read, or a long tool loop. When no
 provider call has completed yet, the tool reports the local estimate.
 
+### generate_image
+
+With the `multimodal` feature (enabled by default), sessions on the Codex
+route (`openai-codex` / `codex`, signed in with a ChatGPT subscription) get a
+`generate_image` tool. It posts to the same Codex Images endpoint Codex uses
+(`/images/generations` on the ChatGPT backend) with the subscription bearer
+token from `auth.json`, so images count against the plan's image quota rather
+than an API key. API-key and custom providers do not expose the tool.
+
+The model supplies a self-contained prompt and may pass `size` (`auto` or
+`<width>x<height>`), `quality` (`low`, `medium`, `high`, `auto`), `background`
+(`opaque`, `transparent`, `auto`), and an output `path`. The tool requests
+`gpt-image-2`; the backend may pick the final model and dimensions it reports.
+Without a path it writes `generated_images/image-<id>.png`; an existing file is
+never overwritten. The image is validated (PNG, JPEG, GIF, or WebP) and saved
+even when the model cannot view images. When the model accepts image input, the
+picture is attached to the tool result and stored in the session like other
+tool media, so the reply can display it inline with a Markdown image link.
+
+`generate_image` is checked under the `generate_image` permission key against
+the output path. HTTP 403 means the ChatGPT plan does not include image access;
+HTTP 429 reports a rate limit or a used-up image quota.
+
 ## OpenAI API styles and custom headers
 ## OpenAI API styles and custom headers
 
@@ -620,9 +643,9 @@ config selects Fast mode. This avoids an implicit increase in their credit use.
 
 Permission actions are lowercase strings: `allow`, `ask`, or `deny`. Each tool
 rule can be a single action or an object mapping patterns to actions. Supported
-permission tool keys are `bash`, `read`, `write`, `edit`, `grep`, `find_files`,
-`list_dir`, `todo_write`, `code_search`, `track_propose`, `track_create` and
-`track_update`. MCP-backed tools are checked under
+permission tool keys are `bash`, `read`, `write`, `edit`, `generate_image`,
+`grep`, `find_files`, `list_dir`, `todo_write`, `code_search`, `track_propose`,
+`track_create` and `track_update`. MCP-backed tools are checked under
 `mcp_tool:{server_name}:{tool_name}`. Use `"*"` for the default action,
 `external_directory` for absolute-path rules outside the working directory, and
 `doom_loop` for repeated identical tool calls (default: `ask`). If `bash` is
