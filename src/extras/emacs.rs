@@ -264,6 +264,19 @@ mod imp {
         }
     }
 
+    /// Prompt size for the session's context calibration anchor. It mirrors what
+    /// the provider counted as context, so the cache fields belong in the sum
+    /// only on routes that report them outside `input_tokens`; OpenAI-shaped
+    /// routes already fold the cached subset into `input_tokens`.
+    fn calibration_input_tokens(anthropic_native: bool, usage: &crate::event::TokenUsage) -> u64 {
+        Session::real_input_tokens(
+            anthropic_native,
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.cache_creation_input_tokens,
+        )
+    }
+
     struct AttachmentOutcome {
         kind: &'static str,
         path: PathBuf,
@@ -4913,13 +4926,11 @@ mod imp {
                             session.input_token_cost,
                             session.output_token_cost,
                         );
-                        session.set_calibration(
-                            context_usage
-                                .input_tokens
-                                .saturating_add(context_usage.cached_input_tokens)
-                                .saturating_add(context_usage.cache_creation_input_tokens),
-                            context_usage.output_tokens,
+                        let calibration_input = calibration_input_tokens(
+                            server.cfg.is_anthropic_native(&session.provider),
+                            &context_usage,
                         );
+                        session.set_calibration(calibration_input, context_usage.output_tokens);
                         (
                             session.effective_context_tokens(),
                             session.context_window,
@@ -8761,6 +8772,30 @@ mod imp {
         #[test]
         fn quote_escapes_strings_for_one_line_read() {
             assert_eq!(sexp_quote("a \"b\"\\c\n"), "\"a \\\"b\\\"\\\\c\\n\"");
+        }
+
+        #[test]
+        fn calibration_anchor_matches_the_route_usage_shape() {
+            // opencode-go reports OpenAI-shaped usage: the cached subset is part
+            // of `input_tokens`, so adding it would double the anchor.
+            let openai_shaped = crate::event::TokenUsage {
+                input_tokens: 326_512,
+                output_tokens: 4_757,
+                total_tokens: 331_269,
+                cached_input_tokens: 325_632,
+                cache_creation_input_tokens: 0,
+                reasoning_tokens: 18_529,
+            };
+            assert_eq!(calibration_input_tokens(false, &openai_shaped), 326_512);
+            // Anthropic-native routes report the cache tiers outside
+            // `input_tokens`, so they still occupy the window.
+            let anthropic_native = crate::event::TokenUsage {
+                input_tokens: 5_000,
+                cached_input_tokens: 300_000,
+                cache_creation_input_tokens: 4_000,
+                ..openai_shaped
+            };
+            assert_eq!(calibration_input_tokens(true, &anthropic_native), 309_000);
         }
 
         #[test]
