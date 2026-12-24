@@ -82,6 +82,17 @@ impl McpClientHandle {
         self.running_service.peer().clone()
     }
 
+    /// The usage instructions the server sent in its handshake, if any.
+    ///
+    /// Servers describe here how their tools are meant to be used. The field is
+    /// optional, and a server that sends none, or only whitespace, has none.
+    pub fn instructions(&self) -> Option<String> {
+        self.peer()
+            .peer_info()
+            .and_then(|info| info.instructions.clone())
+            .filter(|text| !text.trim().is_empty())
+    }
+
     pub async fn list_tools(&self) -> anyhow::Result<Vec<rmcp::model::Tool>> {
         super::timed_operation(
             "list_tools",

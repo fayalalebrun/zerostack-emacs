@@ -766,6 +766,15 @@ suffix to distinguish tools with the same name across servers. Calls still use
 the original MCP tool name and retain existing permission rules, OAuth, and
 timeouts. Search results contain brief descriptions, not copies of schemas.
 
+Servers may send usage instructions with their handshake (`instructions` in the
+initialization result, or in the 2026-07-28 `server/discover` result). Zerostack
+sends them to the model as the `mcp_instructions` context section, labelled per
+server and ordered by server name, rather than in the system prompt. The section
+is fingerprinted like repository context, so a server's text reaches the model
+once and is replaced only when it changes. Text is capped per server, and the
+section states that it comes from the servers, not from the user. A server that
+sends no instructions contributes nothing.
+
 With the `multimodal` feature, MCP tools can return PNG, JPEG, WebP, and static
 GIF images as image content for models that accept images. Zerostack validates
 and limits image payloads. It replaces invalid or oversized images with a short

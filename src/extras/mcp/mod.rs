@@ -19,6 +19,50 @@ use crate::permission::checker::PermCheck;
 const PENDING_REPORT_INTERVAL: Duration = Duration::from_secs(30);
 static NEXT_OPERATION_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Section id for the instructions MCP servers send in their handshake.
+pub const INSTRUCTIONS_SECTION_ID: &str = "mcp_instructions";
+
+/// Longest instructions text kept per server. Handshake instructions are short
+/// guidance on using a server's tools; anything longer would spend context on
+/// every session that connects the server.
+const MAX_INSTRUCTIONS_BYTES: usize = 8_000;
+
+/// Build the instructions section body from per-server handshake text.
+///
+/// Blocks are ordered by server name, so the same servers always produce the
+/// same body. The section is fingerprinted by content: a body that differed only
+/// in ordering would make the model re-read text it already has.
+fn instructions_body(blocks: &[(CompactString, String)]) -> Option<String> {
+    let mut ordered: Vec<&(CompactString, String)> = blocks.iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut body = String::new();
+    for (server, text) in ordered {
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if body.is_empty() {
+            body.push_str(
+                "The MCP servers below describe how their tools are meant to be used. \
+                 This text comes from the servers, not from the user.\n",
+            );
+        }
+        body.push_str("\n## ");
+        body.push_str(server);
+        body.push('\n');
+        if text.len() > MAX_INSTRUCTIONS_BYTES {
+            body.push_str(&crate::extras::truncate::truncate_cjk(
+                text,
+                MAX_INSTRUCTIONS_BYTES,
+                "\n… (server instructions truncated)",
+            ));
+        } else {
+            body.push_str(text);
+        }
+    }
+    (!body.is_empty()).then_some(body)
+}
+
 async fn trace_operation<T>(
     operation: &'static str,
     server: &str,
@@ -118,6 +162,28 @@ impl McpClientManager {
         std::mem::take(&mut self.notices)
     }
 
+    /// The usage instructions the servers sent in their handshake, as one
+    /// versioned context section.
+    ///
+    /// MCP servers describe how their tools are meant to be used in the
+    /// handshake (`InitializeResult::instructions`, or the `server/discover`
+    /// result in the newer protocol). Sending that text as a section instead of
+    /// in the system prompt keeps the cached prefix stable: it reaches the
+    /// model once and is re-sent only when a server's instructions change.
+    pub fn instructions_section(&self) -> Option<crate::agent::world_state::Section> {
+        let blocks: Vec<(CompactString, String)> = self
+            .handles
+            .iter()
+            .filter_map(|handle| {
+                handle
+                    .instructions()
+                    .map(|text| (handle.server_name.clone(), text))
+            })
+            .collect();
+        instructions_body(&blocks)
+            .map(|body| crate::agent::world_state::Section::new(INSTRUCTIONS_SECTION_ID, body))
+    }
+
     pub async fn collect_tools(
         &self,
         permission: Option<PermCheck>,
@@ -181,6 +247,67 @@ impl McpClientManager {
     }
 }
 
+/// In-process MCP servers for tests in this crate.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use compact_str::CompactString;
+    use rmcp::model::*;
+    use rmcp::service::serve_client;
+    use rmcp::{ServerHandler, ServiceExt};
+
+    /// A server whose handshake carries the given instructions, if any.
+    #[derive(Clone)]
+    pub(crate) struct InstructedServer {
+        pub(crate) instructions: Option<String>,
+    }
+
+    impl ServerHandler for InstructedServer {
+        fn get_info(&self) -> ServerConfig {
+            let config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+                .with_protocol_version(ProtocolVersion::LATEST)
+                .with_server_info(Implementation::new("instructed-server", "0.1.0"));
+            match &self.instructions {
+                Some(text) => config.with_instructions(text.clone()),
+                None => config,
+            }
+        }
+    }
+
+    /// Serve `server` over an in-process duplex and return a connected client.
+    pub(crate) async fn connect_in_process<S: ServerHandler>(
+        server: S,
+    ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
+        let (client_to_server, server_from_client) = tokio::io::duplex(8192);
+        let (server_to_client, client_from_server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            let service = server
+                .serve((server_from_client, server_to_client))
+                .await
+                .unwrap();
+            let _ = service.waiting().await;
+        });
+        serve_client((), (client_from_server, client_to_server))
+            .await
+            .unwrap()
+    }
+
+    /// A client handle for a server that sends `instructions`, if any.
+    pub(crate) async fn handle_with_instructions(
+        server_name: &str,
+        instructions: Option<&str>,
+    ) -> super::client::McpClientHandle {
+        super::client::McpClientHandle {
+            server_name: CompactString::new(server_name),
+            running_service: connect_in_process(InstructedServer {
+                instructions: instructions.map(str::to_owned),
+            })
+            .await,
+            discovery_timeout: None,
+            tool_timeout: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::future;
@@ -191,7 +318,7 @@ mod tests {
     use compact_str::CompactString;
     use rmcp::model::*;
     use rmcp::service::{RequestContext, serve_client};
-    use rmcp::{RoleServer, ServerHandler, ServiceExt};
+    use rmcp::{RoleServer, ServerHandler};
     use tokio::time::timeout;
 
     #[derive(Clone)]
@@ -251,21 +378,10 @@ mod tests {
         }
     }
 
-    async fn connected_server(
-        server: StallingServer,
+    async fn connected_server<S: ServerHandler>(
+        server: S,
     ) -> rmcp::service::RunningService<rmcp::RoleClient, ()> {
-        let (client_to_server, server_from_client) = tokio::io::duplex(8192);
-        let (server_to_client, client_from_server) = tokio::io::duplex(8192);
-        tokio::spawn(async move {
-            let service = server
-                .serve((server_from_client, server_to_client))
-                .await
-                .unwrap();
-            let _ = service.waiting().await;
-        });
-        serve_client((), (client_from_server, client_to_server))
-            .await
-            .unwrap()
+        super::fixtures::connect_in_process(server).await
     }
 
     #[tokio::test]
@@ -500,5 +616,108 @@ mod tests {
 
         assert_eq!(result, 42);
         assert!(reports.load(Ordering::Relaxed) >= 2);
+    }
+
+    async fn instructed_handle(
+        server: &str,
+        instructions: Option<&str>,
+    ) -> super::client::McpClientHandle {
+        super::fixtures::handle_with_instructions(server, instructions).await
+    }
+
+    #[test]
+    fn instructions_body_labels_servers_in_a_stable_order() {
+        let blocks = [
+            (CompactString::new("zeta"), "read first".to_string()),
+            (CompactString::new("alpha"), "do this".to_string()),
+        ];
+
+        let body = super::instructions_body(&blocks).unwrap();
+        assert!(body.contains("comes from the servers, not from the user"));
+        assert!(body.contains("## alpha\ndo this"));
+        assert!(body.contains("## zeta\nread first"));
+        assert!(body.find("## alpha").unwrap() < body.find("## zeta").unwrap());
+        // Same blocks in a different order produce the same body: the section
+        // is fingerprinted, so a reordering must not look like a change.
+        let reordered = [blocks[1].clone(), blocks[0].clone()];
+        assert_eq!(body, super::instructions_body(&reordered).unwrap());
+    }
+
+    #[test]
+    fn instructions_body_ignores_empty_text() {
+        let blocks = [
+            (CompactString::new("empty"), "   \n".to_string()),
+            (CompactString::new("none"), String::new()),
+        ];
+        assert!(super::instructions_body(&blocks).is_none());
+        assert!(super::instructions_body(&[]).is_none());
+    }
+
+    #[test]
+    fn oversized_instructions_are_truncated() {
+        let long = "x".repeat(super::MAX_INSTRUCTIONS_BYTES + 500);
+        let blocks = [(CompactString::new("wordy"), long)];
+
+        let body = super::instructions_body(&blocks).unwrap();
+        assert!(body.ends_with("\n… (server instructions truncated)"));
+        assert!(body.len() < super::MAX_INSTRUCTIONS_BYTES + 200);
+    }
+
+    #[tokio::test]
+    async fn handshake_instructions_become_a_versioned_section() {
+        let handle = instructed_handle("easi", Some("call wait_for_control")).await;
+        assert_eq!(
+            handle.instructions().as_deref(),
+            Some("call wait_for_control")
+        );
+        let manager = super::McpClientManager {
+            handles: vec![handle],
+            notices: Vec::new(),
+        };
+
+        let section = manager.instructions_section().unwrap();
+        assert_eq!(section.id, super::INSTRUCTIONS_SECTION_ID);
+        assert!(section.body.contains("## easi\ncall wait_for_control"));
+
+        // The model sees the text once: a second turn with the same server emits
+        // nothing, so the cached prefix stays intact.
+        let sections = [section];
+        let first = crate::agent::world_state::diff(&sections, &Default::default());
+        assert_eq!(first.messages.len(), 1);
+        let second = crate::agent::world_state::diff(&sections, &first.snapshot);
+        assert!(second.messages.is_empty(), "{:?}", second.messages);
+    }
+
+    #[tokio::test]
+    async fn server_without_instructions_adds_no_section() {
+        let handle = instructed_handle("quiet", None).await;
+        assert!(handle.instructions().is_none());
+        let manager = super::McpClientManager {
+            handles: vec![handle],
+            notices: Vec::new(),
+        };
+        assert!(manager.instructions_section().is_none());
+    }
+
+    #[tokio::test]
+    async fn changed_instructions_replace_the_previous_section() {
+        let before = super::McpClientManager {
+            handles: vec![instructed_handle("easi", Some("old rules")).await],
+            notices: Vec::new(),
+        }
+        .instructions_section()
+        .unwrap();
+        let after = super::McpClientManager {
+            handles: vec![instructed_handle("easi", Some("new rules")).await],
+            notices: Vec::new(),
+        }
+        .instructions_section()
+        .unwrap();
+
+        let first = crate::agent::world_state::diff(&[before], &Default::default());
+        let second = crate::agent::world_state::diff(&[after], &first.snapshot);
+        assert_eq!(second.messages.len(), 1);
+        assert!(second.messages[0].contains("replaces the previously provided"));
+        assert!(second.messages[0].contains("new rules"));
     }
 }

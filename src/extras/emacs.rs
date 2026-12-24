@@ -3474,8 +3474,43 @@ mod imp {
         if !server.cli.emacs {
             return None;
         }
-        let context = server.context.lock().await;
-        Some(crate::agent::builder::build_sections(&context))
+        let mut sections = {
+            let context = server.context.lock().await;
+            crate::agent::builder::build_sections(&context)
+        };
+        // Server instructions arrive with the MCP handshake and are versioned
+        // like any other context, so a server's text is sent once and replaced
+        // only when it changes.
+        #[cfg(feature = "mcp")]
+        if let Some(section) = server
+            .mcp_manager
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|manager| manager.instructions_section())
+        {
+            sections.push(section);
+        }
+        Some(sections)
+    }
+
+    /// Connect the configured MCP servers on first use.
+    ///
+    /// Sections are assembled before the agent is built, and the handshake is
+    /// where a server's instructions arrive, so the connection has to be made
+    /// here too: otherwise the first turn of a session would reach the model
+    /// without them and only learn them on the next one.
+    #[cfg(feature = "mcp")]
+    async fn ensure_mcp_connected(server: &Server) {
+        let mut guard = server.mcp_manager.lock().await;
+        if guard.is_some() {
+            return;
+        }
+        if let Some(configs) = server.cfg.mcp_servers.as_ref()
+            && !configs.is_empty()
+        {
+            *guard = Some(crate::extras::mcp::McpClientManager::connect_all(configs).await);
+        }
     }
 
     async fn compact_session(
@@ -4101,6 +4136,8 @@ mod imp {
             &server.cfg,
         )
         .await;
+        #[cfg(feature = "mcp")]
+        ensure_mcp_connected(&server).await;
         let sections = session_sections(&server).await;
         let (history, user_index, mut assistant_index, attachments, audio_note) = {
             let mut session = server.session.lock().await;
@@ -4204,19 +4241,9 @@ mod imp {
         let context = server.context.lock().await;
         let agent = {
             #[cfg(feature = "mcp")]
-            let mut mcp_guard = {
-                let guard = server.mcp_manager.lock().await;
-                guard
-            };
+            ensure_mcp_connected(&server).await;
             #[cfg(feature = "mcp")]
-            if mcp_guard.is_none() {
-                if let Some(configs) = server.cfg.mcp_servers.as_ref() {
-                    if !configs.is_empty() {
-                        *mcp_guard =
-                            Some(crate::extras::mcp::McpClientManager::connect_all(configs).await);
-                    }
-                }
-            }
+            let mcp_guard = server.mcp_manager.lock().await;
 
             let html_client = server.html_clients.lock().await.last().cloned();
             let build = build_agent(
@@ -10497,6 +10524,39 @@ mod imp {
                     .iter()
                     .any(|message| message.content.contains("test context for continuation"))
             );
+            assert_eq!(session.apply_world_state(&sections), 0);
+        }
+
+        // A server's handshake instructions reach the model as a versioned
+        // section, so the cached prefix is only disturbed when they change.
+        #[cfg(feature = "mcp")]
+        #[tokio::test]
+        async fn session_sections_carry_mcp_server_instructions() {
+            let (mut server, _registration, _listener) = test_server(Default::default());
+            {
+                let owner = Arc::get_mut(&mut server).unwrap();
+                owner.cli.emacs = true;
+                *owner.mcp_manager.lock().await = Some(crate::extras::mcp::McpClientManager {
+                    handles: vec![
+                        crate::extras::mcp::fixtures::handle_with_instructions(
+                            "easi",
+                            Some("call wait_for_control"),
+                        )
+                        .await,
+                    ],
+                    notices: Vec::new(),
+                });
+            }
+
+            let sections = session_sections(&server).await.unwrap();
+            let instructions = sections
+                .iter()
+                .find(|section| section.id == crate::extras::mcp::INSTRUCTIONS_SECTION_ID)
+                .expect("the server's handshake instructions are a section");
+            assert!(instructions.body.contains("## easi\ncall wait_for_control"));
+
+            let mut session = server.session.lock().await;
+            assert!(session.apply_world_state(&sections) > 0);
             assert_eq!(session.apply_world_state(&sections), 0);
         }
 
