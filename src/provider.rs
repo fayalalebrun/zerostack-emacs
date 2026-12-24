@@ -408,7 +408,7 @@ impl OpenCodeGoClient {
                 name,
             )),
             OpenCodeGoApi::Messages => AnyModel::OpenCodeGoMessages(
-                cached_anthropic_model(&self.messages, name.clone()),
+                cached_anthropic_model(&self.messages, name.clone(), "opencode-go"),
                 name,
             ),
         }
@@ -1191,7 +1191,9 @@ impl AnyClient {
             }
             AnyClient::OpenAI(c) => AnyModel::OpenAI(c.completion_model(name)),
             AnyClient::OpenCodeGo(c) => c.completion_model(name),
-            AnyClient::Anthropic(c) => AnyModel::Anthropic(cached_anthropic_model(c, name)),
+            AnyClient::Anthropic(c) => {
+                AnyModel::Anthropic(cached_anthropic_model(c, name, "anthropic"))
+            }
             AnyClient::Gemini(c) => AnyModel::Gemini(c.completion(name).into()),
             AnyClient::Ollama(c) => AnyModel::Ollama(c.native_completion(name).into()),
             #[cfg(test)]
@@ -2018,12 +2020,26 @@ fn build_opencode_go_client_inner(
     })
 }
 
+/// The Messages API requires `max_tokens`; rig refuses a request without one.
+/// A model whose catalog entry has no published output limit falls back to the
+/// 32k opencode uses for the same case, never to a smaller cap.
+const ANTHROPIC_MAX_TOKENS_FALLBACK: u64 = 32_000;
+
 fn cached_anthropic_model(
     client: &anthropic::Anthropic,
     name: String,
+    provider: &str,
 ) -> rig::DynModel<rig::operation::Completion> {
-    let mut model = client.completion(name);
+    let mut model = client.completion(name.clone());
     model.wire = model.wire.with_prompt_caching();
+    let published = crate::models_catalog::output_limit(provider, &name);
+    model.wire.default_max_tokens = Some(
+        published
+            .into_iter()
+            .chain(model.wire.default_max_tokens)
+            .max()
+            .unwrap_or(ANTHROPIC_MAX_TOKENS_FALLBACK),
+    );
     model.into()
 }
 

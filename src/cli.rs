@@ -125,9 +125,6 @@ pub struct Cli {
     )]
     pub api_key: Option<String>,
 
-    #[arg(long = "max-tokens", help = "Maximum tokens in response")]
-    pub max_tokens: Option<u64>,
-
     #[arg(long = "max-agent-turns", help = "Maximum agent turns")]
     pub max_agent_turns: Option<usize>,
 
@@ -918,10 +915,6 @@ impl Cli {
                     .map(|q| q.provider.clone())
                     .unwrap_or_else(|| CompactString::new("openrouter"))
             })
-    }
-
-    pub fn resolve_max_tokens(&self, cfg: &config::Config) -> u64 {
-        self.max_tokens.or(cfg.max_tokens).unwrap_or(16384)
     }
 
     pub fn resolve_max_agent_turns(&self, cfg: &config::Config) -> usize {

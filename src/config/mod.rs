@@ -28,8 +28,6 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<CompactString>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub max_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<serde_json::Value>,

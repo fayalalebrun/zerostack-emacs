@@ -296,11 +296,10 @@ async fn opencode_go_model_refresh_sends_session_and_client_identity() {
 
 #[cfg(feature = "subagents")]
 #[tokio::test]
-async fn opencode_go_subagents_honor_quick_model_effort_and_token_limit() {
+async fn opencode_go_subagents_honor_quick_model_effort_and_route_cap() {
     for name in ["qwen3.8-max", "glm-5.3-flash", "gpt-5.6-luna"] {
         let (client, captured) = capture_request().await;
         let cfg: Config = serde_json::from_value(json!({
-            "max_tokens": 256,
             "reasoning-effort": "high",
             "quick_models": {"go": {
                 "provider": "opencode-go", "model": name, "reasoning-effort": "low"
@@ -332,7 +331,17 @@ async fn opencode_go_subagents_honor_quick_model_effort_and_token_limit() {
             assert_eq!(&body[key], value, "{name}: {body}");
         }
         if name.starts_with("qwen") {
-            assert_eq!(body["max_tokens"], 256);
+            // The Messages wire requires `max_tokens`; it carries the model's
+            // published output limit rather than a cap of our own.
+            let published = crate::models_catalog::output_limit("opencode-go", name).unwrap();
+            assert_eq!(body["max_tokens"], published, "{name}: {body}");
+        } else {
+            // OpenAI-shaped routes send no cap: the provider's default applies.
+            assert!(body.get("max_tokens").is_none(), "{name}: {body}");
+            assert!(
+                body.get("max_completion_tokens").is_none(),
+                "{name}: {body}"
+            );
         }
     }
 }

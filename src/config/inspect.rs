@@ -152,7 +152,6 @@ pub(super) fn describe(
         result[key] = if sources { json!(CLI) } else { value };
     };
     for (key, value) in [
-        ("max_tokens", json!(cli.max_tokens)),
         ("max_agent_turns", json!(cli.max_agent_turns)),
         (
             "temperature",

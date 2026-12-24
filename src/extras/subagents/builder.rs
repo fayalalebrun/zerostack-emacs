@@ -8,7 +8,6 @@ fn build_explore_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>
     model: M,
     audio_route: tools::read::AudioRoute,
     max_turns: usize,
-    max_tokens: Option<u64>,
     max_text_file_size: u64,
     max_read_lines: u64,
     max_grep_results: u64,
@@ -65,10 +64,6 @@ fn build_explore_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>>>
                 .with_context_tracker(context_tracker.clone()),
         );
 
-    if let Some(max_tokens) = max_tokens {
-        builder = builder.max_tokens(max_tokens);
-    }
-
     if let Some(params) = additional_params {
         builder = builder.additional_params(params);
     }
@@ -105,7 +100,6 @@ pub(crate) async fn build_explore_agent(
             m,
             crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
-            None,
             max_text_file_size,
             max_read_lines,
             max_grep_results,
@@ -121,7 +115,6 @@ pub(crate) async fn build_explore_agent(
                 m,
                 crate::agent::tools::read::AudioRoute::Responses,
                 max_turns,
-                None,
                 max_text_file_size,
                 max_read_lines,
                 max_grep_results,
@@ -136,7 +129,6 @@ pub(crate) async fn build_explore_agent(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
                 max_turns,
-                None,
                 max_text_file_size,
                 max_read_lines,
                 max_grep_results,
@@ -152,7 +144,6 @@ pub(crate) async fn build_explore_agent(
                     m,
                     crate::agent::tools::read::AudioRoute::Codex,
                     max_turns,
-                    None,
                     max_text_file_size,
                     max_read_lines,
                     max_grep_results,
@@ -170,7 +161,6 @@ pub(crate) async fn build_explore_agent(
                     m,
                     crate::agent::tools::read::AudioRoute::Unsupported,
                     max_turns,
-                    None,
                     max_text_file_size,
                     max_read_lines,
                     max_grep_results,
@@ -187,7 +177,6 @@ pub(crate) async fn build_explore_agent(
                     m,
                     crate::agent::tools::read::AudioRoute::Unsupported,
                     max_turns,
-                    None,
                     max_text_file_size,
                     max_read_lines,
                     max_grep_results,
@@ -205,7 +194,6 @@ pub(crate) async fn build_explore_agent(
                 m,
                 crate::agent::tools::read::AudioRoute::Unsupported,
                 max_turns,
-                Some(crate::cli::Cli::default().resolve_max_tokens(cfg)),
                 max_text_file_size,
                 max_read_lines,
                 max_grep_results,
@@ -222,7 +210,6 @@ pub(crate) async fn build_explore_agent(
             m,
             crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
-            None,
             max_text_file_size,
             max_read_lines,
             max_grep_results,
@@ -237,7 +224,6 @@ pub(crate) async fn build_explore_agent(
             m,
             crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
-            None,
             max_text_file_size,
             max_read_lines,
             max_grep_results,
@@ -252,7 +238,6 @@ pub(crate) async fn build_explore_agent(
             m,
             crate::agent::tools::read::AudioRoute::Unsupported,
             max_turns,
-            None,
             max_text_file_size,
             max_read_lines,
             max_grep_results,

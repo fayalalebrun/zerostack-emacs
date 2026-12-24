@@ -1190,7 +1190,6 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
 
     let (provider, model) = cli.resolve_provider_model(cfg);
     let qm_map = config::quick_models_map(cfg);
-    let max_tokens = cli.resolve_max_tokens(cfg);
     let max_agent_turns = cli.resolve_max_agent_turns(cfg);
     let context_window = cfg.resolve_context_window(&provider, &model);
     let temperature = config::resolve_temperature(cli, cfg, &model);
@@ -1234,7 +1233,6 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
     };
 
     let mut limit_entries: Vec<(&str, String)> = vec![
-        ("max-tokens", max_tokens.to_string()),
         ("max-agent-turns", max_agent_turns.to_string()),
         ("context-window", context_window.to_string()),
         (

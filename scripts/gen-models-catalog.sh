@@ -68,7 +68,7 @@ catalog="$(echo "$api" | jq --slurpfile old "$OUT" --argjson go "$opencode_go" -
     select(.value.modalities.output | index("text"))
     | select((.key | ascii_downcase) as $id | (deny | any(. as $d | $id | contains($d))) | not)
     | recent($c);
-  def entry: {id: .value.id, name: .value.name, context: (.value.limit.context // null)};
+  def entry: {id: .value.id, name: .value.name, context: (.value.limit.context // null), output: (.value.limit.output // null)};
   def models_of($p; $c): ($p.models // {}) | to_entries | map(chat($c) | entry) | sort_by(.id);
   . as $api
   | def old_go($id): first($old[0]["opencode-go"][] | select(.id == $id)) // {};
@@ -84,7 +84,8 @@ catalog="$(echo "$api" | jq --slurpfile old "$OUT" --argjson go "$opencode_go" -
       | if $limit.context != null then
           .context = $limit.context
           | if $limit.input != null then .input = $limit.input else del(.input) end
-        else . end;
+        else . end
+      | if $limit.output != null then .output = $limit.output else . end;
     ($go.data | map(.id)) as $live_ids
     | ($old[0]["opencode-go"] | map(.id)) as $old_ids
     | $old[0] + {

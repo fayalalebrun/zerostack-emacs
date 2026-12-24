@@ -221,9 +221,6 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         builder = builder.additional_params(params);
     }
 
-    let max_tokens = cli.resolve_max_tokens(cfg);
-    builder = builder.max_tokens(max_tokens);
-
     let max_turns = cli.resolve_max_agent_turns(cfg);
     builder = builder.default_max_turns(max_turns);
 

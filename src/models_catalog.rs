@@ -21,38 +21,67 @@ struct RawModel {
     name: String,
     context: Option<u32>,
     input: Option<u32>,
+    output: Option<u32>,
 }
 
-static CATALOG: LazyLock<HashMap<String, Vec<ModelEntry>>> = LazyLock::new(|| {
+struct Catalog {
+    entries: HashMap<String, Vec<ModelEntry>>,
+    outputs: HashMap<String, HashMap<String, u64>>,
+}
+
+static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     let raw: HashMap<String, Vec<RawModel>> = serde_json::from_str(CATALOG_JSON)
         .expect("embedded data/models.json is malformed — run scripts/gen-models-catalog.sh");
-    raw.into_iter()
-        .map(|(provider, models)| {
-            let entries = models
-                .into_iter()
-                .map(|m| ModelEntry {
-                    id: m.id,
-                    display: m.name,
-                    context_length: m
-                        .context
-                        .map(|context| m.input.map_or(context, |input| context.min(input))),
-                    capabilities: None,
-                    kind: None,
-                })
-                .collect();
-            (provider, entries)
-        })
-        .collect()
+    let mut entries = HashMap::new();
+    let mut outputs = HashMap::new();
+    for (provider, models) in raw {
+        let mut limits = HashMap::new();
+        let mut list = Vec::with_capacity(models.len());
+        for m in models {
+            if let Some(output) = m.output {
+                limits.insert(m.id.clone(), u64::from(output));
+            }
+            list.push(ModelEntry {
+                id: m.id,
+                display: m.name,
+                context_length: m
+                    .context
+                    .map(|context| m.input.map_or(context, |input| context.min(input))),
+                capabilities: None,
+                kind: None,
+            });
+        }
+        entries.insert(provider.clone(), list);
+        outputs.insert(provider, limits);
+    }
+    Catalog { entries, outputs }
 });
 
 /// Baked model entries for a provider, or `None` when the provider is not in the
 /// catalog (custom gateways, ollama — those resolve live).
 pub fn catalog_entries(provider: &str) -> Option<&'static [ModelEntry]> {
-    let provider = match provider {
+    CATALOG
+        .entries
+        .get(provider_alias(provider))
+        .map(|v| v.as_slice())
+}
+
+/// The provider name the snapshot is keyed by.
+fn provider_alias(provider: &str) -> &str {
+    match provider {
         "openai-codex" | "codex" => "openai",
         other => other,
-    };
-    CATALOG.get(provider).map(|v| v.as_slice())
+    }
+}
+
+/// The model's published maximum output tokens, when the snapshot lists one.
+/// Unlike the context window this is never estimated: a missing entry means the
+/// snapshot does not know the limit.
+pub fn output_limit(provider: &str, model: &str) -> Option<u64> {
+    CATALOG
+        .outputs
+        .get(provider_alias(provider))
+        .and_then(|models| models.get(model).copied())
 }
 
 #[cfg(test)]
@@ -91,6 +120,20 @@ mod tests {
         let ids = ids("deepseek");
         assert!(ids.contains(&"deepseek-v4-flash".to_string()));
         assert!(ids.contains(&"deepseek-v4-pro".to_string()));
+    }
+
+    #[test]
+    fn output_limits_come_from_the_snapshot() {
+        // The Messages wire needs a max_tokens value; these are the published
+        // output limits it carries instead of a cap of our own.
+        assert_eq!(output_limit("opencode-go", "qwen3.8-max"), Some(131_072));
+        assert_eq!(
+            output_limit("opencode-go", "claude-haiku-5-5"),
+            Some(128_000)
+        );
+        assert_eq!(output_limit("anthropic", "claude-opus-4-6"), Some(128_000));
+        assert_eq!(output_limit("opencode-go", "not-a-model"), None);
+        assert_eq!(output_limit("not-a-provider", "qwen3.8-max"), None);
     }
 
     #[test]

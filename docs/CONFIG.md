@@ -40,7 +40,6 @@ environment.etc."zerostack/config.toml".source = ./zerostack.toml;
 Put non-secret defaults in `zerostack.toml`:
 
 ```toml
-max_tokens = 8192
 
 [mcp_servers.docs]
 url = "https://docs.example.org/mcp"
@@ -236,7 +235,6 @@ Example (JSON):
 {
   "provider": "openrouter",
   "model": "deepseek/deepseek-v4-flash",
-  "max_tokens": 16384,
   "temperature": 0.7,
   "context_window": 128000,
   "reserve_tokens": 8192,
@@ -298,7 +296,6 @@ The same config in TOML:
 ```toml
 provider = "openrouter"
 model = "deepseek/deepseek-v4-flash"
-max_tokens = 16384
 temperature = 0.7
 context_window = 128000
 reserve_tokens = 8192
@@ -343,7 +340,6 @@ Accepted top-level keys:
 | ------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `provider`                | string  | Provider name. Built-ins are `openrouter`, `openai`, `anthropic`, `gemini`/`google`, and `ollama`; custom provider aliases are also accepted. Default: `openrouter`.        |
 | `model`                   | string  | Model name. Default: `deepseek/deepseek-v4-flash`.                                                                                                                          |
-| `max_tokens`              | integer | Maximum response tokens. Default: `16384`.                                                                                                                                  |
 | `max_agent_turns`         | integer | Maximum agent turns per response. Default: `200`.                                                                                                                           |
 | `goal_max_nudges`         | integer | Maximum automatic continuations when the active goal remains open at turn end. Default: `10`.                                                                               |
 | `temperature`             | number  | Model temperature value. Only configurable via the `--temperature` CLI flag (`0.0` to `2.0`). Config-file value is parsed but not currently applied.                        |

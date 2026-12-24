@@ -307,7 +307,7 @@ fn project_override_replaces_scalars_and_keeps_untouched_keys() {
     let base = Config {
         provider: Some(CompactString::new("anthropic")),
         model: Some(CompactString::new("claude-sonnet-4-5")),
-        max_tokens: Some(8192),
+        max_agent_turns: Some(8192),
         ..Default::default()
     };
     let merged =
@@ -315,7 +315,7 @@ fn project_override_replaces_scalars_and_keeps_untouched_keys() {
     assert_eq!(merged.model.as_deref(), Some("claude-opus-4-8"));
     // Untouched keys survive the merge.
     assert_eq!(merged.provider.as_deref(), Some("anthropic"));
-    assert_eq!(merged.max_tokens, Some(8192));
+    assert_eq!(merged.max_agent_turns, Some(8192));
 }
 
 #[test]

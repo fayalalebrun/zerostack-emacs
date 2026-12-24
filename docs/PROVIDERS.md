@@ -107,8 +107,13 @@ zerostack config models opencode-go
 level. For example, GLM-5.3-Flash supports `low`, `high`, and `max`; GPT 5.6
 Luna and GPT 6 Luna support `none`, `low`, `medium`, `high`, `xhigh`, and `max`
 (not `minimal`). Models without an effort control do not receive an unsupported
-request parameter. Go subagents honor per-model `reasoning-effort` overrides; Messages
-subagents also receive the configured `max_tokens` limit.
+request parameter. Go subagents honor per-model `reasoning-effort` overrides.
+
+Requests carry no `max_tokens`/`max_output_tokens` on OpenAI-shaped routes, so the
+gateway's own default applies. The Anthropic Messages route is different: the API
+requires the field, so zerostack sends the model's published output limit from the
+embedded snapshot (`models.dev`'s `limit.output`), or 32 000 when the model is not
+in the snapshot. rig's own per-model default wins when it is larger.
 
 ### Context limits
 
@@ -309,6 +314,5 @@ request instead of replaying the original request blindly.
 | `--model`           | `ZS_MODEL`    | Model name                          |
 | `--quick-model`     | —             | Use a named quick model from config |
 | `--api-key`         | —             | API key (visible in `ps`)           |
-| `--max-tokens`      | —             | Maximum response tokens             |
 | `--temperature`     | —             | Model temperature (0.0–2.0)         |
 | `--max-agent-turns` | —             | Maximum agent turns per response    |

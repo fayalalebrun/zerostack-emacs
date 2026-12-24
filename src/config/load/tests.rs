@@ -58,12 +58,15 @@ fn defaults_and_system_do_not_create_a_user_file() -> Result<()> {
     let files = Files::new();
     let builtin = files.load()?.config;
     assert_eq!(builtin.provider.as_deref(), Some("openrouter"));
-    assert_eq!(builtin.max_tokens, Some(16384));
-    fs::write(&files.system, "provider = 'anthropic'\nmax_tokens = 4096")?;
+    assert_eq!(builtin.max_text_file_size, Some(1_048_576));
+    fs::write(
+        &files.system,
+        "provider = 'anthropic'\nmax_text_file_size = 4096",
+    )?;
     let (show, sources) = inspection(&files.load()?, &[]);
-    assert_eq!(show["max_tokens"], 4096);
+    assert_eq!(show["max_text_file_size"], 4096);
     assert_eq!(show["model"], "claude-sonnet-4-6");
-    assert_eq!(sources["max_tokens"], json!(files.system));
+    assert_eq!(sources["max_text_file_size"], json!(files.system));
     assert_eq!(sources["model"], "built-in");
     assert_eq!(show["max_agent_turns"], 200);
     assert_eq!(sources["max_agent_turns"], "built-in");
@@ -78,7 +81,7 @@ fn nested_overrides_keep_the_origin_of_each_leaf_and_replace_arrays() -> Result<
         &files.system,
         r#"
         provider = 'office'
-        max_tokens = 4096
+        max_text_file_size = 4096
         [custom_providers.office]
         provider_type = 'openai'
         base_url = 'https://office.invalid'
@@ -102,7 +105,7 @@ fn nested_overrides_keep_the_origin_of_each_leaf_and_replace_arrays() -> Result<
     fs::write(
         &files.user,
         r#"
-        max_tokens = 8192
+        max_text_file_size = 8192
         [custom_providers.office]
         headers.client = 'personal'
         [quick_models."a/b~c"]
@@ -120,7 +123,7 @@ fn nested_overrides_keep_the_origin_of_each_leaf_and_replace_arrays() -> Result<
     fs::write(
         &files.project,
         r#"
-        max_tokens = 8192
+        max_text_file_size = 8192
         [quick_models."a/b~c"]
         temperature = 0.3
         [board]
@@ -143,7 +146,7 @@ fn nested_overrides_keep_the_origin_of_each_leaf_and_replace_arrays() -> Result<
     let (show, sources) = inspection(&loaded, &[]);
     assert_eq!(show["model"], "default-office-model");
     assert_eq!(sources["model"], json!(files.system));
-    assert_eq!(sources["max_tokens"], json!(files.project));
+    assert_eq!(sources["max_text_file_size"], json!(files.project));
     assert_eq!(
         sources["custom_providers"]["office"]["headers"]["client"],
         json!(files.user)
@@ -323,15 +326,21 @@ fn cli_and_permission_precedence_match_startup() -> Result<()> {
     )?;
     let (show, sources) = inspection(
         &files.load()?,
-        &["--read-only", "--provider", "openai", "--max-tokens", "77"],
+        &[
+            "--read-only",
+            "--provider",
+            "openai",
+            "--max-agent-turns",
+            "77",
+        ],
     );
     assert_eq!(show["default_permission_mode"], "readonly");
     assert!(show.get("yolo").is_none());
     assert_eq!(show["provider"], "openai");
     assert_eq!(show["model"], "quick");
     assert_eq!(sources["model"], json!(files.system));
-    assert_eq!(sources["max_tokens"], "command line");
-    assert_eq!(show["max_tokens"], 77);
+    assert_eq!(sources["max_agent_turns"], "command line");
+    assert_eq!(show["max_agent_turns"], 77);
     fs::write(&files.user, "default_permission_mode = 'guarded'")?;
     let (show, sources) = inspection(
         &files.load()?,
@@ -396,7 +405,7 @@ async fn only_personal_settings_are_saved_and_system_changes_still_propagate() -
     let files = Files::new();
     fs::write(
         &files.system,
-        "max_tokens = 4096\n[quick_models.team]\nprovider='openai'\nmodel='shared'",
+        "max_text_file_size = 4096\n[quick_models.team]\nprovider='openai'\nmodel='shared'",
     )?;
     fs::write(&files.project, "shell = 'local'")?;
     write_patch(&files.user, Some(&files.system), json!({"model": "mine"})).await?;
@@ -419,10 +428,10 @@ async fn only_personal_settings_are_saved_and_system_changes_still_propagate() -
     );
     fs::write(
         &files.system,
-        "max_tokens = 2048\n[quick_models.team]\nprovider='openai'\nmodel='updated'",
+        "max_text_file_size = 2048\n[quick_models.team]\nprovider='openai'\nmodel='updated'",
     )?;
     let cfg = files.load()?.config;
-    assert_eq!(cfg.max_tokens, Some(2048));
+    assert_eq!(cfg.max_text_file_size, Some(2048));
     assert_eq!(cfg.max_read_lines, Some(12));
     assert_eq!(cfg.model.as_deref(), Some("mine"));
     assert_eq!(cfg.quick_models.unwrap()["team"].model.as_str(), "updated");
@@ -446,8 +455,11 @@ async fn saving_a_new_shortcut_cannot_reuse_a_disabled_name() -> Result<()> {
 async fn concurrent_saves_merge_into_the_legacy_json_document() -> Result<()> {
     let files = Files::new();
     let user = files.user.with_extension("json");
-    fs::write(&files.system, "provider = 'openai'\nmax_tokens = 2048")?;
-    fs::write(&user, r#"{"max_tokens":512}"#)?;
+    fs::write(
+        &files.system,
+        "provider = 'openai'\nmax_text_file_size = 2048",
+    )?;
+    fs::write(&user, r#"{"max_text_file_size":512}"#)?;
     let system = Some(files.system.as_path());
     let quick = json!({"quick_models":{"local":{"provider":"openai", "model":"small"}}});
     tokio::try_join!(
@@ -459,7 +471,7 @@ async fn concurrent_saves_merge_into_the_legacy_json_document() -> Result<()> {
     assert_eq!(doc["quick_models"], quick["quick_models"]);
     assert!(doc.get("provider").is_none());
     assert_eq!(
-        from_paths(system, &user, None)?.config.max_tokens,
+        from_paths(system, &user, None)?.config.max_text_file_size,
         Some(512)
     );
     assert!(write_patch(&user, system, quick).await.is_err());
