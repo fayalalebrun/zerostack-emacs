@@ -164,11 +164,18 @@ These are top-level CLI commands:
 
 | Command | Description |
 | ------- | ----------- |
+| `zerostack config show` | Print merged settings for this directory as redacted JSON, without logging in or contacting any services. |
+| `zerostack config sources` | Show the winning file, built-in default, environment variable or CLI origin of each setting without its value. |
+| `zerostack config quick-models` | List active quick-model names. |
 | `zerostack config providers` | List built-in and custom provider names. |
 | `zerostack config models [provider] [--refresh]` | List account-scoped provider model IDs. Reuse a fresh persistent cache, or query the provider when missing/stale. `--refresh` forces a query. |
 | `zerostack config save-model <name> <provider> <model>` | Save a new quick model without replacing an existing name. |
 | `zerostack config set-provider <provider>` | Persist the default provider in config and reset the default model to that provider's configured/default model. |
 | `zerostack config set-model <model>` | Persist the default model for the current default provider. |
+| `zerostack config set-subagents <true\|false>` | Enable or disable subagents by default. |
+| `zerostack config set-subagent-provider <provider>` | Select a subagent provider and reset its model list to the provider default. |
+| `zerostack config set-subagent-model <model>` | Select a single subagent model. |
+| `zerostack config set-subagent-models <models>...` | Replace the subagent model list; the first is the default. |
 | `zerostack auth login codex` | Log in to ChatGPT Codex subscription auth with the browser/redirect flow. |
 | `zerostack auth login codex --device` | Log in with the device-code flow. |
 | `zerostack auth login opencode-go` | Log in to OpenCode Console with the browser-based device-code flow. `--device` also selects this same flow. |
@@ -176,6 +183,14 @@ These are top-level CLI commands:
 | `zerostack auth logout opencode-go` | Remove stored OpenCode credentials. |
 | `zerostack auth status` | Show stored provider auth state. |
 | `zerostack auth logout codex` | Remove stored Codex credentials. |
+
+The `config set-*` and `config save-model` commands, including those invoked
+from the Emacs board, use global settings only. They save the requested
+changes to your [personal file](CONFIG.md#personal-files-and-upgrades).
+For example, `config set-model` writes `model`, not the inherited provider,
+MCP definitions or project settings. To resume inheritance, remove the
+corresponding personal keys. Put global flags **before** `config`, for example
+`zerostack --model my-model config sources`.
 
 Codex credentials are stored privately in `$ZS_CONFIG_DIR/auth.json` when set,
 otherwise `<data_dir>/auth.json`. Use them with `--provider openai-codex` and a Codex

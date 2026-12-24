@@ -425,7 +425,7 @@ fn board_summary(snapshot: &BoardSnapshot) -> serde_json::Value {
 }
 
 pub async fn print_board() -> anyhow::Result<()> {
-    let (cfg, _) = config::load();
+    let cfg = config::load_global()?;
     let (provider, ..) = board_defaults(&cfg);
     crate::model_discovery::prepare_capabilities(&provider, None, &cfg).await;
     let snapshot = collect_board()?;
@@ -628,7 +628,7 @@ fn collect_board_from(
         }
     }
 
-    let (cfg, _) = config::load();
+    let cfg = config::load_global()?;
     let (provider, model, subagent_provider, subagent_model, subagent_models) =
         board_defaults(&cfg);
     let subagent_workspaces = sessions

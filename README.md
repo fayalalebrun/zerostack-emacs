@@ -26,7 +26,7 @@ Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/lates
 - **Subagents**: Parallel and fast, used for exploring the codebase
 - **ARCHITECTURE.md**: Our own companion file for AGENTS.md, it allows to offer a shared core knowledge for all agents working on the same codebase
 - **Named sessions**: `--name` and `M-x zerostack-rename` label a session; listings and the Emacs board show the label, and `--session` accepts it
-- **Project-local config**: `.zerostack/config.toml` overrides global settings per repository; unknown keys warn at startup
+- **[Layered configuration](docs/CONFIG.md#configuration-layers)**: deploy shared defaults in `/etc/zerostack/config.toml`, keep personal and project overrides separate, and check their origins with `zerostack config sources`
 - **Status signals**: run-state events (`start`, `stop`, permission waits) over a Unix socket ([docs/STATUS_SIGNALS.md](docs/STATUS_SIGNALS.md))
 
 ## Installation
@@ -460,7 +460,7 @@ synchronously, then starts `hydrate` without blocking in a visible
 - Ollama
 
 Custom providers can be configured with any base URL and API key environment
-variable in `~/.local/share/zerostack/config.json`.
+variable in the [system or personal configuration](docs/CONFIG.md#configuration-layers).
 
 ## License
 

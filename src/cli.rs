@@ -501,6 +501,10 @@ pub enum WorkspaceCommand {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ConfigCommand {
+    #[command(about = "Show the merged configuration as JSON with secrets redacted")]
+    Show,
+    #[command(about = "Show the source of each setting without its value")]
+    Sources,
     #[command(about = "List configured provider names")]
     Providers,
     #[command(about = "List provider models using account-scoped live discovery and its cache")]
@@ -862,6 +866,16 @@ impl Cli {
     ) -> Option<&'a config::QuickModelConfig> {
         let name = self.quick_model.as_deref()?;
         cfg.quick_models.as_ref().and_then(|m| m.get(name))
+    }
+
+    /// Startup and offline inspection must agree: a named quick model
+    /// selects both halves of the pair, even over separate CLI options.
+    pub fn resolve_provider_model(&self, cfg: &config::Config) -> (CompactString, CompactString) {
+        if let Some(qm) = self.resolve_quick_model(cfg) {
+            (qm.provider.clone(), qm.model.clone())
+        } else {
+            (self.resolve_provider(cfg), self.resolve_model(cfg))
+        }
     }
 
     pub fn resolve_model(&self, cfg: &config::Config) -> CompactString {

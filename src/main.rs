@@ -27,7 +27,7 @@ mod tests;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use session::MessageRole;
 
 use crate::agent::tools;
@@ -37,15 +37,21 @@ use crate::permission::ask::AskSender;
 use crate::permission::checker::{PermCheck, PermissionChecker};
 
 fn resolve_mode(cli: &cli::Cli, cfg: &config::Config) -> SecurityMode {
-    if cli.yolo || cfg.yolo.unwrap_or(false) {
+    if cli.yolo {
         SecurityMode::Yolo
-    } else if cli.accept_all || cfg.accept_all.unwrap_or(false) {
+    } else if cli.accept_all {
         SecurityMode::Standard
     } else if cli.read_only {
         SecurityMode::ReadOnly
     } else if cli.guarded {
         SecurityMode::Guarded
-    } else if cli.restrictive || cfg.restrictive.unwrap_or(false) {
+    } else if cli.restrictive {
+        SecurityMode::Restrictive
+    } else if cfg.yolo.unwrap_or(false) {
+        SecurityMode::Yolo
+    } else if cfg.accept_all.unwrap_or(false) {
+        SecurityMode::Standard
+    } else if cfg.restrictive.unwrap_or(false) {
         SecurityMode::Restrictive
     } else if let Some(m) = &cfg.default_permission_mode {
         match m.as_str() {
@@ -110,7 +116,8 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     crate::startup_profile::mark("main:start");
-    let cli = cli::Cli::parse();
+    let matches = cli::Cli::command().get_matches();
+    let cli = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Reports go to the data directory; the hook chains to the default one so
     // the usual message and exit code are unchanged.
     logging::install_panic_hook();
@@ -123,10 +130,37 @@ async fn main() -> anyhow::Result<()> {
     }
     #[cfg(unix)]
     if matches!(cli.command, Some(cli::Command::EmacsLogin)) {
-        return extras::emacs::board_login(config::load_global()).await;
+        return extras::emacs::board_login(config::load_global()?).await;
     }
 
-    let (mut cfg, _) = config::load();
+    if let Some(cli::Command::Config { command }) = &cli.command {
+        return handle_config_command(&cli, command, &matches).await;
+    }
+    drop(matches);
+    // The board, remote routing and personal-agent commands are host-wide,
+    // independent of the checkout from which the client happened to start.
+    let global = cli.emacs_board
+        || cli.emacs_board_search.is_some()
+        || matches!(
+            cli.command,
+            Some(cli::Command::Board { .. } | cli::Command::Auth { .. })
+        );
+    #[cfg(unix)]
+    let global = global
+        || matches!(
+            cli.command,
+            Some(
+                cli::Command::Agent { .. }
+                    | cli::Command::Track { .. }
+                    | cli::Command::TrackHandoff { .. }
+                    | cli::Command::EmacsRemote { .. }
+            )
+        );
+    let cfg = if global {
+        config::load_global()?
+    } else {
+        config::load()?
+    };
     crate::startup_profile::mark("config:loaded");
 
     #[cfg(unix)]
@@ -173,17 +207,12 @@ async fn main() -> anyhow::Result<()> {
 
     if cli.print_config {
         model_discovery::prepare_capabilities(
-            &cli.resolve_provider(&cfg),
+            &cli.resolve_provider_model(&cfg).0,
             cli.api_key.as_deref(),
             &cfg,
         )
         .await;
         print_config(&cli, &cfg);
-        return Ok(());
-    }
-
-    if let Some(cli::Command::Config { command }) = &cli.command {
-        handle_config_command(&mut cfg, command, cli.api_key.as_deref()).await?;
         return Ok(());
     }
 
@@ -400,14 +429,7 @@ async fn main() -> anyhow::Result<()> {
     let context = context::load(cli.resolve_no_context_files(&cfg));
     crate::startup_profile::mark("context:loaded");
 
-    let mut provider = cli.resolve_provider(&cfg);
-    let mut model = cli.resolve_model(&cfg);
-
-    // --quick-model overrides provider + model
-    if let Some(qm) = cli.resolve_quick_model(&cfg) {
-        provider = qm.provider.clone();
-        model = qm.model.clone();
-    }
+    let (mut provider, mut model) = cli.resolve_provider_model(&cfg);
 
     let mut session = session::Session::with_name(
         &provider,
@@ -937,11 +959,29 @@ async fn run_subagent_child(
 }
 
 async fn handle_config_command(
-    cfg: &mut config::Config,
+    cli: &cli::Cli,
     command: &cli::ConfigCommand,
-    api_key: Option<&str>,
+    matches: &clap::ArgMatches,
 ) -> anyhow::Result<()> {
+    use serde_json::json;
+    // Inspect the current project, but never derive persisted defaults from
+    // a checkout (even implicitly, e.g. when resetting a provider's model).
+    let mut config = match command {
+        cli::ConfigCommand::Show | cli::ConfigCommand::Sources => {
+            return config::inspect::print(
+                cli,
+                matches,
+                matches!(command, cli::ConfigCommand::Sources),
+            );
+        }
+        cli::ConfigCommand::Providers
+        | cli::ConfigCommand::Models { .. }
+        | cli::ConfigCommand::QuickModels => config::load()?,
+        _ => config::load_global()?,
+    };
+    let cfg = &mut config;
     match command {
+        cli::ConfigCommand::Show | cli::ConfigCommand::Sources => unreachable!(),
         cli::ConfigCommand::Providers => {
             for provider in config::commands::provider_names(cfg) {
                 println!("{provider}");
@@ -953,7 +993,7 @@ async fn handle_config_command(
                 .map(ToString::to_string)
                 .unwrap_or_else(|| config::commands::default_provider_name(cfg));
             config::commands::validate_provider(cfg, &provider)?;
-            for model in model_discovery::list(&provider, api_key, cfg, *refresh)
+            for model in model_discovery::list(&provider, cli.api_key.as_deref(), cfg, *refresh)
                 .await?
                 .iter()
             {
@@ -974,7 +1014,10 @@ async fn handle_config_command(
                 !config::quick_models_map(cfg).contains_key(name),
                 "quick model already exists: {name}"
             );
-            config::save_quick_model(name, provider, model, 0.0, 0.0)?;
+            config::save_user_settings(
+                json!({"quick_models": { (name): {"provider": provider, "model": model} }}),
+            )
+            .await?;
             println!("Saved {name}: {provider}/{model}");
         }
         cli::ConfigCommand::QuickModels => {
@@ -988,40 +1031,46 @@ async fn handle_config_command(
         }
         cli::ConfigCommand::SetProvider { provider } => {
             let (provider, model) = config::commands::set_default_provider(cfg, provider)?;
-            config::save_config(cfg)?;
+            config::save_user_settings(json!({"provider":provider, "model":model})).await?;
             println!("provider {provider}");
             println!("model {model}");
         }
         cli::ConfigCommand::SetModel { model } => {
             let (provider, model) = config::commands::set_default_model(cfg, model)?;
-            config::save_config(cfg)?;
+            config::save_user_settings(json!({"model":model})).await?;
             println!("provider {provider}");
             println!("model {model}");
         }
         #[cfg(feature = "subagents")]
         cli::ConfigCommand::SetSubagents { enabled } => {
             config::commands::set_subagents_enabled(cfg, *enabled);
-            config::save_config(cfg)?;
+            config::save_user_settings(json!({"task_enabled":enabled})).await?;
             println!("subagents_enabled {enabled}");
         }
         #[cfg(feature = "subagents")]
         cli::ConfigCommand::SetSubagentProvider { provider } => {
             let (provider, model) = config::commands::set_subagent_provider(cfg, provider)?;
-            config::save_config(cfg)?;
+            config::save_user_settings(
+                json!({"subagent_provider":provider, "subagent_model":model,"subagent_models":[model]}),
+            ).await?;
             println!("subagent_provider {provider}");
             println!("subagent_model {model}");
         }
         #[cfg(feature = "subagents")]
         cli::ConfigCommand::SetSubagentModel { model } => {
             let (provider, model) = config::commands::set_subagent_model(cfg, model)?;
-            config::save_config(cfg)?;
+            config::save_user_settings(json!({"subagent_model":model,"subagent_models":[model]}))
+                .await?;
             println!("subagent_provider {provider}");
             println!("subagent_model {model}");
         }
         #[cfg(feature = "subagents")]
         cli::ConfigCommand::SetSubagentModels { models } => {
             let models = config::commands::set_subagent_models(cfg, models)?;
-            config::save_config(cfg)?;
+            config::save_user_settings(
+                json!({"subagent_model":models[0], "subagent_models":models}),
+            )
+            .await?;
             println!("subagent_models {}", models.join(","));
         }
     }
@@ -1102,8 +1151,7 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
     let sessions_dir = data_dir.join("sessions");
     let config_file = config::config_file_path();
 
-    let model = cli.resolve_model(cfg);
-    let provider = cli.resolve_provider(cfg);
+    let (provider, model) = cli.resolve_provider_model(cfg);
     let qm_map = config::quick_models_map(cfg);
     let max_tokens = cli.resolve_max_tokens(cfg);
     let max_agent_turns = cli.resolve_max_agent_turns(cfg);
@@ -1117,19 +1165,9 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
     let compact = cfg.resolve_compact_enabled();
 
     let mode = if cli.dangerously_skip_permissions {
-        "dangerously-skip-permissions"
-    } else if cli.yolo || cfg.yolo.unwrap_or(false) {
-        "yolo"
-    } else if cli.accept_all || cfg.accept_all.unwrap_or(false) {
-        "standard"
-    } else if cli.read_only {
-        "readonly"
-    } else if cli.guarded {
-        "guarded"
-    } else if cli.restrictive || cfg.restrictive.unwrap_or(false) {
-        "restrictive"
+        "dangerously-skip-permissions".to_owned()
     } else {
-        cfg.default_permission_mode.as_deref().unwrap_or("standard")
+        resolve_mode(cli, cfg).to_string()
     };
 
     print_section(
@@ -1208,7 +1246,7 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
     print_section(
         "Behavior",
         &[
-            ("permission-mode", mode.to_string()),
+            ("permission-mode", mode),
             ("shell", shell.to_string()),
             ("edit-system", edit_system.to_string()),
             ("sandbox", sandbox.to_string()),

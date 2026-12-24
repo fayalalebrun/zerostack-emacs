@@ -1,16 +1,107 @@
 # Configuration
 
-zerostack reads an optional config file. It supports both JSON and TOML
-formats. The file is resolved by priority:
+## Configuration layers
 
-- If `ZS_CONFIG_DIR` is set: `$ZS_CONFIG_DIR/config.toml` or `$ZS_CONFIG_DIR/config.json`
-- Otherwise: `~/.config/zerostack/config.toml` or `~/.config/zerostack/config.json`
-- Otherwise: `~/.local/share/zerostack/config.toml` or `~/.local/share/zerostack/config.json`
+Zerostack applies settings in order. Later layers override earlier ones:
 
-If a `config.toml` exists at a higher priority, it is used. If neither exists
-at any priority, a default `config.toml` is created in the lowest-priority
-directory (`~/.local/share/zerostack/`). On macOS the XDG config path above
-resolves to `~/Library/Application Support/zerostack/`.
+1. Built-in defaults, held in memory.
+2. `/etc/zerostack/config.toml` on Unix, if present. Zerostack never writes it.
+3. One personal file, normally `~/.config/zerostack/config.toml` on Linux.
+4. `.zerostack/config.toml` in the working directory, subject to the
+   [project restrictions](#project-local-config).
+5. Environment-backed options (`ZS_PROVIDER`, `ZS_MODEL`) and explicit CLI
+   flags. An explicit flag wins over its corresponding environment variable.
+
+**Global** means built-in, system and personal settings together. These are
+shared defaults, not enforced policy. Each host reads its own files at startup;
+restart a running session daemon to pick up configuration changes.
+
+```sh
+zerostack config show       # Merged JSON, with credentials redacted
+zerostack config sources    # Setting names and origins, not values
+zerostack --provider anthropic config show
+```
+
+Both commands work offline without login. They report the current directory's
+configuration for a new session, not a running daemon's state or a live model
+catalog. Sources are file paths, `built-in`, `command line` or environment
+variable names. Arrays have one source. `show` masks API keys, headers,
+URLs, MCP commands, arguments and environment maps, and arbitrary request
+bodies. Review names, paths and permission patterns before sharing output.
+
+### Deploying shared defaults
+
+For example, on NixOS:
+
+```nix
+environment.etc."zerostack/config.toml".source = ./zerostack.toml;
+```
+
+Put non-secret defaults in `zerostack.toml`:
+
+```toml
+max_tokens = 8192
+
+[mcp_servers.docs]
+url = "https://docs.example.org/mcp"
+oauth = true
+tool_timeout_secs = 60
+
+[quick_models.fast]
+provider = "openai"
+model = "gpt-5.1"
+```
+
+A user who wants a longer timeout and no `fast` shortcut needs only:
+
+```toml
+[mcp_servers.docs]
+tool_timeout_secs = 120
+
+[quick_models.fast]
+enabled = false
+```
+
+A later change to the shared URL or token limit still reaches that user.
+Tables merge recursively by name, including individual headers and provider
+settings. Scalars and arrays **replace** inherited values; `[]` clears a list
+such as `board.ssh-hosts` or `agent.collect-from`. An empty table does not
+clear a map. Switching between MCP `command` and `url` replaces the transport
+and its options. Do not specify both in one layer. Changing the main provider
+without a model selects that provider's fallback rather than inheriting an
+unrelated model ID.
+
+Use `enabled = false` on an inherited `mcp_servers`, `custom_providers` or
+`quick_models` entry to disable it by name. `enabled = true` in a higher layer
+restores its definition. For the [recommended servers](#recommended-mcp-servers),
+the corresponding `enable-…-mcp` switch must also be on.
+
+Keep secrets out of shared files and the Nix store. Use environment variables
+or log in separately on each host. Provider and MCP OAuth credentials stay in
+[private per-user storage](COMMANDS.md#cli-commands), not the layered config.
+
+### Personal files and upgrades
+
+If `ZS_CONFIG_DIR` is set, only that directory is used for the personal layer.
+Otherwise Zerostack checks the platform config directory (`$XDG_CONFIG_HOME/zerostack`,
+normally `~/.config/zerostack` on Linux, `~/Library/Application Support/zerostack`
+on macOS), then the legacy data directory (`ZS_DATA_DIR` or normally
+`~/.local/share/zerostack` on Linux). The first directory with a file wins;
+`config.toml` beats `config.json` within each directory.
+
+Reading configuration creates no personal file. The first explicit save creates
+`config.toml` in the selected config directory. CLI and Emacs board setters
+patch only the requested personal settings, never a copy of the merged config.
+Existing files keep their format and unrelated settings, but saving may
+reformat the file and remove TOML comments. Managed read-only files must be
+edited at their source instead.
+
+**Upgrading:** older versions generated populated personal files. Existing
+values still override the system, even when equal to old defaults. Use
+`zerostack config sources` to find these overrides and remove only the keys
+you want to inherit. Zerostack does not guess which values you chose.
+
+## Prompt and appearance
 
 The core system prompt defines task scope, code quality, verification, safety,
 and concise communication. Reasoning settings control model reasoning rather
@@ -27,12 +118,11 @@ depth. These preferences do not change code, identifiers, commands, paths,
 quoted text, or important qualifications and safety conditions.
 
 Legacy prompt settings and chain configuration are ignored when reading old
-config files and are omitted when saving. Existing user prompt files are left
-on disk but are no longer loaded or regenerated.
+config files. Existing user prompt files are left on disk but are no longer
+loaded or regenerated.
 
-`ZS_CONFIG_DIR` overrides the configuration directory. Emacs faces control
-client appearance. The old Rust color, theme and status bar settings no longer
-apply. Worktrees no longer merge on exit.
+Emacs faces control client appearance. The old Rust color, theme and status
+bar settings no longer apply. Worktrees no longer merge on exit.
 
 ## Personal agent
 
@@ -104,7 +194,7 @@ mode or the permission rules. zerostack prints a note on stderr when it applies
 one. Commit the file to share repository defaults with the team, or add it to
 `.gitignore` to keep per-machine settings out of the repository.
 
-Unknown top-level keys in either config file print a warning. A warning means a
+Unknown top-level keys in any layer print a warning. A warning means a
 typo, or a key that needs a cargo feature this build does not have.
 
 All config keys are optional. CLI flags and their environment-backed values
@@ -287,7 +377,7 @@ Accepted top-level keys:
 | `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "input_token_cost"?, "output_token_cost"?, "temperature"?, "extra_body"? }`. Use `--quick-model=<name>` at startup. See Provider-specific request body parameters below for `extra_body`. |
 | `subagent_models`         | array of strings | Permitted model IDs or quick-model aliases exposed as `task.model` options. The first is the default. Unknown selections are rejected. |
 | `subagent_provider`       | string | Provider used for raw IDs in `subagent_models`; quick-model aliases use their own provider. |
-| `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. When omitted, recommended MCPs are auto-configured (see below).                                                   |
+| `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. Recommended MCPs have separate switches (see below).                                                   |
 | `enable-exa-mcp`          | boolean | Auto-configure the Exa Web Search MCP server. Default: `true`.                                                                                                         |
 | `enable-context7-mcp`     | boolean | Auto-configure the Context7 MCP server. Default: `false`.                                                                                                              |
 | `enable-grepapp-mcp`      | boolean | Auto-configure the Grep.app MCP server. Default: `false`.                                                                                                              |
@@ -747,9 +837,8 @@ and other reserved ranges stay rejected.
 
 ### Recommended MCP servers
 
-When `mcp_servers` is not explicitly set, three recommended MCP servers are
-available. Each can be toggled with a boolean config key (all default to the
-listed API key environment variable when that variable is set):
+Three built-in MCP definitions can be enabled alongside your own servers.
+The built-in URLs use the following API key environment variables when set:
 
 | Key                    | Default | Description                                     | Env var              |
 | ---------------------- | ------- | ----------------------------------------------- | -------------------- |
@@ -758,7 +847,8 @@ listed API key environment variable when that variable is set):
 | `enable-grepapp-mcp`   | `false` | Grep.app semantic code search (mcp.grep.app)     | `GREP_APP_API_KEY`   |
 
 Set `enable-exa-mcp = false` to disable the Exa default without touching
-`mcp_servers`. Set `"mcp_servers": {}` to disable all MCP auto-configuration.
+`mcp_servers`. Set all three switches to `false` to disable all recommended
+servers. An explicit `url` or `command` does not receive a built-in API key.
 
 ## Status signals
 
@@ -770,8 +860,8 @@ it.
 
 ## TOML configuration
 
-zerostack prefers `config.toml` over `config.json` when both exist. If neither
-file exists, a default `config.toml` is created automatically.
+The system and project layers use TOML. The personal layer also supports
+legacy JSON. See [personal files and upgrades](#personal-files-and-upgrades).
 
 TOML is especially well suited for zerostack's permission rules and structured
 settings. Hyphenated keys such as `permission-regex`, `permission-allow`,

@@ -1,55 +1,42 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, ensure};
 use compact_str::CompactString;
-
-use std::io;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use crate::config::{Config, EditSystem, QuickModelConfig};
 #[cfg(feature = "mcp")]
 use crate::extras::mcp::config::McpServerConfig;
 use crate::session::storage;
 
-fn resolve_config_path() -> PathBuf {
+/// The system file supplies defaults, never a save destination. In particular
+/// ZS_CONFIG_DIR changes the user layer, not the location of machine defaults.
+#[cfg(unix)]
+const SYSTEM_FILE: Option<&str> = Some("/etc/zerostack/config.toml");
+#[cfg(not(unix))]
+const SYSTEM_FILE: Option<&str> = None;
+
+/// Keep the old search order for existing files, including legacy JSON. A
+/// first explicit save goes to the user config directory, not the data store.
+pub fn config_file_path() -> PathBuf {
+    fn existing(dir: &Path) -> Option<PathBuf> {
+        ["config.toml", "config.json"].into_iter().map(|name| dir.join(name))
+            // Don't silently bypass inaccessible files or dangling managed links.
+            .find(|path| !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
+    }
     if let Some(dir) = std::env::var_os("ZS_CONFIG_DIR") {
         let dir = PathBuf::from(dir);
-        let toml = dir.join("config.toml");
-        let json = dir.join("config.json");
-        if toml.exists() {
-            return toml;
-        }
-        if json.exists() {
-            return json;
-        }
-        return toml;
+        return existing(&dir).unwrap_or_else(|| dir.join("config.toml"));
     }
-
-    if let Some(config_dir) = dirs::config_dir() {
-        let dir = config_dir.join("zerostack");
-        let toml = dir.join("config.toml");
-        let json = dir.join("config.json");
-        if toml.exists() {
-            return toml;
-        }
-        if json.exists() {
-            return json;
-        }
-    }
-
-    let dir = storage::data_dir();
-    let toml = dir.join("config.toml");
-    let json = dir.join("config.json");
-    if toml.exists() {
-        toml
-    } else if json.exists() {
-        json
-    } else {
-        toml
-    }
-}
-
-pub fn config_file_path() -> PathBuf {
-    resolve_config_path()
+    let data = storage::data_dir();
+    let user = dirs::config_dir()
+        .map(|dir| dir.join("zerostack"))
+        .unwrap_or_else(|| data.clone());
+    existing(&user)
+        .or_else(|| existing(&data))
+        .unwrap_or_else(|| user.join("config.toml"))
 }
 
 fn default_quick_models() -> HashMap<String, QuickModelConfig> {
@@ -87,54 +74,63 @@ pub fn quick_models_map(cfg: &Config) -> HashMap<String, QuickModelConfig> {
     cfg.quick_models.clone().unwrap_or_default()
 }
 
-pub fn save_quick_model(
-    name: &str,
-    provider: &str,
-    model: &str,
-    input_token_cost: f64,
-    output_token_cost: f64,
-) -> std::io::Result<()> {
-    let path = resolve_config_path();
-    let mut cfg: Config = if path.exists() {
-        let content = std::fs::read_to_string(&path).unwrap_or_default();
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("toml") => toml::from_str(&content).map_err(std::io::Error::other)?,
-            _ => serde_json::from_str(&content).map_err(std::io::Error::other)?,
-        }
-    } else {
-        Config::default()
-    };
-
-    let quick_models = cfg.quick_models.get_or_insert_with(HashMap::new);
-    quick_models.insert(
-        name.to_string(),
-        QuickModelConfig {
-            provider: CompactString::new(provider),
-            model: CompactString::new(model),
-            input_token_cost,
-            output_token_cost,
-            reserve_tokens: None,
-            temperature: None,
-            extra_body: None,
-            reasoning_effort: None,
-        },
-    );
-
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid config path")
-    })?;
-    std::fs::create_dir_all(parent)?;
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("toml") => {
-            let content = toml::to_string(&cfg).map_err(std::io::Error::other)?;
-            std::fs::write(&path, content)?;
-        }
-        _ => std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?,
-    }
-    Ok(())
+/// Patch only explicit user choices. Never serialize the effective Config:
+/// even its nested structures contain defaults not present in the input.
+pub async fn save_user_settings(patch: Value) -> Result<()> {
+    write_patch(&config_file_path(), SYSTEM_FILE.map(Path::new), patch).await
 }
 
-fn rich_default_config() -> Config {
+async fn write_patch(user: &Path, system: Option<&Path>, patch: Value) -> Result<()> {
+    ensure!(
+        system != Some(user),
+        "refusing to write the system configuration"
+    );
+    let dir = user.parent().context("config file has no parent")?;
+    std::fs::create_dir_all(dir)?;
+    // Cooperate with concurrent setters. Atomic replacement alone would let
+    // two independent board changes overwrite each other. Keep dotfile links.
+    let (target, _lock) = crate::fs::lock_file_path(user).await?;
+    if let Some(path) = system {
+        ensure!(
+            target != path && path.canonicalize().ok().as_ref() != Some(&target),
+            "refusing to write the system configuration"
+        );
+    }
+    if user.is_symlink() || target.try_exists()? {
+        ensure!(
+            !target.metadata()?.permissions().readonly(),
+            "{} is read-only",
+            user.display()
+        );
+    }
+    let mut document = read_document(user)?.unwrap_or_else(|| json!({}));
+    if let Some(models) = patch.get("quick_models").and_then(Value::as_object) {
+        // A disabled name still exists. Merging a new shortcut into it
+        // would silently leave the newly saved model disabled.
+        let shared = system
+            .map(read_document)
+            .transpose()?
+            .flatten()
+            .unwrap_or_default();
+        for name in models.keys() {
+            ensure!(
+                document["quick_models"].get(name).is_none()
+                    && shared["quick_models"].get(name).is_none(),
+                "quick model already exists: {name}"
+            );
+        }
+    }
+    deep_merge_json(&mut document, patch);
+    let text = if user.extension().is_some_and(|ext| ext == "toml") {
+        toml::to_string(&document)?
+    } else {
+        serde_json::to_string_pretty(&document)?
+    };
+    storage::atomic_write(&target, text.as_bytes())
+        .with_context(|| format!("save {}", user.display()))
+}
+
+fn builtin_config() -> Config {
     Config {
         quick_models: Some(default_quick_models()),
         provider: Some(CompactString::new("openrouter")),
@@ -157,16 +153,38 @@ fn rich_default_config() -> Config {
 /// Project-local config override, resolved relative to the process CWD.
 pub const LOCAL_CONFIG_PATH: &str = ".zerostack/config.toml";
 
-/// Parse a config file into JSON for the unknown-key check. The typed parse
-/// has already succeeded by the time this runs, so a failure here only means
-/// the file cannot be inspected — never a reason to abort.
-fn config_file_value(path: &std::path::Path, content: &str) -> Option<serde_json::Value> {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("toml") => toml::from_str::<toml::Value>(content)
-            .ok()
-            .and_then(|value| serde_json::to_value(&value).ok()),
-        _ => serde_json::from_str::<serde_json::Value>(content).ok(),
-    }
+/// Parse fragments before typed deserialization: a user can set just one
+/// timeout or header on a server whose URL was supplied by the system.
+fn read_document(path: &Path) -> Result<Option<Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e).with_context(|| format!("read config {}", path.display())),
+    };
+    // Avoid echoing complete lines (possibly with credentials) on syntax errors.
+    let doc: Value = if path.extension().is_some_and(|ext| ext == "toml") {
+        let value = toml::from_str::<toml::Table>(&text).map_err(|e| {
+            let line = e.span().map_or(1, |span| {
+                1 + text.as_bytes()[..span.start]
+                    .iter()
+                    .filter(|&&b| b == b'\n')
+                    .count()
+            });
+            anyhow::anyhow!("invalid TOML in {} near line {line}", path.display())
+        })?;
+        serde_json::to_value(value)?
+    } else {
+        serde_json::from_str(&text)
+            .with_context(|| format!("invalid JSON in {}", path.display()))?
+    };
+    ensure!(
+        doc.is_object(),
+        "{} must contain a configuration object",
+        path.display()
+    );
+    Ok(Some(doc))
 }
 
 /// Top-level keys in a parsed config file that do not map to a known `Config`
@@ -196,58 +214,7 @@ fn warn_unknown_keys(source: &str, file: &serde_json::Value, cfg: &Config) {
     }
 }
 
-/// Merge `.zerostack/config.toml` over the global config when it exists.
-///
-/// Except for board and personal agent settings, the local file can set any key,
-/// including `yolo` or permission rules — so a note is printed whenever an
-/// override is applied.
-fn apply_local_override(cfg: &mut Config) {
-    let path = std::path::Path::new(LOCAL_CONFIG_PATH);
-    if !path.exists() {
-        return;
-    }
-    let content = std::fs::read_to_string(path).unwrap_or_else(|e| {
-        eprintln!(
-            "error: failed to read project config ({}): {}\n\
-             Fix the file or remove it to use the global config.",
-            path.display(),
-            e,
-        );
-        std::process::exit(1);
-    });
-    match merge_config_override(cfg, &content) {
-        Ok(merged) => {
-            tracing::info!(
-                "applied project-local config override from {}",
-                path.display()
-            );
-            eprintln!(
-                "note: applied project-local config override from {}",
-                path.display()
-            );
-            if let Some(value) = config_file_value(path, &content) {
-                warn_unknown_keys(LOCAL_CONFIG_PATH, &value, &merged);
-            }
-            *cfg = merged;
-        }
-        Err(e) => {
-            eprintln!(
-                "error: {} is not a valid config: {}\n\
-                 Fix the file or remove it to use the global config.",
-                path.display(),
-                e,
-            );
-            std::process::exit(1);
-        }
-    }
-}
-
-/// Merge a project-local TOML config fragment over `base`: keys present in
-/// `local_toml` win, tables (`quick_models`, `mcp_servers`, ...) merge per key,
-/// and scalars and arrays replace.
-pub fn merge_config_override(base: &Config, local_toml: &str) -> Result<Config, String> {
-    let local: toml::Value = toml::from_str(local_toml).map_err(|e| e.to_string())?;
-    let mut local_json = serde_json::to_value(&local).map_err(|e| e.to_string())?;
+fn filter_project(local_json: &mut Value) {
     // Opening the board can upload a local executable. Never let a checkout
     // enable that, redirect it, or select a local file for upload.
     if let Some(fields) = local_json.as_object_mut() {
@@ -272,12 +239,16 @@ pub fn merge_config_override(base: &Config, local_toml: &str) -> Result<Config, 
             }
         }
     }
-    // `Config` skips `None` fields when serializing, so the base JSON holds
-    // exactly the keys that are set and the local JSON exactly the keys the
-    // project file sets.
-    let mut base_json = serde_json::to_value(base).map_err(|e| e.to_string())?;
-    deep_merge_json(&mut base_json, local_json);
-    serde_json::from_value(base_json).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+pub fn merge_config_override(base: &Config, local_toml: &str) -> Result<Config, String> {
+    let mut doc: Value = toml::from_str(local_toml).map_err(|e| e.to_string())?;
+    filter_project(&mut doc);
+    let mut merged = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    merge_layer(&mut merged, &doc, &mut [])
+        .and_then(|_| decode(&merged))
+        .map_err(|e| e.to_string())
 }
 
 /// Deep-merge `over` into `base`: objects merge recursively per key, any other
@@ -298,173 +269,244 @@ fn deep_merge_json(base: &mut serde_json::Value, over: serde_json::Value) {
     }
 }
 
-pub fn load() -> (Config, bool) {
-    load_config(true)
+/// Keep the actual fragments for `config sources`. Serializing each one as
+/// a Config would invent values (e.g. empty board.ssh-hosts) at every layer.
+pub(super) struct Loaded {
+    pub config: Config,
+    pub layers: Vec<(String, Value)>,
 }
 
-/// The board is not a project. Never pick up an OAuth server from the
-/// directory in which the user happened to start Emacs (or SSH).
-#[cfg(unix)]
-pub(crate) fn load_global() -> Config {
-    load_config(false).0
+pub fn load() -> Result<Config> {
+    Ok(load_layers(true)?.config)
 }
 
-fn load_config(project: bool) -> (Config, bool) {
-    let path = resolve_config_path();
-    let is_first_startup = !path.exists();
-    #[allow(unused_mut)]
-    let mut cfg: Config = if is_first_startup {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        let default = rich_default_config();
-        if path.extension().and_then(|e| e.to_str()) == Some("toml")
-            && let Ok(content) = toml::to_string(&default)
-        {
-            std::fs::write(&path, content).ok();
-        }
-        default
-    } else {
-        let content = std::fs::read_to_string(&path).unwrap_or_else(|e| {
-            eprintln!(
-                "error: failed to read config file ({}): {}\n\
-                 Fix the file or remove it to use defaults.",
-                path.display(),
-                e,
-            );
-            std::process::exit(1);
-        });
-        let parsed: Config = match path.extension().and_then(|e| e.to_str()) {
-            Some("toml") => toml::from_str(&content).unwrap_or_else(|e| {
-                eprintln!(
-                    "error: {} is not a valid config: {}\n\
-                      Fix the file or remove it to use defaults.",
-                    path.display(),
-                    e,
-                );
-                std::process::exit(1);
-            }),
-            _ => serde_json::from_str(&content).unwrap_or_else(|e| {
-                eprintln!(
-                    "error: {} is not a valid config: {}\n\
-                      Fix the file or remove it to use defaults.",
-                    path.display(),
-                    e,
-                );
-                std::process::exit(1);
-            }),
-        };
-        // Warn about keys the typed parse silently dropped: typos, or settings
-        // that need a cargo feature this build does not have.
-        if let Some(value) = config_file_value(&path, &content) {
-            warn_unknown_keys(&path.display().to_string(), &value, &parsed);
-        }
-        parsed
-    };
+pub fn load_global() -> Result<Config> {
+    Ok(load_layers(false)?.config)
+}
 
-    // Project-local override, applied before MCP defaults so a local file can
-    // switch a default server on.
-    // The personal daemon must not run a checkout's MCP command under a
-    // globally trusted server name, even if a local file appears in its cwd.
+pub(super) fn load_layers(project: bool) -> Result<Loaded> {
+    // Never let a checkout supply a command for an unattended check.
     #[cfg(unix)]
-    let personal = crate::extras::tracks::in_agent_directory();
-    #[cfg(not(unix))]
-    let personal = false;
-    if project && !personal {
-        apply_local_override(&mut cfg);
+    let project = project && !crate::extras::tracks::in_agent_directory();
+    from_paths(
+        SYSTEM_FILE.map(Path::new),
+        &config_file_path(),
+        project.then(|| Path::new(LOCAL_CONFIG_PATH)),
+    )
+}
+
+pub(super) fn from_paths(
+    system: Option<&Path>,
+    user: &Path,
+    project: Option<&Path>,
+) -> Result<Loaded> {
+    let mut merged = serde_json::to_value(builtin_config())?;
+    let mut config = decode(&merged)?;
+    let mut layers = Vec::new();
+    for (path, local) in [(system, false), (Some(user), false), (project, true)] {
+        let Some(path) = path else { continue };
+        let Some(mut doc) = read_document(path)? else {
+            continue;
+        };
+        if local {
+            filter_project(&mut doc);
+        }
+        if let Some(Value::Object(settings)) = doc.get_mut("persistent") {
+            for key in ["budget_seconds", "refresh_seconds"] {
+                if let Some(value) = settings.remove(&key.replace('_', "-")) {
+                    ensure!(
+                        settings.insert(key.into(), value).is_none(),
+                        "duplicate {key} in {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        config = merge_layer(&mut merged, &doc, &mut layers)
+            .and_then(|_| decode(&merged))
+            .with_context(|| format!("{} is not a valid config", path.display()))?;
+        warn_unknown_keys(&path.display().to_string(), &doc, &config);
+        if local {
+            eprintln!(
+                "note: applied project-local config override from {}",
+                path.display()
+            );
+        }
+        layers.push((path.display().to_string(), doc));
     }
-
     #[cfg(feature = "mcp")]
-    inject_mcp_defaults(&mut cfg);
+    finish_mcp_defaults(&mut config, &merged, &mut layers);
+    Ok(Loaded { config, layers })
+}
 
-    (cfg, is_first_startup)
+fn merge_layer(base: &mut Value, layer: &Value, _prior: &mut [(String, Value)]) -> Result<()> {
+    // A provider switch without an explicit model uses that provider's
+    // fallback, not an incompatible model id from the previous provider.
+    if let Some(provider) = layer.get("provider")
+        && provider != &base["provider"]
+    {
+        base.as_object_mut().unwrap().remove("model");
+    }
+    // A legacy boolean mode and default_permission_mode express the same
+    // choice. An inherited yolo=true must not defeat a higher readonly mode.
+    let modes = ["yolo", "accept_all", "restrictive"];
+    if layer.get("default_permission_mode").is_some() || modes.iter().any(|key| layer[*key] == true)
+    {
+        for key in modes {
+            base.as_object_mut().unwrap().remove(key);
+        }
+    }
+    #[cfg(feature = "mcp")]
+    if let Some(servers) = layer.get("mcp_servers").and_then(Value::as_object) {
+        for (name, server) in servers {
+            let command = server.get("command").is_some();
+            let url = server.get("url").is_some();
+            ensure!(
+                !(command && url),
+                "MCP server {name} has both command and url"
+            );
+            // Switching transports replaces the entry. Otherwise serde's
+            // untagged enum could silently select the inherited command.
+            if (command && base["mcp_servers"][name].get("url").is_some())
+                || (url && base["mcp_servers"][name].get("command").is_some())
+            {
+                // Timeouts and credentials belonged to the old transport.
+                // Keep only an explicit enable/disable decision, including
+                // in the provenance used to explain the new defaults.
+                for doc in std::iter::once(&mut *base).chain(_prior.iter_mut().map(|(_, doc)| doc))
+                {
+                    if let Some(fields) = doc
+                        .get_mut("mcp_servers")
+                        .and_then(|v| v.get_mut(name))
+                        .and_then(Value::as_object_mut)
+                    {
+                        fields.retain(|key, _| key == "enabled");
+                    }
+                }
+            }
+        }
+    }
+    deep_merge_json(base, layer.clone());
+    Ok(())
+}
+
+/// A disabled entry need not re-declare the service. Keep the definition in
+/// the raw merge so a higher layer can explicitly opt back in.
+fn decode(merged: &Value) -> Result<Config> {
+    let mut active = merged.clone();
+    // Fill in only the transport when overriding a built-in by name. Don't
+    // merge environment credentials here: a later layer can replace its URL.
+    #[cfg(feature = "mcp")]
+    if active["mcp_servers"].is_object() || active["mcp_servers"].is_null() {
+        for builtin in BUILTIN_MCP {
+            let server = &mut active["mcp_servers"][builtin.name];
+            if server.is_null()
+                || (server.is_object()
+                    && server.get("command").is_none()
+                    && server.get("url").is_none())
+            {
+                server["url"] = json!(builtin.url);
+            }
+        }
+    }
+    for &key in NAMED_ENTRIES {
+        if let Some(entries) = active.get_mut(key).and_then(Value::as_object_mut) {
+            for (name, entry) in entries.iter() {
+                if let Some(flag) = entry.get("enabled") {
+                    ensure!(flag.is_boolean(), "{key}.{name}.enabled must be a boolean");
+                }
+            }
+            entries.retain(|_, entry| entry["enabled"] != false);
+        }
+    }
+    // Serde errors may quote a secret value. Locate the invalid top-level
+    // field only on failure; never expose the offending input on stderr.
+    Config::deserialize(&active).map_err(|_| {
+        let key = active
+            .as_object()
+            .unwrap()
+            .iter()
+            .find(|(key, value)| {
+                serde_json::from_value::<Config>(json!({ (key.as_str()): value })).is_err()
+            })
+            .map_or("configuration", |(key, _)| key.as_str());
+        anyhow::anyhow!("invalid value for {key}")
+    })
+}
+
+pub(super) const NAMED_ENTRIES: &[&str] = &[
+    "quick_models",
+    "custom_providers",
+    #[cfg(feature = "mcp")]
+    "mcp_servers",
+];
+
+#[cfg(feature = "mcp")]
+struct BuiltinMcp {
+    name: &'static str,
+    url: &'static str,
+    enabled: fn(&Config) -> bool,
+    env: &'static str,
+    header: &'static str,
+    prefix: &'static str,
 }
 
 #[cfg(feature = "mcp")]
-pub fn inject_mcp_defaults(cfg: &mut Config) {
+const BUILTIN_MCP: &[BuiltinMcp] = &[
+    BuiltinMcp {
+        name: "Exa Web Search",
+        url: "https://mcp.exa.ai/mcp",
+        enabled: Config::resolve_enable_exa_mcp,
+        env: "EXA_API_KEY",
+        header: "x-api-key",
+        prefix: "",
+    },
+    BuiltinMcp {
+        name: "Context7",
+        url: "https://mcp.context7.com/mcp",
+        enabled: Config::resolve_enable_context7_mcp,
+        env: "CONTEXT7_API_KEY",
+        header: "authorization",
+        prefix: "Bearer ",
+    },
+    BuiltinMcp {
+        name: "Grep.app",
+        url: "https://mcp.grep.app",
+        enabled: Config::resolve_enable_grepapp_mcp,
+        env: "GREP_APP_API_KEY",
+        header: "authorization",
+        prefix: "Bearer ",
+    },
+];
+
+#[cfg(feature = "mcp")]
+fn finish_mcp_defaults(cfg: &mut Config, merged: &Value, layers: &mut Vec<(String, Value)>) {
     let mut servers = cfg.mcp_servers.take().unwrap_or_default();
-
-    if cfg.resolve_enable_exa_mcp() {
-        let mut headers = HashMap::new();
-        if let Ok(key) = std::env::var("EXA_API_KEY") {
-            headers.insert("x-api-key".to_string(), key);
+    for builtin in BUILTIN_MCP {
+        let name = builtin.name;
+        if !(builtin.enabled)(cfg) {
+            servers.remove(name);
+            continue;
         }
-        servers
-            .entry("Exa Web Search".to_string())
-            .or_insert(McpServerConfig::Url {
-                url: "https://mcp.exa.ai/mcp".to_string(),
-                headers,
-                oauth: None,
-                connect_timeout_secs: crate::extras::mcp::config::DEFAULT_CONNECT_TIMEOUT_SECS,
-                discovery_timeout_secs: crate::extras::mcp::config::DEFAULT_DISCOVERY_TIMEOUT_SECS,
-                tool_timeout_secs: crate::extras::mcp::config::DEFAULT_TOOL_TIMEOUT_SECS,
-            });
-    } else {
-        servers.remove("Exa Web Search");
-    }
-
-    if cfg.resolve_enable_context7_mcp() {
-        let mut headers = HashMap::new();
-        if let Ok(key) = std::env::var("CONTEXT7_API_KEY") {
-            headers.insert("authorization".to_string(), format!("Bearer {key}"));
+        // An explicitly configured endpoint, even under a built-in name,
+        // never receives the built-in service's environment credentials.
+        if let Some(McpServerConfig::Url { headers, .. }) = servers.get_mut(name)
+            && merged["mcp_servers"][name].get("url").is_none()
+            && !headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case(builtin.header))
+            && let Ok(secret) = std::env::var(builtin.env)
+        {
+            headers.insert(builtin.header.into(), format!("{}{secret}", builtin.prefix));
+            // Record the source, not a second copy of the key.
+            layers.push((
+                builtin.env.into(),
+                json!({"mcp_servers": { (name): {"headers": { (builtin.header): null }}}}),
+            ));
         }
-        servers
-            .entry("Context7".to_string())
-            .or_insert(McpServerConfig::Url {
-                url: "https://mcp.context7.com/mcp".to_string(),
-                headers,
-                oauth: None,
-                connect_timeout_secs: crate::extras::mcp::config::DEFAULT_CONNECT_TIMEOUT_SECS,
-                discovery_timeout_secs: crate::extras::mcp::config::DEFAULT_DISCOVERY_TIMEOUT_SECS,
-                tool_timeout_secs: crate::extras::mcp::config::DEFAULT_TOOL_TIMEOUT_SECS,
-            });
-    } else {
-        servers.remove("Context7");
     }
-
-    if cfg.resolve_enable_grepapp_mcp() {
-        let mut headers = HashMap::new();
-        if let Ok(key) = std::env::var("GREP_APP_API_KEY") {
-            headers.insert("authorization".to_string(), format!("Bearer {key}"));
-        }
-        servers
-            .entry("Grep.app".to_string())
-            .or_insert(McpServerConfig::Url {
-                url: "https://mcp.grep.app".to_string(),
-                headers,
-                oauth: None,
-                connect_timeout_secs: crate::extras::mcp::config::DEFAULT_CONNECT_TIMEOUT_SECS,
-                discovery_timeout_secs: crate::extras::mcp::config::DEFAULT_DISCOVERY_TIMEOUT_SECS,
-                tool_timeout_secs: crate::extras::mcp::config::DEFAULT_TOOL_TIMEOUT_SECS,
-            });
-    } else {
-        servers.remove("Grep.app");
-    }
-
     cfg.mcp_servers = Some(servers);
 }
 
-pub fn save_config(cfg: &Config) -> io::Result<()> {
-    let mut cfg = cfg.clone();
-    #[cfg(feature = "mcp")]
-    {
-        if let Some(ref mut servers) = cfg.mcp_servers {
-            servers.remove("Exa Web Search");
-            servers.remove("Context7");
-            servers.remove("Grep.app");
-        }
-    }
-    let path = resolve_config_path();
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid config path"))?;
-    std::fs::create_dir_all(parent)?;
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("toml") => {
-            let content = toml::to_string(&cfg).map_err(io::Error::other)?;
-            std::fs::write(&path, content)?;
-        }
-        _ => std::fs::write(&path, serde_json::to_string_pretty(&cfg)?)?,
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests;

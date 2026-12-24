@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod inspect;
 pub mod load;
 pub mod types;
 
@@ -173,6 +174,15 @@ pub struct Config {
 impl Config {
     pub fn resolve_goal_max_nudges(&self) -> usize {
         self.goal_max_nudges.unwrap_or(10)
+    }
+
+    /// Model fallback and source inspection use the same deterministic order.
+    pub(crate) fn first_quick_model(&self, provider: &str) -> Option<(&String, &QuickModelConfig)> {
+        self.quick_models
+            .as_ref()?
+            .iter()
+            .filter(|(_, q)| q.provider.as_str() == provider)
+            .min_by_key(|(name, _)| *name)
     }
 
     pub fn custom_providers_map(&self) -> HashMap<String, types::CustomProviderConfig> {

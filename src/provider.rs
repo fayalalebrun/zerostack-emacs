@@ -83,24 +83,16 @@ pub(crate) fn default_model_for_provider(
     provider: &str,
     cfg: &Config,
 ) -> Option<(String, Option<(f64, f64)>)> {
-    if let Some(c) = cfg.custom_providers_map().get(provider)
+    if let Some(c) = cfg.custom_providers.as_ref().and_then(|m| m.get(provider))
         && let Some(m) = &c.model
     {
         return Some((m.to_string(), None));
     }
-    // Deterministic: prefer the alphabetically-first quick model for this provider
-    // (HashMap iteration order would otherwise be unstable).
-    let qm = crate::config::quick_models_map(cfg);
-    let mut names: Vec<&String> = qm.keys().collect();
-    names.sort();
-    for name in names {
-        let q = &qm[name];
-        if q.provider.as_str() == provider {
-            return Some((
-                q.model.to_string(),
-                Some((q.input_token_cost, q.output_token_cost)),
-            ));
-        }
+    if let Some((_, q)) = cfg.first_quick_model(provider) {
+        return Some((
+            q.model.to_string(),
+            Some((q.input_token_cost, q.output_token_cost)),
+        ));
     }
     let m = match provider {
         "anthropic" => "claude-sonnet-4-6",

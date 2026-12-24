@@ -22,7 +22,7 @@ Single crate, no workspace. The Emacs client lives in `emacs/`; Rust lives in `s
 | `src/extras/tracks/handoff.rs` | Durable coding-session outbox, owner import, receipts and optional SSH collection |
 | `src/extras/emacs/imp/tracks.rs` | Session-scoped proposals, idle-only wake protocol and isolated background investigations |
 | `src/context/` | Skills and project instruction loading |
-| `src/config/` | Configuration: `load.rs` (TOML/JSON from disk+env, project-local `.zerostack/config.toml` override, unknown-key warnings), `types.rs` (QuickModel, CustomProvider, EditSystem) |
+| `src/config/` | Configuration: `load.rs` merges built-in, system, personal and filtered project layers and writes sparse personal patches; `inspect.rs` explains sources and redacts secrets; `types.rs` defines nested settings |
 | `src/logging.rs` | Tracing setup, optional log file, and the panic hook that writes crash reports under the data directory |
 | `src/extras/` | Feature-gated extensions: `loop/` (headless), `mcp/` (MCP client), `subagents/` (separate-process task delegation + CoW workspaces), `git_worktree/` |
 | `src/sandbox.rs` | `bwrap`/`zerobox` command wrapping |
