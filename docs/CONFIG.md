@@ -72,8 +72,7 @@ unrelated model ID.
 
 Use `enabled = false` on an inherited `mcp_servers`, `custom_providers` or
 `quick_models` entry to disable it by name. `enabled = true` in a higher layer
-restores its definition. For the [recommended servers](#recommended-mcp-servers),
-the corresponding `enable-…-mcp` switch must also be on.
+restores its definition.
 
 Keep secrets out of shared files and the Nix store. Use environment variables
 or log in separately on each host. Provider and MCP OAuth credentials stay in
@@ -241,7 +240,6 @@ Example (JSON):
   "keep_recent_tokens": 10000,
   "compact_enabled": true,
   "mid_turn_compact_threshold": 0.80,
-  "deny_repeated_reads": false,
   "default_permission_mode": "standard",
   "permission-modes": ["guarded", "standard", "yolo"],
   "sandbox": false,
@@ -285,8 +283,7 @@ Example (JSON):
     "external_directory": {
       "/tmp/**": "allow",
       "/**": "ask"
-    },
-    "doom_loop": "ask"
+    }
   }
 }
 ```
@@ -302,7 +299,6 @@ reserve_tokens = 8192
 keep_recent_tokens = 10000
 compact_enabled = true
 mid_turn_compact_threshold = 0.80
-edit_system = "hashedit"
 default_permission_mode = "standard"
 permission-modes = ["guarded", "standard", "yolo"]
 
@@ -331,7 +327,6 @@ read = "allow"
 "/tmp/**" = "allow"
 "/**" = "ask"
 
-permission.doom_loop = "ask"
 ```
 
 Accepted top-level keys:
@@ -352,31 +347,23 @@ Accepted top-level keys:
 | `reserve_tokens`          | integer | Tokens to reserve before compaction is triggered. When unset globally, falls back to the active quick model's `reserve_tokens` field, then to the hardcoded default of `8192`.                                                                                                         |
 | `keep_recent_tokens`      | integer | Approximate recent-token budget kept verbatim during compaction. Default: `10000`.                                                                                          |
 | `max_text_file_size`      | integer | Maximum new-file content or supplied edit text in bytes. Text reads use bounded streaming windows instead of a file-size cap. Default: `1048576` (1 MB).                                                                               |
-| `deny_repeated_reads`     | boolean | Legacy name: show a short warning for a repeated, unchanged text window. Reads always remain permitted. Tracks successful reads by canonical path and file CRC. Default: `true`.                     |
 | `compact_enabled`         | boolean | Master switch for all automatic conversation compaction (both between-turn and mid-turn). Default: `true`. When `false`, nothing is ever compacted automatically.            |
 | `mid_turn_compact_threshold` | number | Mid-turn compaction threshold as a fraction of the context window. Defaults to `0.80`. Honored only when `compact_enabled` is `true`. See Mid-turn compaction below. |
-| `edit_system`             | string  | Edit system: `"hashedit"` (default and only mode). Legacy `"similarity"` settings select hashedit.                     |
 | `custom_providers`        | object  | Map of provider aliases to `{ "provider_type", "base_url", "api_key_env", "api_style", "headers", "danger_accept_invalid_certs", "timeout_secs" }`. `provider_type` must resolve to a built-in provider type; `api_key_env` is optional. For OpenAI providers, `api_style` selects `"responses"` or `"completions"`, `headers` sets custom HTTP headers (values support `${ENV_VAR}` expansion), and `timeout_secs` overrides the HTTP timeout. `danger_accept_invalid_certs` disables TLS verification. See the OpenAI API styles section below. |
 | `permission`              | object  | Permission rules using glob patterns; see the permission config notes below.                                |
 | `permission-regex`        | object  | Same structure as `permission` but patterns are interpreted as regex instead of glob.                       |
 | `permission-allow`        | object  | Map of tool names to lists of glob patterns to allow. Works alongside the `permission` field. See below.    |
 | `permission-ask`          | object  | Map of tool names to lists of glob patterns to prompt on. Works alongside the `permission` field. See below.|
 | `permission-deny`         | object  | Map of tool names to lists of glob patterns to deny. Works alongside the `permission` field. See below.     |
-| `restrictive`             | boolean | Select restrictive permission mode (ask for every operation). Overridden by `accept_all`/`yolo` if those are also true.                                                     |
-| `accept_all`              | boolean | Select standard permission mode with auto-allow within CWD (equivalent to `default_permission_mode = "standard"`). Overridden by `yolo` if true.                            |
-| `yolo`                    | boolean | Select yolo mode (allow all, ask for destructive bash commands).                                                                                                            |
 | `permission-modes`        | array   | List of mode names that apply config-based rules. Default: `["guarded", "standard", "yolo"]`. Modes excluded from this list skip config rule matching entirely.             |
 | `sandbox`                 | boolean | Run bash commands in the bubblewrap sandbox. Default: `false`.                                                                                                              |
-| `default_permission_mode` | string  | Permission mode when no mode boolean/CLI flag is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`.                                          |
+| `default_permission_mode` | string  | Permission mode when no CLI mode flag is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`.                                          |
 | `editor`                  | string  | Editor command for `Ctrl+G` (default: `$EDITOR` env var, then `editor`, then `nano`).                                                                                        |
 | `api_keys`                | object  | Map of provider names to API keys (e.g. `"openai": "sk-..."`). Used as fallback when the corresponding env var is not set.                                                   |
 | `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "input_token_cost"?, "output_token_cost"?, "temperature"?, "extra_body"? }`. Use `--quick-model=<name>` at startup. See Provider-specific request body parameters below for `extra_body`. |
 | `subagent_models`         | array of strings | Permitted model IDs or quick-model aliases exposed as `task.model` options. The first is the default. Unknown selections are rejected. |
 | `subagent_provider`       | string | Provider used for raw IDs in `subagent_models`; quick-model aliases use their own provider. |
-| `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature. Recommended MCPs have separate switches (see below).                                                   |
-| `enable-exa-mcp`          | boolean | Auto-configure the Exa Web Search MCP server. Default: `true`.                                                                                                         |
-| `enable-context7-mcp`     | boolean | Auto-configure the Context7 MCP server. Default: `false`.                                                                                                              |
-| `enable-grepapp-mcp`      | boolean | Auto-configure the Grep.app MCP server. Default: `false`.                                                                                                              |
+| `mcp_servers`             | object  | MCP server map when compiled with the `mcp` feature.                                                   |
 | `allow_all_mcp_calls`     | boolean | When `true`, permission checks are skipped for all MCP tool calls. Default: `false`.                                                                                   |
 
 RTK bash wrapping is controlled by the `rtk` Cargo feature, not by runtime
@@ -643,12 +630,8 @@ permission tool keys are `bash`, `read`, `write`, `edit`, `generate_image`,
 `grep`, `find_files`, `list_dir`, `todo_write`, `code_search`, `track_propose`,
 `track_create` and `track_update`. MCP-backed tools are checked under
 `mcp_tool:{server_name}:{tool_name}`. Use `"*"` for the default action,
-`external_directory` for absolute-path rules outside the working directory, and
-`doom_loop` for repeated identical tool calls (default: `ask`). If `bash` is
-omitted, zerostack installs its built-in safe bash allow/deny rules.
-Calls that permission rules allow stay allowed when repeated. They do not produce
-loop coaching messages. The `doom_loop` action applies only to calls that would
-otherwise require approval.
+`external_directory` for absolute-path rules outside the working directory. If
+`bash` is omitted, zerostack installs its built-in safe bash allow/deny rules.
 
 Track mutations ask by default in standard mode. `track_propose` can send data
 from the coding machine to the personal agent, so even `yolo` alone doesn't
@@ -864,21 +847,6 @@ Tailscale `100.64.0.0/10` address). zerostack allows private addresses for the
 metadata lookups, because the server URL comes from your own config. Link-local
 and other reserved ranges stay rejected.
 
-### Recommended MCP servers
-
-Three built-in MCP definitions can be enabled alongside your own servers.
-The built-in URLs use the following API key environment variables when set:
-
-| Key                    | Default | Description                                     | Env var              |
-| ---------------------- | ------- | ----------------------------------------------- | -------------------- |
-| `enable-exa-mcp`       | `true`  | Exa web search (mcp.exa.ai)                     | `EXA_API_KEY`        |
-| `enable-context7-mcp`  | `false` | Context7 documentation lookup (mcp.context7.com) | `CONTEXT7_API_KEY`   |
-| `enable-grepapp-mcp`   | `false` | Grep.app semantic code search (mcp.grep.app)     | `GREP_APP_API_KEY`   |
-
-Set `enable-exa-mcp = false` to disable the Exa default without touching
-`mcp_servers`. Set all three switches to `false` to disable all recommended
-servers. An explicit `url` or `command` does not receive a built-in API key.
-
 ## Status signals
 
 Pass `--status-socket <path>` to report run state to an external supervisor over
@@ -927,13 +895,8 @@ contains special characters like `*` or `/`.
 
 ## File Tools and Edit System
 
-Hashedit is the default and only edit system. The read tool returns a file CRC
-header and lines with `N|TAG` references. Legacy configuration and CLI values of
-`similarity` select hashedit. SEARCH/REPLACE editing is removed.
-
-```toml
-edit_system = "hashedit"
-```
+Hashedit is the only edit system. The read tool returns a file CRC header and
+lines with `N|TAG` references. SEARCH/REPLACE editing is removed.
 
 ### Read
 
@@ -947,10 +910,6 @@ full source line.
 Large text files are scanned with bounded memory to compute the whole-file CRC.
 Small requested windows still require a complete scan. Images retain their
 separate size and format validation, including images without a filename extension.
-
-Repeated reads remain permitted. `deny_repeated_reads` is a compatibility setting
-that now controls an unchanged-window warning, not a denial. Failed reads do not
-enter the tracker. External file changes produce a new revision.
 
 ### Create
 
@@ -1032,8 +991,6 @@ CRC-32 detects ordinary stale content; it is not a cryptographic integrity check
 Shell commands, formatters, and external editors do not acquire the tool lock.
 An external write can still race the final check and replacement. There are no
 multi-file transaction or power-loss durability guarantees.
-
-Use `--edit-system hashedit` to select this system explicitly.
 
 ## Persistent mode
 

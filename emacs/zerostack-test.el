@@ -672,6 +672,23 @@
            (zerostack-test--wait-until
             (lambda () zerostack-board--snapshot))
            (should (eq (car zerostack-board--snapshot) 'zerostack-board)))
+        (delete-file script)))))
+
+(ert-deftest zerostack-test-board-refresh-ignores-stderr-warnings ()
+  (zerostack-test--with-board-buffer
+   (let* ((script (make-temp-file "zerostack-noisy-board-"))
+          (zerostack-command script))
+     (unwind-protect
+         (progn
+           (with-temp-file script
+             (insert "#!/bin/sh\nprintf \"warning: stale config key\" >&2\nprintf '(zerostack-board :projects nil :loose-workspaces nil)'\n"))
+           (set-file-modes script #o700)
+           (zerostack-board-refresh)
+           (zerostack-test--wait-until
+            (lambda () zerostack-board--snapshot))
+           (should (eq (car zerostack-board--snapshot) 'zerostack-board))
+           ;; The synchronous fetch reads only stdout as well.
+           (should (eq (car (zerostack-board--fetch)) 'zerostack-board)))
        (delete-file script)))))
 
 (ert-deftest zerostack-test-board-refresh-ignores-repeats-and-cleans-up ()

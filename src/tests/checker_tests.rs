@@ -214,10 +214,10 @@ fn deny_rule_is_denied_in_yolo() {
     );
 }
 
-// --- Doom loop detection ---
+// --- Repeated calls ---
 
 #[test]
-fn repeated_allowed_calls_stay_allowed_without_coaching() {
+fn repeated_allowed_calls_stay_allowed() {
     for mode in [
         SecurityMode::Standard,
         SecurityMode::Guarded,
@@ -228,39 +228,6 @@ fn repeated_allowed_calls_stay_allowed_without_coaching() {
             assert_eq!(checker.check("bash", "echo test"), CheckResult::Allowed);
         }
     }
-}
-
-#[test]
-fn doom_loop_does_not_trigger_before_three() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    checker.check("bash", "ls");
-    let result = checker.check("bash", "ls");
-    assert!(matches!(result, CheckResult::Allowed));
-}
-
-#[test]
-fn doom_loop_resets_for_different_inputs() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    checker.check("bash", "ls");
-    checker.check("bash", "ls");
-    checker.check("bash", "pwd");
-    let result = checker.check("bash", "pwd");
-    assert!(matches!(result, CheckResult::Allowed));
-}
-
-#[test]
-fn doom_loop_requires_consecutive_calls() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    checker.check("bash", "ls");
-    checker.check("bash", "ls");
-    checker.check("bash", "pwd");
-    checker.check("bash", "ls");
-    let result = checker.check("bash", "ls");
-    assert!(
-        matches!(result, CheckResult::Allowed),
-        "non-consecutive identical calls should not trigger doom loop, got {:?}",
-        result,
-    );
 }
 
 // --- Session allowlist ---
@@ -1138,7 +1105,7 @@ fn guarded_allows_internal_path_read() {
     ));
 }
 
-// --- Doom loop across different modes ---
+// --- Repeated calls across modes ---
 
 #[test]
 fn repeated_allowed_calls_stay_allowed_in_guarded() {
@@ -1149,21 +1116,18 @@ fn repeated_allowed_calls_stay_allowed_in_guarded() {
 }
 
 #[test]
-fn doom_loop_still_asks_for_read_tool_in_restrictive() {
+fn restrictive_asks_for_read_tool() {
     let mut checker = make_checker(SecurityMode::Restrictive);
-    // In Restrictive, first 2 calls ask (or ask through mode default)
-    checker.check("read", "some_file");
-    checker.check("read", "some_file");
     let result = checker.check("read", "some_file");
     assert!(
         matches!(result, CheckResult::Ask),
-        "expected Ask from doom loop in Restrictive, got {:?}",
+        "expected Ask for a read in Restrictive, got {:?}",
         result,
     );
 }
 
 #[test]
-fn repeated_allowed_path_calls_stay_allowed_without_coaching() {
+fn repeated_allowed_path_calls_stay_allowed() {
     let mut checker = make_checker(SecurityMode::Standard);
     for _ in 0..10 {
         assert_eq!(
@@ -1275,135 +1239,6 @@ fn guarded_mcp_tool_asks_when_no_rule() {
     assert!(matches!(
         checker.check("mcp_tool", "mcp_tool:fs:write_file"),
         CheckResult::Ask,
-    ));
-}
-
-// --- Read-equivalent MCP tools allowed in ReadOnly / PlanWrite ---
-
-#[test]
-fn readonly_allows_exa_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::ReadOnly);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Exa Web Search:websearch"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Exa Web Search:webfetch"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn planwrite_allows_exa_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::PlanWrite);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Exa Web Search:websearch"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Exa Web Search:webfetch"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn readonly_allows_context7_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::ReadOnly);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Context7:get_context"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Context7:search_docs"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn planwrite_allows_context7_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::PlanWrite);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Context7:get_context"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Context7:search_docs"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn readonly_allows_grepapp_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::ReadOnly);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Grep.app:search_code"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Grep.app:search_repos"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn planwrite_allows_grepapp_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::PlanWrite);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Grep.app:search_code"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Grep.app:search_repos"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn readonly_case_insensitive_mcp_prefix_match() {
-    let mut checker = make_checker(SecurityMode::ReadOnly);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:exa web search:websearch"),
-        CheckResult::Allowed,
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:CONTEXT7:some_tool"),
-        CheckResult::Allowed,
-    ));
-}
-
-#[test]
-fn readonly_denies_non_read_equivalent_mcp_tools() {
-    let mut checker = make_checker(SecurityMode::ReadOnly);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:filesystem:write_file"),
-        CheckResult::Denied(_),
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:other_server:some_tool"),
-        CheckResult::Denied(_),
-    ));
-}
-
-#[test]
-fn readonly_denies_unrelated_prefix() {
-    let mut checker = make_checker(SecurityMode::ReadOnly);
-    // Similar-looking prefixes that don"t match read-equivalent servers
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:exa:websearch"),
-        CheckResult::Denied(_),
-    ));
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:context7extra:some_tool"),
-        CheckResult::Denied(_),
-    ));
-}
-
-#[test]
-fn standard_mode_still_allows_exa_mcp_via_default() {
-    let mut checker = make_checker(SecurityMode::Standard);
-    assert!(matches!(
-        checker.check("mcp_tool", "mcp_tool:Exa Web Search:websearch"),
-        CheckResult::Allowed,
     ));
 }
 

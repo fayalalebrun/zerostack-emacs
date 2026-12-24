@@ -14,7 +14,7 @@ Single crate, no workspace. The Emacs client lives in `emacs/`; Rust lives in `s
 | `src/event.rs` | `AgentEvent` (streaming LLM output) enums |
 | `src/agent/` | Agent lifecycle: `builder.rs` (rig Agent construction + tool injection), `runner.rs` (spawn, stream), `prompt.rs` (system prompts), `tools/` (core tool implementations, including feature-gated Veles search) |
 | `src/session/` | Session state: `mod.rs` (messages, compactions, costs), `storage.rs` (JSON file I/O), `chat_history.rs` |
-| `src/permission/` | Security: `checker.rs` (glob+regex rules, doom-loop detection), `ask.rs` (user prompt UI), `pattern.rs` |
+| `src/permission/` | Security: `checker.rs` (glob+regex rules), `ask.rs` (user prompt UI), `pattern.rs` |
 | `emacs/zerostack.el` | The single interactive client: chat, history, dashboard, commands, and optional graphical widgets |
 | `src/extras/emacs.rs` | Native session daemon, streaming, questions, compaction, and transcript rendering |
 | `src/extras/session_cli.rs` | Terminal bootstrap, daemon lifecycle and headless session launch |
@@ -37,7 +37,7 @@ Single crate, no workspace. The Emacs client lives in `emacs/`; Rust lives in `s
 - **`AgentRunner`** (`src/agent/runner.rs:12`) — holds `mpsc::Receiver<AgentEvent>`, spawned via `spawn_agent()`.
 - **`AgentEvent`** (`src/event.rs:4`) — `Token`, `Reasoning`, `ToolCall`, `ToolResult`, `SubagentToolCall`, `Error`, `Done`.
 - **`Session`** (`src/session/mod.rs:39`) — serializable state: messages, compactions, costs, permission allowlist, model/provider info.
-- **`PermissionChecker`** (`src/permission/checker.rs:29`) — dual-layer (glob + regex) rules, doom-loop detection, `SecurityMode` dispatch.
+- **`PermissionChecker`** (`src/permission/checker.rs:29`) — dual-layer (glob + regex) rules and `SecurityMode` dispatch.
 - **`ContextFiles`** (`src/context/mod.rs:56`) — loaded repository instructions, skills, and architecture docs.
 
 ## Control flow
@@ -87,7 +87,7 @@ ID can commit a result. Busy or interrupted work remains due.
 
 1. **One interactive client** — terminal and graphical Emacs share keyboard commands, session state and the wire protocol. Only graphical clients with WebKit advertise HTML support.
 2. **Provider routing over erased Rig models** — enums preserve provider-specific routing and configuration; Rig 0.44 erases completion models and agent types. Contextual `Tool` and `DynamicTool` implementations retain zerostack permission checks. Streaming uses `Item<StreamEvent>` and `AgentHook` captures provider-native assistant turns for persisted reasoning replay. (`src/provider.rs`, `src/agent/runner.rs`, `src/session/mod.rs`)
-3. **Permission: dual-layer (glob + regex) rules** — glob for fast path, regex for complex patterns. Doom-loop detection tracks repeated identical tool calls. (`src/permission/checker.rs:29`)
+3. **Permission: dual-layer (glob + regex) rules** — glob for fast path, regex for complex patterns. (`src/permission/checker.rs:29`)
 4. **Session compaction** — when token count approaches context window, old messages are summarized and dropped, preserving a summary prefix. (`src/session/mod.rs:24`)
 5. **Feature-gated extras** — The default build enables all features in `Cargo.toml`. Use `--no-default-features` and `--features` to select a subset.
 6. **Tokio runtime** — The default `multithread` feature uses two worker threads. Without it, Tokio runs on the current thread.

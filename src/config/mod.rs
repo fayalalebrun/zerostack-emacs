@@ -71,20 +71,6 @@ pub struct Config {
     pub max_find_results: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_list_dir_entries: Option<u64>,
-    // --- Subagent tool limits (applied when subagents spawn) ---
-    #[cfg(feature = "subagents")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_max_read_lines: Option<u64>,
-    #[cfg(feature = "subagents")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_max_grep_results: Option<u64>,
-    #[cfg(feature = "subagents")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_max_find_results: Option<u64>,
-    #[cfg(feature = "subagents")]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subagent_max_list_dir_entries: Option<u64>,
-    // --- End subagent limits ---
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_enabled: Option<bool>,
     /// Mid-turn compaction threshold as a fraction of the context window.
@@ -104,29 +90,11 @@ pub struct Config {
     #[serde(skip_serializing_if = "Option::is_none", rename = "permission-deny")]
     pub permission_deny: Option<HashMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub restrictive: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accept_all: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub yolo: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "sandbox-backend")]
     pub sandbox_backend: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_all_mcp_calls: Option<bool>,
-    #[cfg(feature = "mcp")]
-    #[serde(skip_serializing_if = "Option::is_none", rename = "enable-exa-mcp")]
-    pub enable_exa_mcp: Option<bool>,
-    #[cfg(feature = "mcp")]
-    #[serde(
-        skip_serializing_if = "Option::is_none",
-        rename = "enable-context7-mcp"
-    )]
-    pub enable_context7_mcp: Option<bool>,
-    #[cfg(feature = "mcp")]
-    #[serde(skip_serializing_if = "Option::is_none", rename = "enable-grepapp-mcp")]
-    pub enable_grepapp_mcp: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_permission_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "permission-modes")]
@@ -146,13 +114,10 @@ pub struct Config {
     #[cfg(feature = "mcp")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, McpServerConfig>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub edit_system: Option<types::EditSystem>,
     #[cfg(feature = "subagents")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_max_turns: Option<usize>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deny_repeated_reads: Option<bool>,
+
     /// Show the session cost in the status bar even when it is $0.0000 (e.g. when
     /// the model has no per-token pricing configured). Default: false.
     #[cfg(feature = "subagents")]
@@ -398,42 +363,6 @@ impl Config {
     pub fn resolve_max_list_dir_entries(&self) -> Option<u64> {
         self.max_list_dir_entries.or(Some(150))
     }
-
-    #[cfg(feature = "subagents")]
-    pub fn resolve_subagent_max_read_lines(&self) -> u64 {
-        self.subagent_max_read_lines.unwrap_or(2000)
-    }
-
-    #[cfg(feature = "subagents")]
-    pub fn resolve_subagent_max_grep_results(&self) -> u64 {
-        self.subagent_max_grep_results.unwrap_or(200)
-    }
-
-    #[cfg(feature = "subagents")]
-    pub fn resolve_subagent_max_find_results(&self) -> u64 {
-        self.subagent_max_find_results.unwrap_or(200)
-    }
-
-    #[cfg(feature = "subagents")]
-    pub fn resolve_subagent_max_list_dir_entries(&self) -> Option<u64> {
-        self.subagent_max_list_dir_entries
-    }
-
-    #[cfg(feature = "mcp")]
-    pub fn resolve_enable_exa_mcp(&self) -> bool {
-        self.enable_exa_mcp.unwrap_or(true)
-    }
-
-    #[cfg(feature = "mcp")]
-    pub fn resolve_enable_context7_mcp(&self) -> bool {
-        self.enable_context7_mcp.unwrap_or(false)
-    }
-
-    #[cfg(feature = "mcp")]
-    pub fn resolve_enable_grepapp_mcp(&self) -> bool {
-        self.enable_grepapp_mcp.unwrap_or(false)
-    }
-
     pub fn build_permission_config(&self) -> PermissionConfigs {
         let glob: PermissionConfig = self
             .permission

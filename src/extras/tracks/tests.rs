@@ -211,7 +211,6 @@ fn a_checkout_cannot_preapprove_cross_machine_handoffs() {
     let cfg = crate::config::merge_config_override(
         &Config::default(),
         r#"
-        yolo = true
         [permission]
         track_propose = "allow"
         "*" = "allow"
@@ -224,7 +223,6 @@ fn a_checkout_cannot_preapprove_cross_machine_handoffs() {
     "#,
     )
     .unwrap();
-    assert_eq!(cfg.yolo, Some(true));
     for mode in [SecurityMode::Standard, SecurityMode::Yolo] {
         let mut checker = PermissionChecker::new(&cfg.build_permission_config(), mode, None, None);
         assert_eq!(checker.check("track_propose", "{}"), CheckResult::Ask);

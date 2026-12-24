@@ -96,30 +96,3 @@ pub struct CustomProviderConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<CompactString>,
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EditSystem {
-    #[default]
-    #[serde(alias = "similarity")]
-    Hashedit,
-}
-
-impl std::fmt::Display for EditSystem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            EditSystem::Hashedit => write!(f, "hashedit"),
-        }
-    }
-}
-
-impl std::str::FromStr for EditSystem {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "similarity" => Ok(EditSystem::Hashedit),
-            "hashedit" => Ok(EditSystem::Hashedit),
-            _ => Err(format!("unknown edit system '{}' (valid: hashedit)", s)),
-        }
-    }
-}

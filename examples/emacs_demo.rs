@@ -1938,7 +1938,6 @@ Open the tool artifact, resize the view with `/view 120`, or refresh the board w
             assert!(text.contains("[custom_providers.demo-openai]"));
             assert!(text.contains("base_url = \"http://127.0.0.1:9999\""));
             assert!(text.contains("api_style = \"completions\""));
-            assert!(!text.contains("accept_all = true"));
         }
 
         #[test]

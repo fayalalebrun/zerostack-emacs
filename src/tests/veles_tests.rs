@@ -279,7 +279,7 @@ fn real_current_repository_search_smoke() {
     let output = search_repo(
         Path::new(env!("CARGO_MANIFEST_DIR")),
         &cache.0,
-        "permission checker repeated tool call doom loop",
+        "permission checker blocked by permission rules",
         10,
         SearchMode::Hybrid,
         None,

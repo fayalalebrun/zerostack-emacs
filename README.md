@@ -20,7 +20,6 @@ Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/lates
 - **Terminal and graphical Emacs**: one client for both displays. The terminal launcher includes the matching Lisp code.
 - **Native Emacs client/protocol**: ERC-style Emacs client, project/worktree/session board, per-session Unix sockets, rendered markdown S-expression events, ephemeral artifacts, and Rust-rendered inline LaTeX SVGs
 - **MCP support**: connect MCP servers for extended tooling (exposed as an optional compile-time feature)
-- **Integrated Exa search**: allows for WebFetch and WebSearch tools
 - **Integrated Ralph Wiggum loops**: looping capabilities for long-horizon tasks
 - **Git worktrees**: create isolated workspaces from the board or `--worktree NAME`.
 - **Subagents**: Parallel and fast, used for exploring the codebase
@@ -367,10 +366,6 @@ always asking before writing to other files.
 
 A **session allowlist** persists approved decisions for the duration of the
 session, so you don't have to repeatedly confirm the same operation.
-
-**Doom-loop detection**: identical tool calls repeated 3+ times trigger a
-warning prompt (or denial depending on your config), preventing runaway agents
-from spamming destructive operations.
 
 ## Session commands
 

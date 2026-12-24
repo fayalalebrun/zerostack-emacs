@@ -79,10 +79,10 @@ pub(crate) async fn build_explore_agent(
     #[cfg(feature = "archmd")] architecture: Option<String>,
 ) -> AnyAgent {
     let max_text_file_size = cfg.max_text_file_size.unwrap_or(10 * 1024 * 1024);
-    let max_read_lines = cfg.resolve_subagent_max_read_lines();
-    let max_grep_results = cfg.resolve_subagent_max_grep_results();
-    let max_find_results = cfg.resolve_subagent_max_find_results();
-    let max_list_dir_entries = cfg.resolve_subagent_max_list_dir_entries();
+    let max_read_lines = cfg.resolve_max_read_lines();
+    let max_grep_results = cfg.resolve_max_grep_results();
+    let max_find_results = cfg.resolve_max_find_results();
+    let max_list_dir_entries = cfg.resolve_max_list_dir_entries();
     let agents_ref = agents.as_deref();
     #[cfg(feature = "archmd")]
     let arch_ref = architecture.as_deref();

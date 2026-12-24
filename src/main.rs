@@ -30,7 +30,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use clap::{CommandFactory, FromArgMatches};
 use session::MessageRole;
 
-use crate::agent::tools;
 use crate::extras::status_signals::StatusSignals;
 use crate::permission::SecurityMode;
 use crate::permission::ask::AskSender;
@@ -47,16 +46,9 @@ fn resolve_mode(cli: &cli::Cli, cfg: &config::Config) -> SecurityMode {
         SecurityMode::Guarded
     } else if cli.restrictive {
         SecurityMode::Restrictive
-    } else if cfg.yolo.unwrap_or(false) {
-        SecurityMode::Yolo
-    } else if cfg.accept_all.unwrap_or(false) {
-        SecurityMode::Standard
-    } else if cfg.restrictive.unwrap_or(false) {
-        SecurityMode::Restrictive
     } else if let Some(m) = &cfg.default_permission_mode {
         match m.as_str() {
             "yolo" => SecurityMode::Yolo,
-            "accept" => SecurityMode::Standard,
             "standard" => SecurityMode::Standard,
             "guarded" => SecurityMode::Guarded,
             "readonly" => SecurityMode::ReadOnly,
@@ -654,9 +646,6 @@ async fn run_session(
         &cli.resolve_sandbox_backend(&cfg),
     )
     .with_shell(&cli.resolve_shell(&cfg));
-    let edit_system = cli.resolve_edit_system(&cfg);
-    tools::set_edit_system(edit_system);
-    tools::set_deny_repeated_reads(cfg.deny_repeated_reads.unwrap_or(true));
     #[cfg(feature = "status-signals")]
     let status_signals = cli.status_socket.clone().map(StatusSignals::new);
     #[cfg(not(feature = "status-signals"))]
@@ -1197,7 +1186,6 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
     let no_context_files = cli.resolve_no_context_files(cfg);
     let sandbox = cli.resolve_sandbox(cfg);
     let shell = cli.resolve_shell(cfg);
-    let edit_system = cli.resolve_edit_system(cfg);
     let compact = cfg.resolve_compact_enabled();
 
     let mode = if cli.dangerously_skip_permissions {
@@ -1232,7 +1220,7 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
         }
     };
 
-    let mut limit_entries: Vec<(&str, String)> = vec![
+    let limit_entries: Vec<(&str, String)> = vec![
         ("max-agent-turns", max_agent_turns.to_string()),
         ("context-window", context_window.to_string()),
         (
@@ -1257,25 +1245,6 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
             fmt_opt(cfg.resolve_max_list_dir_entries()),
         ),
     ];
-    #[cfg(feature = "subagents")]
-    {
-        limit_entries.push((
-            "subagent-max-read-lines",
-            cfg.resolve_subagent_max_read_lines().to_string(),
-        ));
-        limit_entries.push((
-            "subagent-max-grep-results",
-            cfg.resolve_subagent_max_grep_results().to_string(),
-        ));
-        limit_entries.push((
-            "subagent-max-find-results",
-            cfg.resolve_subagent_max_find_results().to_string(),
-        ));
-        limit_entries.push((
-            "subagent-max-list-dir-entries",
-            fmt_opt(cfg.resolve_subagent_max_list_dir_entries()),
-        ));
-    }
     print_section("Limits", &limit_entries);
 
     print_section(
@@ -1283,7 +1252,6 @@ fn print_config(cli: &cli::Cli, cfg: &config::Config) {
         &[
             ("permission-mode", mode),
             ("shell", shell.to_string()),
-            ("edit-system", edit_system.to_string()),
             ("sandbox", sandbox.to_string()),
             ("no-tools", no_tools.to_string()),
             ("no-context-files", no_context_files.to_string()),

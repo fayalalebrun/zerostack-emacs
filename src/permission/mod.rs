@@ -40,7 +40,6 @@ pub struct PermissionConfig {
     pub track_propose: Option<ToolPerm>,
     pub track_update: Option<ToolPerm>,
     pub external_directory: Option<HashMap<String, Action>>,
-    pub doom_loop: Option<Action>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub allow_entries: Option<HashMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none")]

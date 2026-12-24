@@ -20,11 +20,8 @@ pub struct PermissionChecker {
     rules: HashMap<String, Vec<(Pattern, Action)>>,
     default_action: Action,
     ext_dir_rules: Vec<(Pattern, Action)>,
-    doom_loop_action: Action,
     working_dir: String,
     session_allowlist: Vec<(String, Pattern)>,
-    last_call: Option<(String, String)>,
-    consecutive_repeat_count: usize,
     mode: SecurityMode,
     permission_modes: Vec<SecurityMode>,
     allow_all_mcp_calls: bool,
@@ -95,11 +92,6 @@ impl PermissionChecker {
             .default
             .or(configs.regex.default)
             .unwrap_or(Action::Allow);
-        let doom_loop_action = configs
-            .glob
-            .doom_loop
-            .or(configs.regex.doom_loop)
-            .unwrap_or(Action::Ask);
 
         let mut rules = Self::compile_config(&configs.glob, false);
         let regex_rules = Self::compile_config(&configs.regex, true);
@@ -183,11 +175,8 @@ impl PermissionChecker {
             rules,
             default_action,
             ext_dir_rules,
-            doom_loop_action,
             working_dir,
             session_allowlist: Vec::new(),
-            last_call: None,
-            consecutive_repeat_count: 0,
             mode,
             permission_modes: resolved_modes,
             allow_all_mcp_calls: false,
@@ -299,31 +288,6 @@ impl PermissionChecker {
         }
     }
 
-    fn doom_loop_check(&mut self, tool: &str, doom_key: &str, action: Action) -> CheckResult {
-        if action != Action::Deny {
-            self.track_doom_loop(tool, doom_key);
-            if self.is_doom_loop() {
-                if action == Action::Allow {
-                    return CheckResult::Allowed;
-                }
-                match self.doom_loop_action {
-                    Action::Deny => {
-                        return CheckResult::Denied(
-                            "Doom loop: repeated identical tool call".to_string(),
-                        );
-                    }
-                    Action::Ask => return CheckResult::Ask,
-                    Action::Allow => {}
-                }
-            }
-        }
-        match action {
-            Action::Allow => CheckResult::Allowed,
-            Action::Ask => CheckResult::Ask,
-            Action::Deny => CheckResult::Denied("Blocked by permission rules".to_string()),
-        }
-    }
-
     pub fn check(&mut self, tool: &str, input: &str) -> CheckResult {
         if tool == "todo_write" || tool == "goal_update" {
             return CheckResult::Allowed;
@@ -335,13 +299,6 @@ impl PermissionChecker {
         if session_allowed && !matches!(tool, "track_create" | "track_propose" | "track_update") {
             return CheckResult::Allowed;
         }
-        if tool == "mcp_tool"
-            && matches!(self.mode, SecurityMode::ReadOnly | SecurityMode::PlanWrite)
-            && is_read_equivalent_mcp(input)
-        {
-            return CheckResult::Allowed;
-        }
-
         let mut matched: SmallVec<[Action; 4]> = SmallVec::new();
         if self.apply_rules()
             && let Some(rules) = self.rules.get(tool)
@@ -359,7 +316,11 @@ impl PermissionChecker {
         if session_allowed && action == Action::Ask {
             return CheckResult::Allowed;
         }
-        self.doom_loop_check(tool, input, action)
+        match action {
+            Action::Allow => CheckResult::Allowed,
+            Action::Ask => CheckResult::Ask,
+            Action::Deny => CheckResult::Denied("Blocked by permission rules".to_string()),
+        }
     }
 
     pub fn check_path(&mut self, tool: &str, path: &str) -> CheckResult {
@@ -386,7 +347,11 @@ impl PermissionChecker {
         }
 
         let action = self.resolve_path_action(tool, &matched, &abs_path);
-        self.doom_loop_check(tool, &expanded, action)
+        match action {
+            Action::Allow => CheckResult::Allowed,
+            Action::Ask => CheckResult::Ask,
+            Action::Deny => CheckResult::Denied("Blocked by permission rules".to_string()),
+        }
     }
 
     fn is_session_allowed(&self, tool: &str, input: &str) -> bool {
@@ -425,11 +390,9 @@ impl PermissionChecker {
         }
     }
 
-    /// Start an independent session without carrying approvals or repeat counts.
+    /// Start an independent session without carrying approvals.
     pub fn reset_session(&mut self, session_id: &str) {
         self.session_allowlist.clear();
-        self.last_call = None;
-        self.consecutive_repeat_count = 0;
         self.allow_session_tool_outputs(session_id);
     }
 
@@ -479,23 +442,6 @@ impl PermissionChecker {
         }
         None
     }
-
-    fn track_doom_loop(&mut self, tool: &str, input: &str) {
-        let current = (tool.to_string(), input.to_string());
-        match &self.last_call {
-            Some(prev) if *prev == current => {
-                self.consecutive_repeat_count += 1;
-            }
-            _ => {
-                self.last_call = Some(current);
-                self.consecutive_repeat_count = 1;
-            }
-        }
-    }
-
-    fn is_doom_loop(&self) -> bool {
-        self.consecutive_repeat_count >= 3
-    }
 }
 
 fn resolve_absolute(path: &str, working_dir: &str) -> String {
@@ -531,19 +477,12 @@ fn is_plan_file(path: &str) -> bool {
         .is_some_and(|name| name.starts_with("PLAN") && name.ends_with(".md"))
 }
 
-fn is_read_equivalent_mcp(input: &str) -> bool {
-    let lower = input.to_lowercase();
-    lower.starts_with("mcp_tool:exa web search:")
-        || lower.starts_with("mcp_tool:context7:")
-        || lower.starts_with("mcp_tool:grep.app:")
-}
-
 #[cfg(test)]
 mod fork_tests {
     use super::*;
 
     #[test]
-    fn reset_session_clears_old_approvals_and_repeat_state_but_keeps_security_mode() {
+    fn reset_session_clears_old_approvals_and_keeps_security_mode() {
         let mut checker = PermissionChecker::new(
             &PermissionConfigs::default(),
             SecurityMode::Guarded,
@@ -552,12 +491,8 @@ mod fork_tests {
         );
         checker.add_session_allowlist("bash".to_string(), "*");
         checker.allow_session_tool_outputs("original");
-        checker.last_call = Some(("bash".to_string(), "same command".to_string()));
-        checker.consecutive_repeat_count = 6;
         checker.reset_session("fork");
         assert!(!checker.is_session_allowed("bash", "any command"));
-        assert!(checker.last_call.is_none());
-        assert_eq!(checker.consecutive_repeat_count, 0);
         assert_eq!(checker.mode, SecurityMode::Guarded);
         let path = crate::session::storage::tool_output_dir("fork").join("output.txt");
         assert!(checker.is_session_allowed("read", &path.to_string_lossy()));

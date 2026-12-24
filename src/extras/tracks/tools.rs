@@ -140,7 +140,6 @@ pub async fn check_tools(
 #[test]
 fn background_grants_are_exact_and_do_not_inherit_interactive_bypasses() {
     let mut cfg = crate::config::Config {
-        yolo: Some(true),
         allow_all_mcp_calls: Some(true),
         ..Default::default()
     };

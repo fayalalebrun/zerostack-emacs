@@ -6,9 +6,7 @@ use compact_str::CompactString;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::config::{Config, EditSystem, QuickModelConfig};
-#[cfg(feature = "mcp")]
-use crate::extras::mcp::config::McpServerConfig;
+use crate::config::{Config, QuickModelConfig};
 use crate::session::storage;
 
 /// The system file supplies defaults, never a save destination. In particular
@@ -137,14 +135,7 @@ fn builtin_config() -> Config {
         model: Some(CompactString::new("deepseek/deepseek-v4-pro")),
         compact_enabled: Some(true),
         max_text_file_size: Some(1_048_576),
-        edit_system: Some(EditSystem::Hashedit),
         default_permission_mode: Some("standard".to_string()),
-        #[cfg(feature = "subagents")]
-        subagent_max_read_lines: Some(2000),
-        #[cfg(feature = "subagents")]
-        subagent_max_grep_results: Some(200),
-        #[cfg(feature = "subagents")]
-        subagent_max_find_results: Some(200),
         ..Default::default()
     }
 }
@@ -204,12 +195,51 @@ pub fn unknown_keys(file: &serde_json::Value, cfg: &Config) -> Vec<String> {
         .collect()
 }
 
+/// Unknown keys already reported in this process. One command can load the same
+/// config several times, and the board snapshot reads only stdout, so a stale
+/// key should not fill the diagnostics with copies of itself.
+static REPORTED_UNKNOWN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Report SOURCE's unknown key KEY, unless this process already did.
+pub(crate) fn report_unknown_key(source: &str, key: &str) -> bool {
+    let mut reported = REPORTED_UNKNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    reported.insert((source.to_string(), key.to_string()))
+}
+
+/// What replaces a key a newer zerostack no longer reads.
+fn removed_key_hint(key: &str) -> Option<&'static str> {
+    match key {
+        "yolo" => Some("set default_permission_mode = \"yolo\""),
+        "accept_all" => Some("set default_permission_mode = \"standard\""),
+        "restrictive" => Some("set default_permission_mode = \"restrictive\""),
+        "edit_system" => Some("hashedit is the only edit system"),
+        "deny_repeated_reads" => Some("repeated reads are always permitted"),
+        "subagent_max_read_lines"
+        | "subagent_max_grep_results"
+        | "subagent_max_find_results"
+        | "subagent_max_list_dir_entries" => Some("subagents use the main tool limits"),
+        "enable-exa-mcp" | "enable-context7-mcp" | "enable-grepapp-mcp" => {
+            Some("add the server under mcp_servers")
+        }
+        _ => None,
+    }
+}
+
 fn warn_unknown_keys(source: &str, file: &serde_json::Value, cfg: &Config) {
     for key in unknown_keys(file, cfg) {
-        eprintln!(
-            "warning: {}: unknown config key '{}' (typo, or requires a cargo feature not compiled in)",
-            source, key
-        );
+        if !report_unknown_key(source, &key) {
+            continue;
+        }
+        match removed_key_hint(&key) {
+            Some(hint) => {
+                eprintln!("warning: {source}: config key '{key}' was removed ({hint})")
+            }
+            None => eprintln!(
+                "warning: {source}: unknown config key '{key}' (typo, or requires a cargo feature not compiled in)"
+            ),
+        }
     }
 }
 
@@ -333,8 +363,6 @@ pub(super) fn from_paths(
         }
         layers.push((path.display().to_string(), doc));
     }
-    #[cfg(feature = "mcp")]
-    finish_mcp_defaults(&mut config, &merged, &mut layers);
     Ok(Loaded { config, layers })
 }
 
@@ -345,15 +373,6 @@ fn merge_layer(base: &mut Value, layer: &Value, _prior: &mut [(String, Value)]) 
         && provider != &base["provider"]
     {
         base.as_object_mut().unwrap().remove("model");
-    }
-    // A legacy boolean mode and default_permission_mode express the same
-    // choice. An inherited yolo=true must not defeat a higher readonly mode.
-    let modes = ["yolo", "accept_all", "restrictive"];
-    if layer.get("default_permission_mode").is_some() || modes.iter().any(|key| layer[*key] == true)
-    {
-        for key in modes {
-            base.as_object_mut().unwrap().remove(key);
-        }
     }
     #[cfg(feature = "mcp")]
     if let Some(servers) = layer.get("mcp_servers").and_then(Value::as_object) {
@@ -393,21 +412,6 @@ fn merge_layer(base: &mut Value, layer: &Value, _prior: &mut [(String, Value)]) 
 /// the raw merge so a higher layer can explicitly opt back in.
 fn decode(merged: &Value) -> Result<Config> {
     let mut active = merged.clone();
-    // Fill in only the transport when overriding a built-in by name. Don't
-    // merge environment credentials here: a later layer can replace its URL.
-    #[cfg(feature = "mcp")]
-    if active["mcp_servers"].is_object() || active["mcp_servers"].is_null() {
-        for builtin in BUILTIN_MCP {
-            let server = &mut active["mcp_servers"][builtin.name];
-            if server.is_null()
-                || (server.is_object()
-                    && server.get("command").is_none()
-                    && server.get("url").is_none())
-            {
-                server["url"] = json!(builtin.url);
-            }
-        }
-    }
     for &key in NAMED_ENTRIES {
         if let Some(entries) = active.get_mut(key).and_then(Value::as_object_mut) {
             for (name, entry) in entries.iter() {
@@ -439,73 +443,6 @@ pub(super) const NAMED_ENTRIES: &[&str] = &[
     #[cfg(feature = "mcp")]
     "mcp_servers",
 ];
-
-#[cfg(feature = "mcp")]
-struct BuiltinMcp {
-    name: &'static str,
-    url: &'static str,
-    enabled: fn(&Config) -> bool,
-    env: &'static str,
-    header: &'static str,
-    prefix: &'static str,
-}
-
-#[cfg(feature = "mcp")]
-const BUILTIN_MCP: &[BuiltinMcp] = &[
-    BuiltinMcp {
-        name: "Exa Web Search",
-        url: "https://mcp.exa.ai/mcp",
-        enabled: Config::resolve_enable_exa_mcp,
-        env: "EXA_API_KEY",
-        header: "x-api-key",
-        prefix: "",
-    },
-    BuiltinMcp {
-        name: "Context7",
-        url: "https://mcp.context7.com/mcp",
-        enabled: Config::resolve_enable_context7_mcp,
-        env: "CONTEXT7_API_KEY",
-        header: "authorization",
-        prefix: "Bearer ",
-    },
-    BuiltinMcp {
-        name: "Grep.app",
-        url: "https://mcp.grep.app",
-        enabled: Config::resolve_enable_grepapp_mcp,
-        env: "GREP_APP_API_KEY",
-        header: "authorization",
-        prefix: "Bearer ",
-    },
-];
-
-#[cfg(feature = "mcp")]
-fn finish_mcp_defaults(cfg: &mut Config, merged: &Value, layers: &mut Vec<(String, Value)>) {
-    let mut servers = cfg.mcp_servers.take().unwrap_or_default();
-    for builtin in BUILTIN_MCP {
-        let name = builtin.name;
-        if !(builtin.enabled)(cfg) {
-            servers.remove(name);
-            continue;
-        }
-        // An explicitly configured endpoint, even under a built-in name,
-        // never receives the built-in service's environment credentials.
-        if let Some(McpServerConfig::Url { headers, .. }) = servers.get_mut(name)
-            && merged["mcp_servers"][name].get("url").is_none()
-            && !headers
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case(builtin.header))
-            && let Ok(secret) = std::env::var(builtin.env)
-        {
-            headers.insert(builtin.header.into(), format!("{}{secret}", builtin.prefix));
-            // Record the source, not a second copy of the key.
-            layers.push((
-                builtin.env.into(),
-                json!({"mcp_servers": { (name): {"headers": { (builtin.header): null }}}}),
-            ));
-        }
-    }
-    cfg.mcp_servers = Some(servers);
-}
 
 #[cfg(test)]
 mod tests;

@@ -525,7 +525,6 @@ impl Tool for EditTool {
         }
         let diff = edit_ranges_diff(&path, &content, &ranges);
         crate::fs::atomic_write(&target, &output).await?;
-        crate::agent::tools::untrack_read_path(&path);
         let mut result = format!(
             "Applied {} edit(s) to {}\n[CRC: {}]{}",
             ranges.len(),

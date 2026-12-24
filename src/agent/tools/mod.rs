@@ -23,34 +23,6 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::config::types::EditSystem;
-
-static EDIT_SYSTEM: Mutex<EditSystem> = Mutex::new(EditSystem::Hashedit);
-
-pub(crate) fn set_edit_system(es: EditSystem) {
-    *EDIT_SYSTEM.lock().unwrap_or_else(|e| e.into_inner()) = es;
-}
-
-pub(crate) fn edit_system() -> EditSystem {
-    *EDIT_SYSTEM.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-static DENY_REPEATED_READS: Mutex<bool> = Mutex::new(true);
-
-pub(crate) fn set_deny_repeated_reads(v: bool) {
-    *DENY_REPEATED_READS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = v;
-}
-
-pub(crate) fn deny_repeated_reads() -> bool {
-    *DENY_REPEATED_READS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
-
-// Bound history so long sessions cannot grow this tracker without limit.
-static READ_TRACKER: Mutex<Vec<(String, String, usize, usize)>> = Mutex::new(Vec::new());
 static ACTIVE_SESSION_ID: Mutex<Option<String>> = Mutex::new(None);
 static READ_LOADED_CONTEXT: LazyLock<Mutex<HashSet<PathBuf>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
@@ -185,38 +157,6 @@ pub(crate) fn take_read_context_metadata(output: &str) -> Vec<String> {
         .remove(&output_key(output))
         .unwrap_or_default()
 }
-
-pub(crate) fn track_read(
-    path: &str,
-    revision: &str,
-    offset: usize,
-    limit: usize,
-) -> Option<String> {
-    let mut tracker = READ_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (path.to_string(), revision.to_string(), offset, limit);
-    let repeated = tracker.contains(&key);
-    tracker.retain(|(p, rev, _, _)| p != path || rev == revision);
-    if !repeated {
-        if tracker.len() >= 256 {
-            tracker.remove(0);
-        }
-        tracker.push(key);
-    }
-    if repeated && deny_repeated_reads() {
-        Some("[unchanged range read again; this refresh is permitted]".into())
-    } else {
-        None
-    }
-}
-
-pub(crate) fn untrack_read_path(path: &str) {
-    let canonical = std::fs::canonicalize(path)
-        .ok()
-        .map(|p| p.to_string_lossy().into_owned());
-    let mut tracker = READ_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.retain(|(p, _, _, _)| p != path && canonical.as_ref() != Some(p));
-}
-
 pub use bash::BashTool;
 pub use edit::EditTool;
 pub use find_files::FindFilesTool;

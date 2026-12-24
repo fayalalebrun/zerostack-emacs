@@ -237,7 +237,8 @@ fn mcp_nested_overrides_and_transport_switches() -> Result<()> {
         [mcp_servers.local]
         command = 'tool'
         args = ['a', 'b']
-        [mcp_servers."Exa Web Search"]
+        [mcp_servers.other]
+        url = 'https://other.invalid'
         tool_timeout_secs = 66
     "#,
     )?;
@@ -261,7 +262,7 @@ fn mcp_nested_overrides_and_transport_switches() -> Result<()> {
         json!({"scopes":["read"], "redirect_port":8888})
     );
     assert_eq!(servers["local"]["args"], json!([]));
-    assert_eq!(servers["Exa Web Search"]["tool_timeout_secs"], 66);
+    assert_eq!(servers["other"]["tool_timeout_secs"], 66);
     fs::write(
         &files.project,
         r#"
@@ -291,29 +292,18 @@ fn mcp_nested_overrides_and_transport_switches() -> Result<()> {
 
 #[cfg(feature = "mcp")]
 #[test]
-fn disabling_mcp_beats_auto_injection_and_can_be_reversed() -> Result<()> {
+fn a_disabled_inherited_server_can_be_enabled_again() -> Result<()> {
     let files = Files::new();
     fs::write(
         &files.system,
-        "[mcp_servers.docs]\nurl = 'https://docs.invalid'",
+        "[mcp_servers.docs]\nurl = 'https://docs.invalid'\n[mcp_servers.other]\ncommand = 'tool'",
     )?;
-    fs::write(
-        &files.user,
-        "mcp_servers.docs.enabled = false\nmcp_servers.'Exa Web Search'.enabled = false",
-    )?;
-    assert!(files.load()?.config.mcp_servers.unwrap().is_empty());
-    fs::write(
-        &files.project,
-        "mcp_servers.docs.enabled = true\nmcp_servers.'Exa Web Search'.enabled = true",
-    )?;
+    fs::write(&files.user, "mcp_servers.docs.enabled = false")?;
     let servers = files.load()?.config.mcp_servers.unwrap();
-    assert!(servers.contains_key("docs") && servers.contains_key("Exa Web Search"));
-    fs::write(
-        &files.project,
-        "enable-exa-mcp = false\nenable-context7-mcp = true",
-    )?;
+    assert!(servers.contains_key("other") && !servers.contains_key("docs"));
+    fs::write(&files.project, "mcp_servers.docs.enabled = true")?;
     let servers = files.load()?.config.mcp_servers.unwrap();
-    assert!(servers.contains_key("Context7") && !servers.contains_key("Exa Web Search"));
+    assert!(servers.contains_key("docs") && servers.contains_key("other"));
     Ok(())
 }
 
@@ -322,7 +312,7 @@ fn cli_and_permission_precedence_match_startup() -> Result<()> {
     let files = Files::new();
     fs::write(
         &files.system,
-        "yolo = true\nmodel = 'inherited'\n[quick_models.fast]\nprovider='openai'\nmodel='quick'",
+        "default_permission_mode = 'yolo'\nmodel = 'inherited'\n[quick_models.fast]\nprovider='openai'\nmodel='quick'",
     )?;
     let (show, sources) = inspection(
         &files.load()?,
@@ -335,7 +325,6 @@ fn cli_and_permission_precedence_match_startup() -> Result<()> {
         ],
     );
     assert_eq!(show["default_permission_mode"], "readonly");
-    assert!(show.get("yolo").is_none());
     assert_eq!(show["provider"], "openai");
     assert_eq!(show["model"], "quick");
     assert_eq!(sources["model"], json!(files.system));
@@ -519,4 +508,25 @@ async fn system_and_managed_links_are_not_overwritten() -> Result<()> {
         Some(json!({"model":"mine", "shell":"zsh"}))
     );
     Ok(())
+}
+
+#[test]
+fn removed_config_keys_name_their_replacement() {
+    assert!(
+        removed_key_hint("yolo")
+            .expect("yolo has a replacement")
+            .contains("default_permission_mode")
+    );
+    assert!(
+        removed_key_hint("edit_system")
+            .unwrap()
+            .contains("hashedit")
+    );
+    assert!(removed_key_hint("subagent_max_read_lines").is_some());
+    assert!(
+        removed_key_hint("enable-exa-mcp")
+            .unwrap()
+            .contains("mcp_servers")
+    );
+    assert!(removed_key_hint("max_token").is_none());
 }

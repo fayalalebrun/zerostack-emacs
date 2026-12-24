@@ -69,18 +69,6 @@ pub(super) fn describe(
         ("shell", json!(cli.resolve_shell(cfg))),
         ("sandbox", json!(cli.resolve_sandbox(cfg))),
         ("sandbox-backend", json!(cli.resolve_sandbox_backend(cfg))),
-        #[cfg(feature = "mcp")]
-        ("enable-exa-mcp", json!(cfg.resolve_enable_exa_mcp())),
-        #[cfg(feature = "mcp")]
-        (
-            "enable-context7-mcp",
-            json!(cfg.resolve_enable_context7_mcp()),
-        ),
-        #[cfg(feature = "mcp")]
-        (
-            "enable-grepapp-mcp",
-            json!(cfg.resolve_enable_grepapp_mcp()),
-        ),
     ] {
         result[key] = value;
     }
@@ -161,14 +149,6 @@ pub(super) fn describe(
         ("service_tier", json!(cli.service_tier)),
         ("sandbox-backend", json!(cli.sandbox_backend)),
         ("shell", json!(cli.shell)),
-        (
-            "edit_system",
-            json!(
-                cli.edit_system
-                    .as_deref()
-                    .and_then(|v| v.parse::<super::EditSystem>().ok())
-            ),
-        ),
         #[cfg(feature = "git-worktree")]
         ("wt-base-dir", json!(cli.wt_base_dir)),
     ] {
@@ -198,22 +178,6 @@ pub(super) fn describe(
             crate::resolve_mode(cli, cfg).to_string()
         };
         set("default_permission_mode", json!(mode));
-        for key in ["yolo", "accept_all", "restrictive"] {
-            result.as_object_mut().unwrap().remove(key);
-        }
-    } else if let Some((key, _)) = [
-        ("yolo", cfg.yolo),
-        ("accept_all", cfg.accept_all),
-        ("restrictive", cfg.restrictive),
-    ]
-    .into_iter()
-    .find(|(_, enabled)| *enabled == Some(true))
-    {
-        result["default_permission_mode"] = if sources {
-            result[key].clone()
-        } else {
-            json!(crate::resolve_mode(cli, cfg).to_string())
-        };
     }
     Ok(result)
 }

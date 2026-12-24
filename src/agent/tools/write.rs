@@ -89,7 +89,6 @@ impl Tool for WriteTool {
                     error.into()
                 }
             })?;
-        crate::agent::tools::untrack_read_path(&expanded);
         let mut result = format!(
             "Written {} bytes to {}\n[CRC: {}]",
             bytes,

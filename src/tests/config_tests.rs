@@ -376,3 +376,13 @@ fn unknown_keys_is_empty_for_a_clean_file() {
     let file_json = serde_json::to_value(&file).unwrap();
     assert!(crate::config::load::unknown_keys(&file_json, &cfg).is_empty());
 }
+
+#[test]
+fn an_unknown_key_is_reported_once_per_source() {
+    // One command can load the same layers several times; the board snapshot
+    // reads only stdout, so diagnostics must not repeat themselves.
+    let source = "/tmp/zerostack-once-config.toml";
+    assert!(crate::config::load::report_unknown_key(source, "yolo"));
+    assert!(!crate::config::load::report_unknown_key(source, "yolo"));
+    assert!(crate::config::load::report_unknown_key(source, "chain"));
+}

@@ -424,6 +424,24 @@ bind this to a recording function instead of running `notify-send'.")
   ;; the remote home. Resolve it here, never in the board renderer.
   (file-local-name (expand-file-name path)))
 
+(defun zerostack--diagnostic (output stderr)
+  "Return what a failed zerostack command said.
+OUTPUT is the buffer that received stdout and STDERR the buffer that
+received diagnostics. Warnings there (a stale config key, say) must not
+be read as part of the S-expression reply, so an error reports STDERR
+when it has text and falls back to OUTPUT."
+  (let ((text (and (buffer-live-p stderr)
+                   (with-current-buffer stderr (string-trim (buffer-string))))))
+    (if (and text (not (string-empty-p text)))
+        text
+      (string-trim (with-current-buffer output (buffer-string))))))
+
+(defun zerostack--file-text (path)
+  "Return the trimmed contents of PATH, or an empty string."
+  (with-temp-buffer
+    (insert-file-contents path)
+    (string-trim (buffer-string))))
+
 (defun zerostack--remote-command (host args &optional cwd)
   "Run ARGS on HOST in native directory CWD through the local executable."
   (append (list zerostack-command "emacs-remote" host)
@@ -858,21 +876,26 @@ The root is resolved with Projectile when available, then `project.el', then
    (zerostack-board--refresh-process nil)
    (t
     (let ((board (current-buffer))
-          (output (generate-new-buffer " *zerostack-board-output*")))
+          (output (generate-new-buffer " *zerostack-board-output*"))
+          (stderr (generate-new-buffer " *zerostack-board-stderr*")))
       (condition-case err
           (setq zerostack-board--refresh-process
                 (make-process
-                 :name "zerostack-board" :buffer output :noquery t
+                 :name "zerostack-board" :buffer output :stderr stderr :noquery t
                  :connection-type 'pipe :coding 'utf-8-unix
                  :command (list zerostack-command "--emacs-board")
                  :sentinel (lambda (process _event)
-                             (zerostack-board--refresh-finished process board))))
+                             (zerostack-board--refresh-finished process board stderr))))
         (error
          (kill-buffer output)
+         (kill-buffer stderr)
          (signal (car err) (cdr err))))))))
 
-(defun zerostack-board--refresh-finished (process board)
-  "Apply the completed PROCESS snapshot to BOARD and release its output."
+(defun zerostack-board--refresh-finished (process board &optional stderr)
+  "Apply the completed PROCESS snapshot to BOARD and release its buffers.
+STDERR holds the command's diagnostics, which never belong in the
+snapshot: zerostack warns on stderr about stale config keys, and the
+reply is read as an S-expression."
   (when (memq (process-status process) '(exit signal))
     (unwind-protect
         (when (buffer-live-p board)
@@ -885,14 +908,17 @@ The root is resolved with Projectile when available, then `project.el', then
                            (unless (zerop (process-exit-status process))
                              (error "zerostack --emacs-board exited with %s: %s"
                                     (process-exit-status process)
-                                    (string-trim (buffer-string))))
+                                    (zerostack--diagnostic
+                                     (process-buffer process) stderr)))
                            (goto-char (point-min))
                            (read (current-buffer)))))
                     (zerostack-board--apply-snapshot snapshot))
                 (error (message "zerostack board refresh failed: %s"
                                 (error-message-string err)))))))
       (when (buffer-live-p (process-buffer process))
-        (kill-buffer (process-buffer process))))))
+        (kill-buffer (process-buffer process)))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
 
 (defun zerostack-board--refresh-if-visible ()
   "Refresh the board buffer when it already exists."
@@ -908,14 +934,18 @@ The root is resolved with Projectile when available, then `project.el', then
   "Fetch and read one board snapshot S-expression."
   (if zerostack-board--fetch-function
       (funcall zerostack-board--fetch-function)
-    (with-temp-buffer
-      (let ((status (call-process zerostack-command nil t nil "--emacs-board")))
-        (unless (zerop status)
-          (error "zerostack --emacs-board exited with %s: %s"
-                 status
-                 (string-trim (buffer-string)))))
-      (goto-char (point-min))
-      (read (current-buffer)))))
+    (let ((stderr (make-temp-file "zerostack-board-stderr-")))
+      (unwind-protect
+          (with-temp-buffer
+            (let ((status (call-process zerostack-command nil (list t stderr)
+                                        nil "--emacs-board")))
+              (unless (zerop status)
+                (error "zerostack --emacs-board exited with %s: %s"
+                       status
+                       (zerostack--file-text stderr)))
+              (goto-char (point-min))
+              (read (current-buffer))))
+        (delete-file stderr)))))
 
 (define-derived-mode zerostack-session-search-mode special-mode "zerostack-session-search"
   "Major mode for semantic zerostack session search results."
@@ -958,22 +988,26 @@ The root is resolved with Projectile when available, then `project.el', then
     (pop-to-buffer buffer)))
 
 (defun zerostack-session-search--local (query buffer)
-  (let ((output (generate-new-buffer " *zerostack-session-search-output*")))
+  (let ((output (generate-new-buffer " *zerostack-session-search-output*"))
+        (stderr (generate-new-buffer " *zerostack-session-search-stderr*")))
     (condition-case err
         (setq-local zerostack-session-search--process
                     (make-process
-                     :name "zerostack-session-search" :buffer output :noquery t
+                     :name "zerostack-session-search" :buffer output :stderr stderr
+                     :noquery t
                      :connection-type 'pipe :coding 'utf-8-unix
                      :command (list zerostack-command "--emacs-board-search" query)
                      :sentinel
                      (lambda (process _event)
-                       (zerostack-session-search--finished process buffer))))
+                       (zerostack-session-search--finished process buffer stderr))))
       (error
        (kill-buffer output)
+       (kill-buffer stderr)
        (signal (car err) (cdr err))))))
 
-(defun zerostack-session-search--finished (process buffer)
-  "Render PROCESS output into semantic search result BUFFER."
+(defun zerostack-session-search--finished (process buffer &optional stderr)
+  "Render PROCESS output into semantic search result BUFFER.
+STDERR holds diagnostics, which are kept out of the parsed reply."
   (when (memq (process-status process) '(exit signal))
     (unwind-protect
         (when (buffer-live-p buffer)
@@ -986,7 +1020,8 @@ The root is resolved with Projectile when available, then `project.el', then
                            (unless (zerop (process-exit-status process))
                              (error "zerostack --emacs-board-search exited with %s: %s"
                                     (process-exit-status process)
-                                    (string-trim (buffer-string))))
+                                    (zerostack--diagnostic
+                                     (process-buffer process) stderr)))
                            (goto-char (point-min))
                            (read (current-buffer)))))
                     (zerostack-session-search--render snapshot))
@@ -996,7 +1031,9 @@ The root is resolved with Projectile when available, then `project.el', then
                    (insert (format "Semantic session search failed: %s\n"
                                    (error-message-string err)))))))))
       (when (buffer-live-p (process-buffer process))
-        (kill-buffer (process-buffer process))))))
+        (kill-buffer (process-buffer process)))
+      (when (buffer-live-p stderr)
+        (kill-buffer stderr)))))
 
 (defun zerostack-session-search--render (snapshot)
   "Render semantic session-search SNAPSHOT."
@@ -5880,12 +5917,17 @@ _F_ fork        _/_ all commands                          _b_ login
          host args (lambda (output err)
                      (if err (message "Cannot open compaction archive: %s" err)
                        (funcall show (car (read-from-string output))))))
-      (funcall show
-               (with-temp-buffer
-                 (unless (eq 0 (apply #'call-process zerostack-command nil t nil args))
-                   (user-error "Cannot open compaction archive: %s" (string-trim (buffer-string))))
-                 (goto-char (point-min))
-                 (read (current-buffer)))))))
+      (let ((stderr (make-temp-file "zerostack-archive-stderr-")))
+        (unwind-protect
+            (funcall show
+                     (with-temp-buffer
+                       (unless (eq 0 (apply #'call-process zerostack-command nil
+                                             (list t stderr) nil args))
+                         (user-error "Cannot open compaction archive: %s"
+                                     (zerostack--file-text stderr)))
+                       (goto-char (point-min))
+                       (read (current-buffer))))
+          (delete-file stderr))))))
 
 (defun zerostack--open-remote-link (url)
   "Open a file link on the session host.  Never follow a different authority."

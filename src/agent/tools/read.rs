@@ -312,7 +312,6 @@ impl Tool for ReadTool {
                 }
             }
         }
-        let canonical = tokio::fs::canonicalize(&path).await?;
         let file = file.into_std().await;
         let window = tokio::task::spawn_blocking(move || {
             super::read_text::read_window_file(file, offset, limit)
@@ -340,14 +339,6 @@ impl Tool for ReadTool {
             info.push_str(
                 "\n[long line preview is incomplete; do not treat it as the full source line]",
             );
-        }
-        if let Some(warning) = crate::agent::tools::track_read(
-            &canonical.to_string_lossy(),
-            &window.revision,
-            start,
-            end - start,
-        ) {
-            info.push_str(&format!("\n{warning}"));
         }
         let loaded = crate::context::nested_agents_for_read(
             std::path::Path::new(&path),
