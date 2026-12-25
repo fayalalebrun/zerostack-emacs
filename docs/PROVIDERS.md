@@ -158,6 +158,14 @@ an existing Go session to replace its old fallback with the catalog limit.
 adds limits from Models.dev. It also refreshes the other bundled provider
 catalogs. Test it with `bash scripts/test-models-catalog.sh`.
 
+
+Inline images and other media are re-sent as base64 on every request, and the
+gateway caps the request body separately from the model context window. When it
+rejects an oversized body with its generic 400 (`read body failed`), zerostack
+drops the oldest active attachment from context, leaves the model a note that
+the file can be read again, and retries. The newest attachment stays; if no
+older attachment remains, the rejection falls through to context compaction.
+
 ## Custom Providers
 
 Custom providers let you point zerostack at any OpenAI-compatible API (vLLM,

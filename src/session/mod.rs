@@ -2,6 +2,7 @@ pub(crate) mod audio;
 pub mod chat_history;
 pub mod fork;
 pub(crate) mod format;
+pub(crate) mod request_body;
 pub mod storage;
 pub mod timing;
 
@@ -77,6 +78,9 @@ pub struct SessionAttachment {
     pub duration_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub audio_evicted: bool,
+    /// Dropped from future requests after the provider rejected their size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub request_evicted: bool,
 }
 impl SessionAttachment {
     /// Build an attachment record with its model cost already resolved.
@@ -118,6 +122,7 @@ impl SessionAttachment {
             kind,
             token_estimate,
             audio_evicted: false,
+            request_evicted: false,
             duration_ms,
         }
     }
@@ -146,6 +151,7 @@ impl SessionAttachment {
             kind,
             token_estimate,
             audio_evicted: false,
+            request_evicted: false,
             duration_ms: None,
         }
     }

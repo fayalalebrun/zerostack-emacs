@@ -95,7 +95,10 @@ impl Session {
                 .iter()
                 .chain(msg.tool_result.iter().flat_map(|r| r.attachments.iter()))
             {
-                if clip.kind == AttachmentKind::Audio && !clip.audio_evicted {
+                if clip.kind == AttachmentKind::Audio
+                    && !clip.audio_evicted
+                    && !clip.request_evicted
+                {
                     usage.add(clip.duration_ms, clip.size_bytes);
                 }
             }
@@ -163,7 +166,10 @@ impl Session {
                     .iter_mut()
                     .flat_map(|r| r.attachments.iter_mut()),
             ) {
-                if clip.kind == AttachmentKind::Audio && !clip.audio_evicted {
+                if clip.kind == AttachmentKind::Audio
+                    && !clip.audio_evicted
+                    && !clip.request_evicted
+                {
                     clips.push((index, clip));
                 }
             }

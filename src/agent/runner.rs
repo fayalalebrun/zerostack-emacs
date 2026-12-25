@@ -280,6 +280,11 @@ pub fn is_context_limit_error(message: &str) -> bool {
         "prompt is too long",
         "input is too long",
         "too large for model",
+        "read body failed",
+        "payload too large",
+        "request entity too large",
+        "request body too large",
+        "body too large",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -295,6 +300,9 @@ fn is_non_retryable_provider_error(lower: &str) -> bool {
         "maximum context",
         "max context",
         "too large for model",
+        "read body failed",
+        "payload too large",
+        "request entity too large",
         "no tool output found",
         "invalid_request_error",
         "invalid api key",
@@ -364,7 +372,7 @@ pub fn convert_history(session: &Session) -> Vec<Message> {
 }
 
 /// Rebuild from recorded results rather than executing any tool again.
-pub(crate) fn audio_retry_input(session: &Session) -> (String, Vec<Message>) {
+pub(crate) fn retry_turn_input(session: &Session) -> (String, Vec<Message>) {
     let mut history = convert_history(session);
     if let Some(last) = session
         .messages
@@ -417,6 +425,13 @@ fn convert_history_inner(session: &Session) -> Vec<Message> {
             MessageRole::User => {
                 #[cfg(feature = "multimodal")]
                 for attachment in &msg.attachments {
+                    if attachment.request_evicted {
+                        messages.push(Message::user(format!(
+                            "[{}: dropped from context to fit the request size; attach it again if it is needed]",
+                            attachment.filename
+                        )));
+                        continue;
+                    }
                     if attachment.audio_evicted {
                         messages.push(Message::user(format!(
                             "[{}: audio dropped to fit the audio window; ask for the recording again if you need it]",
@@ -598,6 +613,19 @@ fn tool_result_messages(
     for attachment in &result.attachments {
         // A tool result can carry media the active model does not accept, for
         // example when the model was switched after the call.
+        if attachment.request_evicted {
+            let kind = match attachment.kind {
+                crate::session::AttachmentKind::Image => "image",
+                crate::session::AttachmentKind::Audio => "audio",
+                crate::session::AttachmentKind::Document => "document",
+                crate::session::AttachmentKind::Other => "attachment",
+            };
+            output.push_str(&format!(
+                "\n[{}: {kind} dropped from context to fit the request size; read the file again if you need it]",
+                attachment.filename
+            ));
+            continue;
+        }
         if attachment.audio_evicted {
             output.push_str(&format!(
                 "\n[{}: audio dropped to fit the audio window; read the file again if you need to hear it]",
@@ -2326,6 +2354,7 @@ mod tests {
             "Maximum context length is 100000 tokens",
             "Prompt is too long",
             "Input is too long",
+            "Upstream request failed: [400001] The request is invalid: read body failed.",
         ] {
             assert!(is_context_limit_error(message), "{message}");
         }
@@ -2353,6 +2382,7 @@ mod tests {
             None
         );
         assert_eq!(provider_retry_delay(0, "insufficient_quota"), None);
+        assert_eq!(provider_retry_delay(0, "read body failed"), None);
         assert_eq!(
             provider_retry_delay(0, "Invalid status code 400 Bad Request"),
             None

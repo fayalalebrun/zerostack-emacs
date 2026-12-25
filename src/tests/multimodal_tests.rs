@@ -271,6 +271,92 @@ fn convert_history_replays_image_tool_result() {
 }
 
 #[test]
+fn convert_history_skips_request_evicted_user_attachment() {
+    use rig::completion::Message;
+
+    let dir = std::env::temp_dir().join(format!("zerostack-media-test-{}", uuid::Uuid::new_v4()));
+    let previous = crate::session::storage::set_test_data_dir(Some(dir.clone()));
+    let media = MediaAttachment::Image {
+        path: Path::new("clipboard.png").to_path_buf(),
+        data: crate::extras::image_validate::test_png(),
+        mime: "image/png".into(),
+    };
+    let mut attachment = persist_attachment("session-evicted", &media).unwrap();
+    attachment.request_evicted = true;
+    let mut session = crate::session::Session::new("openai", "model", 100_000);
+    session.id = "session-evicted".into();
+    session.add_message(crate::session::MessageRole::User, "What is this?");
+    session.messages[0].attachments.push(attachment);
+
+    let history = crate::agent::runner::convert_history(&session);
+    assert_eq!(history.len(), 2);
+    let Message::User { content } = &history[0] else {
+        panic!("expected placeholder user message")
+    };
+    let rig::completion::message::UserContent::Text(text) = content.first().unwrap() else {
+        panic!("an evicted attachment is sent as text")
+    };
+    assert!(text.text.contains("clipboard.png"), "{}", text.text);
+    assert!(text.text.contains("request size"), "{}", text.text);
+
+    crate::session::storage::set_test_data_dir(previous);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn convert_history_skips_request_evicted_tool_image() {
+    use rig::completion::Message;
+    use rig::completion::message::{ToolResultContent, UserContent};
+
+    let dir = std::env::temp_dir().join(format!("zerostack-media-test-{}", uuid::Uuid::new_v4()));
+    let previous = crate::session::storage::set_test_data_dir(Some(dir.clone()));
+    let mut session = crate::session::Session::new("openai", "model", 100_000);
+    session.id = "session-evicted-tool".into();
+    session.add_tool_call_structured(
+        "read",
+        &serde_json::json!({"path": "image.png"}),
+        "call-1",
+        None,
+    );
+    session.add_tool_result_structured("read", "Read image: image.png", "call-1", None);
+    let mut attachment = crate::extras::multimodal::persist_bytes(
+        &session.id,
+        "image.png",
+        "image/png",
+        &crate::extras::image_validate::test_png(),
+    )
+    .unwrap();
+    attachment.request_evicted = true;
+    session.messages[1]
+        .tool_result
+        .as_mut()
+        .unwrap()
+        .attachments
+        .push(attachment);
+
+    let history = crate::agent::runner::convert_history(&session);
+    let Message::User { content } = history.last().unwrap() else {
+        panic!("expected tool result")
+    };
+    let UserContent::ToolResult(result) = content.first().unwrap() else {
+        panic!("expected tool result")
+    };
+    assert!(result.content.iter().any(|item| matches!(
+        item,
+        ToolResultContent::Text(text) if text.text.contains("image dropped from context to fit the request size")
+    )));
+    assert!(
+        !result
+            .content
+            .iter()
+            .any(|item| matches!(item, ToolResultContent::Image(_)))
+    );
+
+    crate::session::storage::set_test_data_dir(previous);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn corrupt_persisted_tool_image_replays_as_warning() {
     use rig::completion::Message;
     use rig::completion::message::{ToolResultContent, UserContent};

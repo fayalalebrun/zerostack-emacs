@@ -4272,7 +4272,7 @@ mod imp {
         };
         drop(context);
         if let Some(note) = audio_note {
-            audio_activity(&server, turn, assistant_index, &note).await?;
+            trim_activity(&server, turn, assistant_index, &note).await?;
         }
         let budget = agent.new_turn();
         let mut runner = agent.clone().spawn_in_turn(text, history, budget.clone());
@@ -5046,14 +5046,27 @@ mod imp {
                 }
                 AgentEvent::Error { message, reasoning } => {
                     if response_buf.is_empty() && reasoning.is_empty() && reasoning_buf.is_empty() {
+                        let body_retry = {
+                            let mut session = server.session.lock().await;
+                            session.retry_request_body(&message).map(|note| {
+                                (note, crate::agent::runner::retry_turn_input(&session))
+                            })
+                        };
+                        if let Some((note, (prompt, history))) = body_retry {
+                            trim_activity(&server, turn, assistant_index, &note).await?;
+                            runner = agent.clone().spawn_in_turn(prompt, history, budget.clone());
+                            server.mutable.lock().await.abort_handle =
+                                Some(runner.abort_handle.clone());
+                            continue;
+                        }
                         let retry = {
                             let mut session = server.session.lock().await;
                             session.retry_audio(&message).map(|note| {
-                                (note, crate::agent::runner::audio_retry_input(&session))
+                                (note, crate::agent::runner::retry_turn_input(&session))
                             })
                         };
                         if let Some((note, (prompt, history))) = retry {
-                            audio_activity(&server, turn, assistant_index, &note).await?;
+                            trim_activity(&server, turn, assistant_index, &note).await?;
                             runner = agent.clone().spawn_in_turn(prompt, history, budget.clone());
                             server.mutable.lock().await.abort_handle =
                                 Some(runner.abort_handle.clone());
@@ -6137,7 +6150,7 @@ mod imp {
         }
     }
 
-    async fn audio_activity(
+    async fn trim_activity(
         server: &Arc<Server>,
         turn: u64,
         index: usize,
@@ -6146,7 +6159,7 @@ mod imp {
         if !server.cli.no_session {
             crate::session::storage::save_session(&*server.session.lock().await)?;
         }
-        let id = format!("audio-trim-{}", uuid::Uuid::new_v4());
+        let id = format!("trim-{}", uuid::Uuid::new_v4());
         start_activity_call(server, turn, index, &id, note, &serde_json::json!({})).await?;
         let mut activity = server.activity.lock().await;
         let key = activity.calls[&id].clone();
