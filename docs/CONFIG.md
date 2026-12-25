@@ -357,7 +357,8 @@ Accepted top-level keys:
 | `permission-deny`         | object  | Map of tool names to lists of glob patterns to deny. Works alongside the `permission` field. See below.     |
 | `permission-modes`        | array   | List of mode names that apply config-based rules. Default: `["guarded", "standard", "yolo"]`. Modes excluded from this list skip config rule matching entirely.             |
 | `sandbox`                 | boolean | Run bash commands in the bubblewrap sandbox. Default: `false`.                                                                                                              |
-| `default_permission_mode` | string  | Permission mode when no CLI mode flag is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`.                                          |
+| `yolo`                    | boolean | Older spelling of `default_permission_mode = "yolo"`. When `true` it selects yolo mode ahead of `default_permission_mode`; `false` leaves `default_permission_mode` in charge. |
+| `default_permission_mode` | string  | Permission mode when no CLI mode flag or `yolo = true` is set. Accepts: `standard` (default), `restrictive`, `readonly`, `guarded`, `yolo`. |
 | `editor`                  | string  | Editor command for `Ctrl+G` (default: `$EDITOR` env var, then `editor`, then `nano`).                                                                                        |
 | `api_keys`                | object  | Map of provider names to API keys (e.g. `"openai": "sk-..."`). Used as fallback when the corresponding env var is not set.                                                   |
 | `quick_models`            | object  | Map of quick-model names to `{ "provider", "model", "reserve_tokens"?, "input_token_cost"?, "output_token_cost"?, "temperature"?, "extra_body"? }`. Use `--quick-model=<name>` at startup. See Provider-specific request body parameters below for `extra_body`. |

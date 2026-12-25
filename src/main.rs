@@ -46,6 +46,8 @@ fn resolve_mode(cli: &cli::Cli, cfg: &config::Config) -> SecurityMode {
         SecurityMode::Guarded
     } else if cli.restrictive {
         SecurityMode::Restrictive
+    } else if cfg.yolo.unwrap_or(false) {
+        SecurityMode::Yolo
     } else if let Some(m) = &cfg.default_permission_mode {
         match m.as_str() {
             "yolo" => SecurityMode::Yolo,

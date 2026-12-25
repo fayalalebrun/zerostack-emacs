@@ -354,7 +354,7 @@ Select a permission mode with a startup flag or `mode` in the command menu:
 | **planwrite** | `mode` menu | Allow reads and changes to plan files. Deny other writes by default. |
 | **guarded** | `--guarded` | Allow read tools. Ask for writes, edits, bash, and everything else. Config rules apply. |
 | **standard** | (default) | Allow path tools (read/write/edit/list_dir) within CWD and subdirectories. Safe bash commands (ls, cat, git log, cargo check) auto-allowed. Ask for external paths and unrecognized commands. Config rules apply and override mode defaults. |
-| **yolo** | `--yolo` | Allow everything, but prompt for destructive bash commands (rm, dd, mkfs, etc.). Config rules apply. |
+| **yolo** | `--yolo`, `yolo = true` | Allow anything no rule covers. Config rules still apply, so a deny rule denies and an ask rule asks. |
 
 The `--dangerously-skip-permissions` flag completely bypasses all permission
 checks, allowing every tool operation without any guard. This is not a mode

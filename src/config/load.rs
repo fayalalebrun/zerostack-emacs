@@ -211,7 +211,6 @@ pub(crate) fn report_unknown_key(source: &str, key: &str) -> bool {
 /// What replaces a key a newer zerostack no longer reads.
 fn removed_key_hint(key: &str) -> Option<&'static str> {
     match key {
-        "yolo" => Some("set default_permission_mode = \"yolo\""),
         "accept_all" => Some("set default_permission_mode = \"standard\""),
         "restrictive" => Some("set default_permission_mode = \"restrictive\""),
         "edit_system" => Some("hashedit is the only edit system"),

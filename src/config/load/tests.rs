@@ -513,8 +513,8 @@ async fn system_and_managed_links_are_not_overwritten() -> Result<()> {
 #[test]
 fn removed_config_keys_name_their_replacement() {
     assert!(
-        removed_key_hint("yolo")
-            .expect("yolo has a replacement")
+        removed_key_hint("accept_all")
+            .expect("accept_all has a replacement")
             .contains("default_permission_mode")
     );
     assert!(
@@ -529,4 +529,30 @@ fn removed_config_keys_name_their_replacement() {
             .contains("mcp_servers")
     );
     assert!(removed_key_hint("max_token").is_none());
+}
+
+#[test]
+fn yolo_boolean_selects_yolo_mode_ahead_of_the_string_key() -> Result<()> {
+    let files = Files::new();
+    fs::write(
+        &files.user,
+        "default_permission_mode = 'guarded'\nyolo = true",
+    )?;
+    let loaded = files.load()?;
+    assert_eq!(loaded.config.yolo, Some(true));
+    let (show, sources) = inspection(&loaded, &[]);
+    assert_eq!(show["default_permission_mode"], "yolo");
+    assert_eq!(sources["default_permission_mode"], json!(files.user));
+    // A CLI mode flag still wins over the key.
+    let (show, _) = inspection(&loaded, &["--read-only"]);
+    assert_eq!(show["default_permission_mode"], "readonly");
+    assert!(show.get("yolo").is_none());
+    // A false boolean leaves default_permission_mode in charge.
+    fs::write(
+        &files.user,
+        "default_permission_mode = 'guarded'\nyolo = false",
+    )?;
+    let (show, _) = inspection(&files.load()?, &[]);
+    assert_eq!(show["default_permission_mode"], "guarded");
+    Ok(())
 }

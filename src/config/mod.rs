@@ -89,6 +89,10 @@ pub struct Config {
     pub permission_ask: Option<HashMap<String, Vec<String>>>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "permission-deny")]
     pub permission_deny: Option<HashMap<String, Vec<String>>>,
+    /// Older spelling of `default_permission_mode = "yolo"`. When true it
+    /// selects yolo mode ahead of `default_permission_mode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yolo: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none", rename = "sandbox-backend")]

@@ -178,6 +178,14 @@ pub(super) fn describe(
             crate::resolve_mode(cli, cfg).to_string()
         };
         set("default_permission_mode", json!(mode));
+        result.as_object_mut().unwrap().remove("yolo");
+    } else if cfg.yolo == Some(true) {
+        // `yolo = true` is the older spelling of the same setting.
+        result["default_permission_mode"] = if sources {
+            result["yolo"].clone()
+        } else {
+            json!(crate::resolve_mode(cli, cfg).to_string())
+        };
     }
     Ok(result)
 }

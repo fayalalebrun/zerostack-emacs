@@ -52,6 +52,33 @@ fn cli_rejects_prompt_modes_and_preserves_security_flags() {
 }
 
 #[test]
+fn cli_mode_flag_wins_over_the_yolo_config_key() {
+    use crate::permission::SecurityMode;
+    use clap::Parser;
+    let plain = crate::cli::Cli::try_parse_from(["zerostack"]).unwrap();
+    let read_only = crate::cli::Cli::try_parse_from(["zerostack", "--read-only"]).unwrap();
+    let yolo = Config {
+        yolo: Some(true),
+        default_permission_mode: Some("guarded".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(crate::resolve_mode(&plain, &yolo), SecurityMode::Yolo);
+    assert_eq!(
+        crate::resolve_mode(&read_only, &yolo),
+        SecurityMode::ReadOnly
+    );
+    let not_yolo = Config {
+        yolo: Some(false),
+        default_permission_mode: Some("guarded".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::resolve_mode(&plain, &not_yolo),
+        SecurityMode::Guarded
+    );
+}
+
+#[test]
 fn is_anthropic_native_builtin_providers() {
     let cfg = Config::default();
     assert!(cfg.is_anthropic_native("anthropic"));
@@ -382,7 +409,7 @@ fn an_unknown_key_is_reported_once_per_source() {
     // One command can load the same layers several times; the board snapshot
     // reads only stdout, so diagnostics must not repeat themselves.
     let source = "/tmp/zerostack-once-config.toml";
-    assert!(crate::config::load::report_unknown_key(source, "yolo"));
-    assert!(!crate::config::load::report_unknown_key(source, "yolo"));
+    assert!(crate::config::load::report_unknown_key(source, "bogus"));
+    assert!(!crate::config::load::report_unknown_key(source, "bogus"));
     assert!(crate::config::load::report_unknown_key(source, "chain"));
 }
