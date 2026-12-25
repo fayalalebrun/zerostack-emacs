@@ -4271,7 +4271,6 @@ mod imp {
                 .await
         };
         drop(context);
-        let mut audio_retries = 0;
         if let Some(note) = audio_note {
             audio_activity(&server, turn, assistant_index, &note).await?;
         }
@@ -4634,7 +4633,10 @@ mod imp {
                             });
                         }
                         #[cfg(feature = "multimodal")]
-                        session.attach_tool_media(&_result_media)?;
+                        {
+                            session.attach_tool_media(&_result_media)?;
+                            session.refresh_audio_usage();
+                        }
                         if let Some(display) = display_artifact
                             && let Ok(path) = if display.kind == "read-source" {
                                 crate::session::storage::save_named_tool_output(
@@ -5046,11 +5048,9 @@ mod imp {
                     if response_buf.is_empty() && reasoning.is_empty() && reasoning_buf.is_empty() {
                         let retry = {
                             let mut session = server.session.lock().await;
-                            session
-                                .retry_audio(&message, &mut audio_retries)
-                                .map(|note| {
-                                    (note, crate::agent::runner::audio_retry_input(&session))
-                                })
+                            session.retry_audio(&message).map(|note| {
+                                (note, crate::agent::runner::audio_retry_input(&session))
+                            })
                         };
                         if let Some((note, (prompt, history))) = retry {
                             audio_activity(&server, turn, assistant_index, &note).await?;

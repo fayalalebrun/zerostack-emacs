@@ -248,6 +248,20 @@ impl Tool for ReadTool {
                     ));
                 }
                 let description = format!("Read audio: {path} ({mime}, {file_size} bytes).");
+                // The window is a budget the model can plan against; say what
+                // this recording leaves of it instead of letting the next read
+                // meet the limit at rejection time.
+                let description = match crate::session::audio::snapshot() {
+                    Some(used) => format!(
+                        "{description} {}",
+                        crate::session::audio::window_after(
+                            used,
+                            crate::extras::truncate::wav_duration_ms(&bytes),
+                            bytes.len() as u64,
+                        )
+                    ),
+                    None => description,
+                };
                 let description = match coaching {
                     Some(msg) => format!("{msg}\n\n{description}"),
                     None => description,
@@ -520,6 +534,78 @@ mod tests {
             "the recording must ride the same turn as a marker part: {debug}"
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// The model plans its reads against the window: the result says what is
+    /// left of it once this recording is on the wire.
+    #[cfg(feature = "multimodal")]
+    #[test]
+    fn an_audio_read_reports_what_is_left_of_the_window() {
+        // The snapshot is process-wide, so the lock spans the read. Building a
+        // runtime here keeps the guard out of an `async fn`, where holding it
+        // across the await would be a lint.
+        let _guard = crate::session::audio::test_lock();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let path = std::env::temp_dir().join(format!(
+                "zerostack-read-window-{}.wav",
+                uuid::Uuid::new_v4()
+            ));
+            // One second of 8 kHz mono 16-bit audio.
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&(36u32 + 16_000).to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&8000u32.to_le_bytes());
+            wav.extend_from_slice(&16000u32.to_le_bytes());
+            wav.extend_from_slice(&2u16.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&16_000u32.to_le_bytes());
+            wav.extend_from_slice(&[0u8; 16_000]);
+            std::fs::write(&path, &wav).unwrap();
+            // Five minutes of audio already in the transcript.
+            let mut session = crate::session::Session::new("openai-codex", "gpt", 10_000);
+            session.add_tool_result("read", "earlier");
+            let mut earlier =
+                crate::session::SessionAttachment::from_stored("a.wav", "a.wav", "audio/wav", 42);
+            earlier.duration_ms = Some(5 * 60 * 1000);
+            session
+                .messages
+                .last_mut()
+                .unwrap()
+                .tool_result
+                .as_mut()
+                .unwrap()
+                .attachments
+                .push(earlier);
+            session.refresh_audio_usage();
+            let tool = ReadTool::new(None, None, None, 2000)
+                .with_audio(super::AudioRoute::Codex, "audio-test");
+            let output = tool
+                .call(
+                    &mut rig::tool::ToolContext::new(),
+                    ReadArgs {
+                        path: path.to_string_lossy().to_string(),
+                        offset: None,
+                        limit: None,
+                    },
+                )
+                .await
+                .expect("an audio read succeeds");
+            let text = serde_json::to_string(&output).unwrap();
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                text.contains("Audio window after this recording: 14m 59s left of 20m"),
+                "{text}"
+            );
+        });
     }
 
     #[cfg(feature = "multimodal")]

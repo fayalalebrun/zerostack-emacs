@@ -419,7 +419,7 @@ fn convert_history_inner(session: &Session) -> Vec<Message> {
                 for attachment in &msg.attachments {
                     if attachment.audio_evicted {
                         messages.push(Message::user(format!(
-                            "[{}: audio removed from context]",
+                            "[{}: audio dropped to fit the audio window; ask for the recording again if you need it]",
                             attachment.filename
                         )));
                         continue;
@@ -600,7 +600,7 @@ fn tool_result_messages(
         // example when the model was switched after the call.
         if attachment.audio_evicted {
             output.push_str(&format!(
-                "\n[{}: audio removed from context]",
+                "\n[{}: audio dropped to fit the audio window; read the file again if you need to hear it]",
                 attachment.filename
             ));
             continue;

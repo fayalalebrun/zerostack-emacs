@@ -131,12 +131,25 @@ For other formats, `get_context_remaining` reports an upper bound on the time
 left. The provider can still reject the combined audio.
 
 On an explicit combined `audio_too_large` rejection before response output,
-ZeroStack removes enough older recordings to meet both limits. If the estimated
-size already fits, it removes one older recording. It retries up to three times. It
-keeps the current turn together. It saves the omission on that attachment,
-not on the file. Other uses of the same recording remain independent. Emacs
-shows the removal in the activity log. This does not change the file size
-limit for a single `read` call.
+ZeroStack removes enough older recordings to meet both limits, oldest first,
+and sends the request again. If the estimate already fits, it removes one older
+recording before trying. It retries as long as a recording is left to remove.
+The newest recording — the upload or the tool output that request just carried
+— always stays, so one recording larger than the window is answered by the
+provider rather than dropped. A turn that reads more recordings than the
+window holds therefore loses its own oldest ones instead of failing. The omission is
+saved on that attachment, not on the file. Other uses of the same recording remain
+independent. Emacs shows the removal in the activity log. This does not change
+the file size limit for a single `read` call.
+
+The model is told what went and what it can do about it. A dropped `read` result
+keeps its path and gains `[file: audio dropped to fit the audio window; read the
+file again if you need to hear it]`; a dropped upload says to ask for the
+recording again. The note is rebuilt on every replay, so it survives reloads,
+and the newest recording never becomes a note. An audio `read` also reports
+what is left of the window after that recording, and the usage snapshot is
+refreshed whenever media enters the transcript, so `get_context_remaining`
+describes the budget of the next request rather than of the last trim.
 
 Persistent Emacs sessions check the account cache at each prompt and refresh
 expired records. Debug logs show the preflight byte count, duration, and

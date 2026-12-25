@@ -915,7 +915,10 @@ async fn run_subagent_child(
                     duration_ms,
                 );
                 #[cfg(feature = "multimodal")]
-                session.attach_tool_media(&_media)?;
+                {
+                    session.attach_tool_media(&_media)?;
+                    session.refresh_audio_usage();
+                }
                 if let Some(result) = session
                     .messages
                     .last_mut()
