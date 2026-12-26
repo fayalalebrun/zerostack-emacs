@@ -14,6 +14,8 @@ struct Snapshot {
     context: ContextFiles,
     session: Session,
     trace: Vec<CompactString>,
+    #[serde(default)]
+    context_tokens: u64,
     scratch: PathBuf,
     runtime: crate::RuntimeOverrides,
 }
@@ -34,6 +36,7 @@ impl Snapshot {
         }
         let context = server.context.lock().await.clone();
         let mut session = server.session.lock().await.clone();
+        let context_tokens = session.effective_context_tokens();
         let state = server.mutable.lock().await;
         // Startup CLI flags must not override changes made in the live chat.
         cli.service_tier = session.service_tier;
@@ -60,6 +63,7 @@ impl Snapshot {
             cfg: server.cfg.clone(),
             context,
             session,
+            context_tokens,
             trace,
             scratch: server
                 .registry_dir
@@ -69,6 +73,13 @@ impl Snapshot {
     }
 
     fn into_buffer(mut self) -> Self {
+        let inherited_context_tokens = if self.context_tokens > 0 {
+            self.context_tokens
+        } else {
+            // An older daemon does not send the field; its serialized usage
+            // and calibration still reconstruct the reported context.
+            self.session.effective_context_tokens()
+        };
         // Resolve inherited media before routing new artifacts to scratch space.
         // Keep the source identity for tool ownership, but retain none of its
         // transcript as editable rows. No fork, session registration or save.
@@ -79,7 +90,12 @@ impl Snapshot {
         ));
         session.name = format!("BTW: {}", session.title()).into();
         session.btw_history = Some(Arc::new(prefix));
-        session.overhead_tokens = std::mem::take(&mut session.total_estimated_tokens);
+        // The provider-reported count includes native reasoning and fixed
+        // request overhead that total_estimated_tokens does not. Keep the
+        // source's reported context until this side chat gets its own usage,
+        // rather than making the meter appear to collapse on launch.
+        session.overhead_tokens = inherited_context_tokens;
+        session.total_estimated_tokens = 0;
         session.messages.clear();
         session.compactions.clear();
         session.provider_calls.clear();
@@ -281,6 +297,41 @@ mod tests {
     use super::*;
     use crate::extras::emacs::imp::tests::test_server;
     use crate::permission::SecurityMode;
+
+    #[tokio::test]
+    async fn side_chat_starts_with_the_source_reported_context() {
+        let (main, _registration, _listener) = test_server(Default::default());
+        let expected = {
+            let mut session = main.session.lock().await;
+            session.add_message(MessageRole::User, "source prompt");
+            session.add_message_with_reasoning_and_usage(
+                MessageRole::Assistant,
+                "answer",
+                Vec::new(),
+                Some(crate::session::SessionTokenUsage {
+                    input_tokens: 840_000,
+                    output_tokens: 100,
+                    total_tokens: 840_100,
+                    cached_input_tokens: 800_000,
+                    ..Default::default()
+                }),
+            );
+            let effective = session.effective_context_tokens();
+            assert!(effective > session.total_estimated_tokens);
+            effective
+        };
+        let wire = serde_json::to_vec(&Snapshot::capture(&main).await.unwrap()).unwrap();
+        let snapshot: Snapshot = serde_json::from_slice(&wire).unwrap();
+        let side = snapshot.into_buffer();
+        assert_eq!(side.session.effective_context_tokens(), expected);
+
+        // A running daemon with the previous payload still works after install.
+        let mut legacy: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        legacy.as_object_mut().unwrap().remove("context_tokens");
+        let legacy: Snapshot = serde_json::from_value(legacy).unwrap();
+        let side = legacy.into_buffer();
+        assert_eq!(side.session.effective_context_tokens(), expected);
+    }
 
     #[tokio::test]
     async fn side_question_inherits_live_policy_and_context_but_not_running_state() {
