@@ -133,7 +133,7 @@ ID can commit a result. Busy or interrupted work remains due.
 | `compact_str`, `smallvec` | Heap-efficient small-string/small-vector types |
 | `veles-core 0.6` | Optional embedded hybrid code search and persistent repository indexes |
 
-Optional (`mcp` feature): `rmcp 3.13` (MCP client with child-process + HTTP transport; tool results arrive as `ContentBlock` and calls answer as `CallToolResponse`).
+Optional (`mcp` feature): `rmcp 3.13`, vendored at `vendor/rmcp` so user-configured MCP servers may use OAuth when their hostname resolves to a loopback address; see `docs/RMCP_PATCH.md` (MCP client with child-process + HTTP transport; tool results arrive as `ContentBlock` and calls answer as `CallToolResponse`).
 
 ## Entry Points
 
@@ -153,3 +153,5 @@ Optional (`mcp` feature): `rmcp 3.13` (MCP client with child-process + HTTP tran
 
 
 24. **Oversized request bodies drop the oldest inline media** — Base64 attachments are re-sent with every request, so a provider's request-body byte cap can be reached long before its token context window fills. An OpenAI-compatible gateway reports that as a generic 400 (`read body failed: please check the request body`) rather than a context-length error. The rejection is non-retryable and also counts as context overflow, but before compaction runs `Session::retry_request_body` marks the oldest active inline attachment `request_evicted`, subtracts its token charge, saves the session, and retries with a textual note naming the file so the model can read it again. Only the newest attachment — the upload or tool result the model just asked for — stays even when it alone is too large. Replay honours the flag for user uploads and tool results, and the audio window ignores evicted recordings. When no older inline attachment remains, the same error enters context-limit compaction. (`src/session/request_body.rs`, `src/agent/runner.rs`, `src/extras/emacs.rs`)
+
+25. **Loopback OAuth for user-configured MCP servers** — rmcp's OAuth address policy permits private answers only when it was built to allow them, and permits loopback answers only when the base URL itself names `localhost` or a loopback literal. A self-hosted server whose name resolves to `127.0.0.1` in the host's `/etc/hosts` (a container or reverse proxy on the same machine) was therefore rejected during login with `MCP authorization setup failed` and a `rejecting every resolved address` warning. The vendored rmcp copy adds `AuthorizationManager::new_allowing_private_and_loopback_addresses`, which keeps the private allowance and also allows loopback answers for the configured server; link-local, metadata and other reserved ranges stay blocked. (`vendor/rmcp`, `patches/rmcp-loopback.patch`, `docs/RMCP_PATCH.md`, `src/extras/mcp/oauth.rs`)

@@ -136,13 +136,17 @@ pub fn logout(server_name: &str) -> anyhow::Result<bool> {
 /// Create the OAuth manager for a server URL.
 ///
 /// rmcp resolves the authorization server through an SSRF filter that rejects
-/// private and carrier-grade-NAT addresses unless the base URL is a loopback
-/// name or the same class of IP literal. Self-hosted MCP servers routinely live
-/// on a LAN or Tailscale name (`100.64.0.0/10`), so allow private addresses
-/// here: the URL comes from the user's own config, not from a remote peer.
-/// Link-local and other blocked ranges stay rejected.
+/// private, carrier-grade-NAT and loopback addresses unless the base URL names
+/// one of them. Self-hosted MCP servers routinely live on a LAN or Tailscale
+/// name (`100.64.0.0/10`), and a name in the server host's `/etc/hosts` can
+/// point at `127.0.0.1` behind a local reverse proxy. Allow private and
+/// loopback addresses here: the URL comes from the user's own config, not from
+/// a remote peer. Link-local and other blocked ranges stay rejected.
+///
+/// This uses zerostack's patched rmcp copy in `vendor/rmcp`; see
+/// `docs/RMCP_PATCH.md`.
 async fn auth_manager(url: &str) -> anyhow::Result<AuthorizationManager> {
-    AuthorizationManager::new_allowing_private_addresses(url)
+    AuthorizationManager::new_allowing_private_and_loopback_addresses(url)
         .await
         .map_err(|e| anyhow::anyhow!("OAuth init failed: {e}"))
 }

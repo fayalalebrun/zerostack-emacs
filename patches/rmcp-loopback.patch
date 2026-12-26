@@ -1,0 +1,76 @@
+--- a/src/transport/auth.rs
++++ b/src/transport/auth.rs
+@@ -1532,6 +1532,25 @@
+         Ok(manager)
+     }
+ 
++    /// Like [`AuthorizationManager::new_allowing_private_addresses`], but hosts
++    /// named by the base URL or by discovered metadata may also resolve to a
++    /// loopback address, such as a name mapped to `127.0.0.1` in `/etc/hosts`.
++    /// Link-local and other reserved addresses stay rejected.
++    ///
++    /// Only use this for servers the user configured: the base URL is trusted
++    /// just as it is for private addresses.
++    pub async fn new_allowing_private_and_loopback_addresses<U: IntoUrl>(
++        base_url: U,
++    ) -> Result<Self, AuthError> {
++        let base_url = base_url.into_url()?;
++        let resolver = metadata_resolver::MetadataAddressResolver::new(&base_url)
++            .allowing_private_addresses()
++            .allowing_loopback_addresses();
++        let mut manager = Self::new_filtered(base_url, resolver).await?;
++        manager.allow_private_metadata_addresses = true;
++        Ok(manager)
++    }
++
+     async fn new_filtered(
+         base_url: Url,
+         resolver: metadata_resolver::MetadataAddressResolver,
+--- a/src/transport/auth/metadata_resolver.rs
++++ b/src/transport/auth/metadata_resolver.rs
+@@ -159,6 +159,19 @@
+         self
+     }
+ 
++    /// Also allows loopback addresses, whatever the base URL names.
++    pub(super) fn allowing_loopback_addresses(mut self) -> Self {
++        if !self.base_classes.contains(&AddressClass::Loopback) {
++            self.base_classes = self
++                .base_classes
++                .iter()
++                .copied()
++                .chain([AddressClass::Loopback])
++                .collect();
++        }
++        self
++    }
++
+     /// Applies the policy to an IP-literal host, which reqwest connects to
+     /// without resolving. The base URL's own literal is always allowed.
+     pub(super) fn allows_url(&self, url: &Url) -> bool {
+@@ -431,6 +444,25 @@
+     }
+ 
+     #[tokio::test]
++    async fn allowing_loopback_addresses_keeps_the_rest_of_the_policy() {
++        let lookup = StaticLookup::with(&[
++            ("loopback.corp", &[&["127.0.0.1"]]),
++            ("v6loopback.corp", &[&["::1"]]),
++            ("imds.corp", &[&["169.254.169.254"]]),
++        ]);
++        let private_only =
++            resolver("https://mcp.corp/mcp", lookup.clone()).allowing_private_addresses();
++        let trusted = private_only.clone().allowing_loopback_addresses();
++
++        assert!(resolve(&private_only, "loopback.corp").await.is_err());
++        assert!(resolve(&trusted, "loopback.corp").await.is_ok());
++        assert!(resolve(&trusted, "v6loopback.corp").await.is_ok());
++        assert!(resolve(&trusted, "imds.corp").await.is_err());
++        assert!(trusted.allows_url(&Url::parse("http://127.0.0.1/").unwrap()));
++        assert!(!trusted.allows_url(&Url::parse("http://169.254.169.254/").unwrap()));
++    }
++
++    #[tokio::test]
+     async fn proxy_hosts_are_not_filtered() {
+         let lookup = StaticLookup::with(&[
+             ("mcp.example.com", &[&["93.184.216.34"]]),
