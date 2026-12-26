@@ -269,7 +269,7 @@ math macros while keeping the original LaTeX source and artifact link intact."
     map)
   "Global keymap for zerostack convenience commands.")
 
-(defvar-local zerostack--host nil "SSH alias of this session; nil for local sessions.")
+(defvar-local zerostack--host nil "SSH host of this session; nil for local sessions.")
 (defvar-local zerostack--remote-log nil)
 (defvar-local zerostack--process nil)
 (defvar-local zerostack--btw-sides nil)
@@ -397,15 +397,18 @@ bind this to a recording function instead of running `notify-send'.")
   (setq truncate-lines nil))
 
 (defun zerostack--prefix (host)
-  "Return the TRAMP prefix for SSH alias HOST."
+  "Return the TRAMP prefix for SSH host HOST (an alias or user@host)."
   (when host (concat "/ssh:" host ":")))
 
 (defun zerostack--directory-host ()
-  "Return the SSH alias of `default-directory', or nil for local files."
+  "Return the SSH host of `default-directory', or nil for local files.
+Keep the username from /ssh:user@host: so it matches the board's host entry."
   (when-let* ((prefix (file-remote-p default-directory)))
-    (let ((host (file-remote-p default-directory 'host)))
+    (let* ((user (file-remote-p default-directory 'user))
+           (host (file-remote-p default-directory 'host))
+           (host (if user (concat user "@" host) host)))
       (unless (equal prefix (zerostack--prefix host))
-        (user-error "Use /ssh:ALIAS: with an alias configured in the Zerostack board"))
+        (user-error "Use /ssh:HOST: with a host configured in the Zerostack board"))
       host)))
 
 (defun zerostack--host-path (host path)
@@ -420,7 +423,7 @@ bind this to a recording function instead of running `notify-send'.")
   "Require a file on HOST and return its native file name."
   (unless (equal (file-remote-p path) (zerostack--prefix host))
     (user-error "Select a file on %s" (or host "the local machine")))
-  ;; The directory picker can return /ssh:alias:~/...; only TRAMP knows
+  ;; The directory picker can return /ssh:host:~/...; only TRAMP knows
   ;; the remote home. Resolve it here, never in the board renderer.
   (file-local-name (expand-file-name path)))
 

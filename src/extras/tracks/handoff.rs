@@ -167,7 +167,7 @@ pub fn acknowledge(receipts: &[Receipt]) -> Result<()> {
 
 fn accept(source: Option<&str>, batch: &[Proposal]) -> Result<Vec<Receipt>> {
     ensure!(
-        source.is_none_or(BoardConfig::valid_alias),
+        source.is_none_or(BoardConfig::valid_host),
         "invalid handoff source"
     );
     ensure!(batch.len() <= BATCH, "too many proposals");
@@ -178,8 +178,9 @@ fn accept(source: Option<&str>, batch: &[Proposal]) -> Result<Vec<Receipt>> {
             if let Some(existing) = s.tracks.iter().find(|t| t.id == id) {
                 // An edit, a completion or an unread observation must survive
                 // a retry after the previous acknowledgement was lost.
-                // A collector may use a different SSH alias than the live
-                // client. Keep the first label, but require identical content.
+                // A collector may spell the same machine differently than the
+                // live client (`user@host` vs an alias). Keep the first label,
+                // but require identical content.
                 ensure!(
                     existing
                         .origin
@@ -545,17 +546,21 @@ mod tests {
     }
 
     #[test]
-    fn only_global_trusted_aliases_can_be_polled_or_relayed() -> Result<()> {
+    fn only_global_trusted_hosts_can_be_polled_or_relayed() -> Result<()> {
         let cfg: Config = toml::from_str(
-            "[board]\nremote-enabled=true\nssh-hosts=['coding']\n[agent]\nhost='owner'\ncollect-from=['coding']",
+            "[board]\nremote-enabled=true\nssh-hosts=['coding','bianca2@bianca-work']\n[agent]\nhost='owner'\ncollect-from=['coding','bianca2@bianca-work']",
         )?;
         let merged = crate::config::merge_config_override(
             &cfg,
             "[board]\nssh-hosts=['other']\n[agent]\ncollect-from=['other']",
         )
         .unwrap();
-        assert_eq!(merged.agent.as_ref().unwrap().collect_from, vec!["coding"]);
+        assert_eq!(
+            merged.agent.as_ref().unwrap().collect_from,
+            vec!["coding", "bianca2@bianca-work"]
+        );
         assert!(enabled(&merged, "coding"));
+        assert!(enabled(&merged, "bianca2@bianca-work"));
         assert!(!enabled(&merged, "other"));
         let session = Uuid::new_v4();
         assert!(

@@ -125,12 +125,12 @@ bar settings no longer apply. Worktrees no longer merge on exit.
 ## Personal agent
 
 `[agent]` is global-only. `host` defaults to `"localhost"`; set it to an
-alias enabled under `[board]` to keep your personal session and tracks on
+host enabled under `[board]` to keep your personal session and tracks on
 that machine. An attached Emacs client forwards approved proposals from coding
 sessions to this owner. Only the owner runs the optional clock.
 
 On the owner, `collect-from = ["coding"]` under `[agent]` enables collection
-from a trusted source while Emacs is offline. The alias must also be enabled
+from a trusted source while Emacs is offline. The source must also be enabled
 under the owner's `[board]` and reachable via SSH **from the owner**. Collection
 from other hosts is off by default. `[agent.check-tools]` maps MCP server names
 to the exact tool names trusted for unattended reads. No tools are granted by
@@ -144,16 +144,17 @@ Remote support is off by default. To enable it, add this table to your **global*
 ```toml
 [board]
 remote-enabled = true
-ssh-hosts = ["workstation", "gpu-server"]
+ssh-hosts = ["workstation", "gpu-server", "me@build-server"]
 # Optional absolute path on the local machine, for example a static Linux build:
 # remote-binary = "/home/me/bin/zerostack-static"
 ```
 
-Use trusted OpenSSH host aliases, not `user@host` or command strings. Start
-an alias with an ASCII letter or digit. The remaining characters can also
-include `.`, `_` and `-`. Set the user, port, keys and jump hosts in
-`~/.ssh/config`. Check access first with `ssh -o BatchMode=yes workstation true`.
-The board does not prompt for passwords or accept unknown host keys for you.
+Use trusted OpenSSH host aliases or `user@host` entries, never command
+strings. Start an alias with an ASCII letter or digit; the remaining
+characters can also include `.`, `_` and `-`. The same rule applies to both
+sides of the optional `@`. Set the port, keys and jump hosts in `~/.ssh/config`.
+Check access first with `ssh -o BatchMode=yes me@build-server true`. The board
+does not prompt for passwords or accept unknown host keys for you.
 
 When you open or refresh the board, Zerostack contacts **all** listed hosts.
 It copies the local Zerostack executable if the host does not have a verified

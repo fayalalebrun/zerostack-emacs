@@ -26,18 +26,29 @@ pub struct BoardConfig {
 }
 
 impl BoardConfig {
-    pub(crate) fn valid_alias(host: &str) -> bool {
-        host.starts_with(|c: char| c.is_ascii_alphanumeric())
-            && host
+    /// One allowed destination word: an SSH host alias or a login name.
+    fn valid_word(word: &str) -> bool {
+        word.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && word
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    }
+
+    /// Accept an OpenSSH host alias, or `user@alias` to name the login account
+    /// directly. Options, ports, jump syntax and command strings still belong
+    /// in `~/.ssh/config`.
+    pub(crate) fn valid_host(host: &str) -> bool {
+        match host.split_once('@') {
+            Some((user, alias)) => Self::valid_word(user) && Self::valid_word(alias),
+            None => Self::valid_word(host),
+        }
     }
 
     pub fn hosts(&self) -> impl Iterator<Item = &str> {
         self.ssh_hosts
             .iter()
             .map(String::as_str)
-            .filter(|host| self.remote_enabled && Self::valid_alias(host))
+            .filter(|host| self.remote_enabled && Self::valid_host(host))
     }
 }
 

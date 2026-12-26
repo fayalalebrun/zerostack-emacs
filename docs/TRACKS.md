@@ -100,7 +100,7 @@ ssh-hosts = ["homeserver", "coding"]
 host = "homeserver"
 ```
 
-Use a trusted [SSH alias](CONFIG.md#ssh-hosts-for-the-emacs-board). On the
+Use a trusted [SSH host or alias](CONFIG.md#ssh-hosts-for-the-emacs-board). On the
 **owner**, omit `agent.host` or use `localhost`. Configure its provider, MCP
 credentials, and anything it needs to access there. Zerostack doesn't forward
 credentials or synchronize tracks between machines. Changing the host selects
@@ -146,8 +146,8 @@ collect-from = ["coding"]
 ```
 
 This pull is optional. Only list machines you trust to schedule work, including
-investigations against the owner's approved sources. Use the same aliases on
-both machines for working session links, and one owner for each source outbox.
+investigations against the owner's approved sources. Use the same host entries
+on both machines for working session links, and one owner for each source outbox.
 Each tick requests up to 16 pending proposals per source, even if its session
 daemon has stopped. An unreachable source doesn't block checks on other tracks.
 The timer cannot approve a permission prompt: `track_propose` asks by default,

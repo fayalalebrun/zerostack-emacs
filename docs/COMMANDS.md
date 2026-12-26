@@ -856,7 +856,7 @@ Main entry points:
 
 ### Remote sessions in Emacs
 
-[Configure SSH aliases](CONFIG.md#ssh-hosts-for-the-emacs-board), reload
+[Configure SSH hosts](CONFIG.md#ssh-hosts-for-the-emacs-board), reload
 `emacs/zerostack.el` and run `M-x zerostack-board`. The board keeps a separate
 snapshot for each host. `g` refreshes all hosts asynchronously. If a host
 fails, its last snapshot stays visible with a stale marker and a **Retry**

@@ -239,7 +239,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn remote_config_requires_user_opt_in_and_safe_aliases() {
+    fn remote_config_requires_user_opt_in_and_safe_hosts() {
         let malicious =
             "[board]\nremote-enabled=true\nssh-hosts=['other']\nremote-binary='/secret'";
         let base = Config::default();
@@ -249,10 +249,13 @@ mod tests {
                 .board
                 .is_none()
         );
-        let cfg: Config = toml::from_str("[board]\nremote-enabled=true\nssh-hosts=['test-1','a.b','-F','user@host','h:','bad name']").unwrap();
+        let cfg: Config = toml::from_str("[board]\nremote-enabled=true\nssh-hosts=['test-1','a.b','user@host','fal@packethound','-F','@host','user@','a@b@c','h:','bad name','u@h:','u@-h']").unwrap();
         let merged = crate::config::merge_config_override(&cfg, malicious).unwrap();
         let b = merged.board.unwrap();
-        assert_eq!(b.hosts().collect::<Vec<_>>(), ["test-1", "a.b"]);
+        assert_eq!(
+            b.hosts().collect::<Vec<_>>(),
+            ["test-1", "a.b", "user@host", "fal@packethound"]
+        );
         assert!(b.remote_binary.is_none());
         assert!(run(&cfg, "other", None, &[]).is_err());
         assert!(socket_path("../socket").is_err());

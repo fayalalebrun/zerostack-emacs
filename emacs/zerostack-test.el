@@ -4184,6 +4184,18 @@ postMessage({zsControl:steps.shift()},'*');
           (should-not (zerostack--find-chat-buffer "same" nil nil "other")))
       (dolist (b (list local remote)) (when (buffer-live-p b) (kill-buffer b))))))
 
+(ert-deftest zerostack-directory-host-keeps-user-at-host ()
+  (let ((default-directory "/ssh:bianca2@bianca-work:/home/bianca2/"))
+    (should (equal (zerostack--directory-host) "bianca2@bianca-work")))
+  (let ((default-directory "/ssh:lab:/srv/app/"))
+    (should (equal (zerostack--directory-host) "lab")))
+  (let ((default-directory "/tmp/"))
+    (should-not (zerostack--directory-host)))
+  (let ((default-directory "/scp:lab:/srv/app/"))
+    (should-error (zerostack--directory-host) :type 'user-error))
+  (should (equal (zerostack--host-path "bianca2@bianca-work" "/srv/app")
+                 "/ssh:bianca2@bianca-work:/srv/app")))
+
 (ert-deftest zerostack-remote-create-on-empty-machine ()
   (zerostack-test--with-board-buffer
    (let ((zerostack-board--machines (list (make-zerostack-machine :host "lab" :snapshot '(zerostack-board))))
