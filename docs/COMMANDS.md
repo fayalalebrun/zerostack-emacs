@@ -60,8 +60,8 @@ BTW buffer support.
 
 When `request_user_input` pauses a turn, the board marks the session for input.
 The session shows the question above `zs answer>`. Click an option to send it.
-A new question also sends a desktop notification and keeps the session in Needs
-attention until the last pending question is answered.
+A new question also sends a desktop notification and keeps the session in the
+board's global Needs attention queue until the last pending question is answered.
 With an empty answer, use `1`–`9` to select an option. Use `TAB` or `S-TAB`
 to move between options. Press `RET` to send. Press `C-g` to clear the selection.
 
@@ -628,11 +628,16 @@ The snapshot shape is:
      :socket nil))))
 ```
 
-`:needs-attention` contains sessions that completed a native Emacs turn
-since they were last opened, and sessions waiting for a permission decision or an
-answer to an agent question. Opening the session removes it, and so does
+`:needs-attention` in each machine snapshot lists that machine's sessions that
+completed a native Emacs turn since they were last opened, and sessions waiting
+for a permission decision or an answer to an agent question. The Emacs board
+merges the local snapshot and every loaded remote snapshot into one global Needs
+attention queue above the machines. Each row keeps its host, so opening,
+dismissing, stopping or trashing it acts on the owning machine even while that
+machine is folded. Opening the session removes that machine's mark, and so does
 answering the last pending request; the inline `dismiss` button runs
-`zerostack --emacs-dismiss-attention <id>` to remove it without opening.
+`zerostack --emacs-dismiss-attention <id>` on the owning machine to remove it
+without opening.
 
 Projects are canonical Git repos, keyed by Git common dir. Project children are
 the worktrees Git reports for that repo and which still exist in the filesystem,
@@ -843,7 +848,7 @@ them, and `zerostack-notify-function` is the function that sends one message.
 The title comes from the last `session-title` event or status response, so a
 renamed or newly named session notifies and renames its buffer with the latest
 name. Pending permission requests and questions also keep the session in the
-board's Needs attention section until they are answered or opened.
+board's global Needs attention queue until they are answered or opened.
 
 Main entry points:
 
@@ -860,8 +865,10 @@ Main entry points:
 `emacs/zerostack.el` and run `M-x zerostack-board`. The board keeps a separate
 snapshot for each host. `g` refreshes all hosts asynchronously. If a host
 fails, its last snapshot stays visible with a stale marker and a **Retry**
-button. `TAB` folds or expands a machine. `j` and `o` include the host name
-in completion results for visible remote rows.
+button. `TAB` folds or expands a machine. The Needs attention queue is global
+across the local machine and every loaded host, so folding a machine leaves its
+attention rows in that queue above the machine trees. `j` and `o` include the
+host name in completion results for visible remote rows.
 
 - Press `c` on a machine to select a directory, even if it has no sessions.
   Press `c` on a workspace or worktree to start there directly.
@@ -905,7 +912,7 @@ Key bindings in `zerostack-board-mode`:
 | `g` | Refresh the board snapshot. |
 | `l` | [Sign in](#login-in-emacs) to a provider or MCP server on a selected machine. |
 | `S` | Prompt for a semantic search across saved conversations (requires the `veles` feature), then show asynchronously loaded results. `g` reruns the query in the results buffer; `RET` opens its session. |
-| `RET` | Open the item at point. Projects/worktrees open with `dired`; live sessions connect to their socket; inactive sessions start `zerostack --emacs --session <id>`. Subagent lists start collapsed; opening a child session uses its isolated workspace as `default-directory`. Needs-attention rows also have a clickable `dismiss` button. |
+| `RET` | Open the item at point. Projects/worktrees open with `dired`; live sessions connect to their socket; inactive sessions start `zerostack --emacs --session <id>`. Subagent lists start collapsed; opening a child session uses its isolated workspace as `default-directory`. Needs-attention rows are collected globally from every loaded machine and also have a clickable `dismiss` button. |
 | `c` | Create from the item at point. On a project, prompts for a branch/path/description, runs the local workspace `prepare` hook, and creates a worktree from `origin/HEAD`; the path defaults to `<repo>_<branch>`. The `hydrate` hook then runs without blocking in `*zerostack hydrate: <branch>*`. On a worktree, starts a new `zerostack --emacs` session with that worktree as `default-directory`. |
 | `p` | Persist a new default provider in zerostack config. The model is reset to that provider's configured/default model. |
 | `m` | Persist a new default model in zerostack config for the current default provider. |

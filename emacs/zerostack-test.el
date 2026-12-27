@@ -838,6 +838,87 @@
        (should (equal (plist-get opened :id) "attention-session"))
        (should (plist-get opened :attention))))))
 
+(ert-deftest zerostack-remote-board-global-needs-attention-queue ()
+  (zerostack-test--with-board-buffer
+   (let* ((local (zerostack-test--session-plist
+                  "local-attn" "Local ready" "2026-06-21T00:00:00Z" t))
+          (remote (zerostack-test--session-plist
+                   "remote-attn" "Remote ready" "2026-06-21T00:01:00Z" t))
+          (local-snapshot
+           `(zerostack-board
+             :version 1
+             :needs-attention (,local)
+             :projects nil
+             :loose-workspaces
+             ((:path "/local" :alive t :updated-at "2026-06-21T00:00:00Z"
+               :sessions (,local)))))
+          (machine
+           (make-zerostack-machine
+            :host "lab"
+            :snapshot
+            `(zerostack-board
+              :version 1
+              :needs-attention (,remote)
+              :projects nil
+              :loose-workspaces
+              ((:path "/remote" :alive t :updated-at "2026-06-21T00:01:00Z"
+                :sessions (,remote))))))
+          (zerostack-board--machines (list machine))
+          dismissed opened)
+     (cl-letf (((symbol-function 'zerostack-board-refresh)
+                (lambda () nil))
+               ((symbol-function 'call-process)
+                (lambda (&rest _) (ert-fail "remote row dismissed locally")))
+               ((symbol-function 'zerostack-board--remote-action)
+                (lambda (host args) (push (list host args) dismissed)))
+               ((symbol-function 'zerostack-board--open-session)
+                (lambda (item) (setq opened item))))
+       (zerostack-board--render local-snapshot)
+       (let ((text (buffer-string))
+             (headings 0)
+             (pos 0))
+         (while (string-match "needs attention" text pos)
+           (setq headings (1+ headings) pos (match-end 0)))
+         (should (= headings 1))
+         (should (string-match-p "\\[lab\\] Remote ready" text))
+         (should (string-match-p "Local ready" text))
+         (should (< (string-match "Remote ready" text)
+                    (string-match "Local ready" text))))
+       (goto-char (point-min))
+       (search-forward "Remote ready")
+       (backward-char)
+       (let ((item (zerostack-board--item-at-point)))
+         (should (equal (plist-get item :host) "lab"))
+         (should (plist-get item :attention)))
+       ;; A opens any host's attention row selected from the global queue.
+       (cl-letf (((symbol-function 'completing-read)
+                  (lambda (_prompt collection &rest _)
+                    (caar (cl-remove-if-not
+                           (lambda (candidate)
+                             (string-match-p "Remote ready" (car candidate)))
+                           collection)))))
+         (zerostack-board-open-attention))
+       (should (equal dismissed
+                      '(("lab" ("--emacs-dismiss-attention" "remote-attn")))))
+       (should (equal (plist-get opened :host) "lab"))
+       (should (equal (plist-get opened :id) "remote-attn"))
+       ;; Folding the machine hides its tree, not the global queue.
+       (setq zerostack-board--collapsed '("lab"))
+       (zerostack-board--render local-snapshot)
+       (let ((text (buffer-string))
+             (remote-rows 0)
+             (pos 0))
+         (while (string-match "Remote ready" text pos)
+           (setq remote-rows (1+ remote-rows) pos (match-end 0)))
+         (should (= remote-rows 1))
+         (should (string-match-p "\\[lab\\] Remote ready" text)))
+       ;; The queue still appears when only a remote snapshot has attention.
+       (setq zerostack-board--collapsed nil)
+       (zerostack-board--render
+        '(zerostack-board :version 1 :projects nil :loose-workspaces nil))
+       (should (string-match-p "needs attention" (buffer-string)))
+       (should (string-match-p "\\[lab\\] Remote ready" (buffer-string)))))))
+
 (ert-deftest zerostack-test-board-colors-open-thinking-session-yellow ()
   (let ((chat (generate-new-buffer " *zerostack-open-session*")))
     (unwind-protect

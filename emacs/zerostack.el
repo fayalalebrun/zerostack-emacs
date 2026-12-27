@@ -1612,6 +1612,7 @@ This may use SSH. It never runs checks or acknowledges findings."
     (zerostack-board--insert-config-controls snapshot)
     (insert "\n")
     (zerostack-board--insert-tracks snapshot)
+    (zerostack-board--insert-attention snapshot)
     (if (not zerostack-board--machines)
         (zerostack-board--insert-tree snapshot)
       (insert (propertize "TAB fold machine  ·  c on an SSH host selects a directory  ·  R restarts idle sessions on one machine\n"
@@ -1667,18 +1668,12 @@ This may use SSH. It never runs checks or acknowledges findings."
   (let* ((zerostack-board--snapshot snapshot)
          (zerostack-board--busy-parents
           (zerostack-board--busy-ancestors (zerostack-board--all-sessions)))
-         (needs-attention (plist-get (cdr snapshot) :needs-attention))
          (projects (plist-get (cdr snapshot) :projects))
          (loose-workspaces (plist-get (cdr snapshot) :loose-workspaces))
          (missing (plist-get (cdr snapshot) :missing-directories))
          (pinned-workspaces (unless zerostack--host (zerostack-board--pinned-workspaces snapshot)))
          (all-workspaces (append loose-workspaces pinned-workspaces)))
-    (when needs-attention
-      (insert (propertize "needs attention\n" 'face 'zerostack-heading-face))
-      (dolist (session needs-attention)
-        (zerostack-board--insert-attention-session session))
-      (insert "\n"))
-    (if (or needs-attention projects all-workspaces missing)
+    (if (or projects all-workspaces missing)
         (progn
           (dolist (project projects)
             (zerostack-board--insert-project project))
@@ -1917,14 +1912,59 @@ This may use SSH. It never runs checks or acknowledges findings."
       (apply #'zerostack-board--insert-load-more-inline load-more))
     (insert "\n")))
 
-(defun zerostack-board--insert-attention-session (session)
-  "Insert one SESSION that needs attention."
-  (let* ((cwd (or (plist-get session :cwd) ""))
+(defun zerostack-board--attention-before-p (a b)
+  "Return non-nil when attention entry A should sort before B."
+  (let* ((sa (plist-get a :session))
+         (sb (plist-get b :session))
+         (aa (and (plist-get sa :alive) t))
+         (ab (and (plist-get sb :alive) t))
+         (ta (or (plist-get sa :updated-at) ""))
+         (tb (or (plist-get sb :updated-at) ""))
+         (ia (or (plist-get sa :id) ""))
+         (ib (or (plist-get sb :id) ""))
+         (ha (or (plist-get a :host) ""))
+         (hb (or (plist-get b :host) "")))
+    (cond ((not (eq aa ab)) aa)
+          ((not (equal ta tb)) (string> ta tb))
+          ((not (equal ia ib)) (string< ia ib))
+          (t (string< ha hb)))))
+
+(defun zerostack-board--attention-entries (snapshot)
+  "Return attention entries from local SNAPSHOT and loaded remote machines.
+Each entry is a plist with :host and :session.  Local entries use a nil host."
+  (let (entries)
+    (dolist (machine (cons (make-zerostack-machine :snapshot snapshot)
+                           zerostack-board--machines))
+      (let ((host (zerostack-machine-host machine))
+            (data (zerostack-machine-snapshot machine)))
+        (when (and data (eq (car-safe data) 'zerostack-board))
+          (dolist (session (plist-get (cdr data) :needs-attention))
+            (when (listp session)
+              (push (list :host host :session session) entries))))))
+    (sort entries #'zerostack-board--attention-before-p)))
+
+(defun zerostack-board--insert-attention (snapshot)
+  "Insert the global Needs attention queue from SNAPSHOT and remote machines."
+  (let ((entries (zerostack-board--attention-entries snapshot)))
+    (when entries
+      (insert (propertize "needs attention\n" 'face 'zerostack-heading-face))
+      (dolist (entry entries)
+        (zerostack-board--insert-attention-session
+         (plist-get entry :session)
+         (plist-get entry :host)))
+      (insert "\n"))))
+
+(defun zerostack-board--insert-attention-session (session &optional host)
+  "Insert one SESSION that needs attention, tagged with its HOST."
+  (let* ((zerostack--host host)
+         (cwd (or (plist-get session :cwd) ""))
          (title (zerostack-board--one-line (plist-get session :title)))
          (display-title (if (string-empty-p title) "(untitled)" title))
          (item (plist-put (zerostack-board--session-item session cwd) :attention t))
          (start (point)))
-    (insert (format "    %s  %s  " display-title cwd))
+    (insert (format "    %s%s  %s  "
+                    (if host (format "[%s] " host) "")
+                    display-title cwd))
     (add-text-properties
      start (point)
      `(mouse-face highlight
