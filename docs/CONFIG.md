@@ -171,11 +171,23 @@ launcher uses `systemd-run`. Otherwise, it starts a separate process group.
 Host policy can stop these processes at logout.
 
 On x86-64 and ARM64 Linux, the repository's Nix development shell builds a
-static musl executable by default. If both machines use the same CPU
-architecture, leave `remote-binary` unset. The remote host does not need Nix.
-If you use a different local build that needs unavailable shared libraries,
-set `remote-binary` to the absolute path of a compatible local executable of
-the same version. See [Remote sessions](COMMANDS.md#remote-sessions-in-emacs).
+static musl executable by default. There is no `flake.nix`; run commands in the
+shell with `nix develop --file shell.nix` or `nix-shell`. Install and verify the
+binary with:
+
+```bash
+nix develop --file shell.nix --command cargo install --path . --debug
+nix develop --file shell.nix --command bash scripts/test-static-install.sh
+```
+
+If both machines use the same CPU architecture, leave `remote-binary` unset. The
+remote host does not need Nix. A binary built outside the development shell is
+dynamically linked against the build machine's glibc and Nix store; the upload
+succeeds, but the remote cannot execute it because its loader is missing, and
+the board shows the host as unreachable. If you use a different local build that
+needs unavailable shared libraries, set `remote-binary` to the absolute path of
+a compatible static local executable of the same version. See
+[Remote sessions](COMMANDS.md#remote-sessions-in-emacs).
 
 ## Project-local config
 

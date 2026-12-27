@@ -102,6 +102,14 @@ nix develop --file shell.nix --command bash scripts/test-static-install.sh
 The shell keeps the native target on macOS. Outside the shell, Cargo uses
 its usual target. An explicit `--target` overrides the shell default.
 
+On Linux, a binary built or installed outside the development shell is
+dynamically linked against the build machine's glibc and Nix store. The Emacs
+board's `emacs-remote` command uploads that local binary to remote hosts, where
+it fails to start because the ELF loader is missing, and the board marks the
+host unreachable. Install from the development shell and run
+`scripts/test-static-install.sh`; see
+[SSH hosts for the Emacs board](docs/CONFIG.md#ssh-hosts-for-the-emacs-board).
+
 ### Cargo
 
 The default build includes all Zerostack features. To select a subset, use
@@ -266,7 +274,7 @@ available only when explicitly opened via an artifact link, `C-c C-o`, or the
 latest-artifact command menu action:
 
 ```bash
-nix develop --no-write-lock-file -c emacs --batch -Q -L emacs -l zerostack -l zerostack-test -f ert-run-tests-batch-and-exit
+nix develop --file shell.nix --command emacs --batch -Q -L emacs -l zerostack -l zerostack-test -f ert-run-tests-batch-and-exit
 ```
 
 The ERT suite covers the command menu, attachment UI, board rendering/actions, every

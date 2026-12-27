@@ -900,6 +900,21 @@ session uses this executable. Attaching to a live session does not upgrade it.
 Older copies stay in place because running workers can launch child processes
 from them. Do not remove a copy that a worker still uses.
 
+The uploaded executable must run on the target. On Linux, install it from the
+repository's development shell (`nix develop --file shell.nix`; there is no
+`flake.nix`) so it is a static musl binary, then verify it:
+
+```bash
+nix develop --file shell.nix --command cargo install --path . --debug
+nix develop --file shell.nix --command bash scripts/test-static-install.sh
+```
+
+Building with `cargo install` outside the dev shell produces a dynamically
+linked glibc binary. The upload succeeds, but the remote fails to execute it
+with `not found`, and the board reports that host as unreachable. Alternatively
+point `board.remote-binary` at a compatible static build (see
+[SSH hosts for the Emacs board](CONFIG.md#ssh-hosts-for-the-emacs-board)).
+
 The chat uses an SSH pipe to the remote session socket. Closing the buffer
 closes the pipe, not the daemon. If SSH disconnects, refresh the board and
 open the session again. After a launch timeout, refresh before retrying: the
@@ -1003,7 +1018,7 @@ The Nix dev shell includes Emacs with SVG image support plus TeX/dvisvgm tooling
 Run client tests with:
 
 ```bash
-nix develop --no-write-lock-file -c emacs --batch -Q -L emacs -l zerostack -l zerostack-test -f ert-run-tests-batch-and-exit
+nix develop --file shell.nix --command emacs --batch -Q -L emacs -l zerostack -l zerostack-test -f ert-run-tests-batch-and-exit
 ```
 
 Those ERT tests exercise all client-side outbound protocol commands, every
