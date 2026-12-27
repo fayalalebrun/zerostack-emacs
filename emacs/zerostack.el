@@ -5684,7 +5684,7 @@ _F_ fork        _/_ all commands                          _b_ login
                                (or (plist-get plist :lines) nil)))
     ('session-prepend
      (zerostack--queue-prepend-lines (or (plist-get plist :lines) nil)))
-    ((or 'user-render 'assistant-render 'reasoning-render 'tool-render 'error-render 'retry-render)
+    ((or 'user-render 'assistant-render 'reasoning-render 'tool-render 'error-render 'retry-render 'notice-render)
      (when (memq (plist-get plist :type)
                  '(user-render assistant-render reasoning-render tool-render retry-render))
        (zerostack--set-thinking t)

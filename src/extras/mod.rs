@@ -37,6 +37,8 @@ pub mod image_validate;
 #[cfg(feature = "multimodal")]
 pub mod multimodal;
 
+pub mod memory;
+
 pub mod status_signals;
 
 pub(crate) mod truncate;

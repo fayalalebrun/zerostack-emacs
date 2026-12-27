@@ -569,6 +569,10 @@ pub struct Session {
     /// as UI rows, count it as a new turn, or serialize it to a transcript.
     #[serde(skip)]
     pub btw_history: Option<std::sync::Arc<Vec<rig::completion::Message>>>,
+    /// Hindsight memory state: the injected section body, the messages waiting
+    /// for write-back, and what the server supports. Absent until memory is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hindsight: Option<crate::extras::memory::MemoryState>,
 }
 
 fn encode_url(value: &str) -> String {
@@ -721,6 +725,7 @@ impl Session {
             service_tier: None,
             overhead_tokens: 0,
             btw_history: None,
+            hindsight: None,
         }
     }
 
@@ -1458,6 +1463,11 @@ impl Session {
         // Compaction reindexes messages, so the calibration anchor no longer
         // lines up. Drop it; the next completed turn re-anchors.
         self.reset_calibration();
+        // A compaction counts as a new session start: the model lost what it
+        // was shown, so the next prompt asks memory again.
+        if let Some(memory) = self.hindsight.as_mut() {
+            memory.on_compaction();
+        }
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
     }
 }

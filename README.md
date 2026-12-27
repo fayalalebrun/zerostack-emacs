@@ -27,6 +27,7 @@ Minimal coding agent written in Rust, inspired by [pi](https://pi.dev/docs/lates
 - **Named sessions**: `--name` and `M-x zerostack-rename` label a session; listings and the Emacs board show the label, and `--session` accepts it
 - **[Layered configuration](docs/CONFIG.md#configuration-layers)**: deploy shared defaults in `/etc/zerostack/config.toml`, keep personal and project overrides separate, and check their origins with `zerostack config sources`
 - **Status signals**: run-state events (`start`, `stop`, permission waits) over a Unix socket ([docs/STATUS_SIGNALS.md](docs/STATUS_SIGNALS.md))
+- **Hindsight memory**: persistent sessions share the Hindsight coding-agent memory bank with Claude Code, Codex and opencode, configured only in `~/.hindsight/coding-agent.json` ([docs/CONFIG.md](docs/CONFIG.md#hindsight-memory))
 
 ## Installation
 

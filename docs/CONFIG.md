@@ -1058,6 +1058,81 @@ compare against a clock it reads from a tool.
 Zerostack does not save these developer messages in the session. A new turn
 uses its own budget. Other reasoning efforts send no persistent instructions.
 
+## Hindsight memory
+
+Persistent Emacs sessions can read and write
+[Hindsight](https://hindsight.ai) coding-agent memory. Zerostack has no memory
+settings of its own: it reads the shared coding-agent configuration at
+`~/.hindsight/coding-agent.json` (or the file `HINDSIGHT_CONFIG` names), the
+same one the Hindsight plugin uses for Claude Code, Codex and opencode, so the
+bank is shared across agents on a repository.
+
+Layers, later wins per field: built-in defaults, `HINDSIGHT_*` environment
+variables (fallback for containers and CI), the file's top level, its
+`harnesses.zerostack` section, its `paths.<prefix>` section for the working
+directory (longest prefix wins) and its `banks.<bank id>` section. There is
+deliberately no project-local memory config: a repository cannot steer memory
+by carrying a file.
+
+What the daemon does:
+
+- **First prompt of a session** — one synthesized `reflect` over the bank with
+the prompt as the goal (`autoInject: "reflect"`, the default), bounded by
+`reflectTimeoutMs` (default 15 s). On a failed or timed-out reflect it falls
+back to a raw recall within `injectTimeoutMs` (default 5 s). `autoInject:
+"recall"` skips the synthesis; `"none"` disables automatic injection;
+`"pages"` behaves as `"recall"` and `"thoughts"` as `"reflect"` here.
+- **The injected block** arrives as the hidden, fingerprinted
+`<hindsight_memory>` context section: it states its provenance, tells the model
+to ignore memory that does not apply, that the record never assigns work, and
+to attribute what it uses. It is sent once and re-emitted after compaction,
+which resets the session to its first prompt.
+- **Later prompts** do not fetch again unless `autoInjectEveryTurns` is set for
+a `recall` source.
+- **Turn end** writes the user prompt and the final assistant reply back to
+the bank, in the background: through the sessions API
+(`POST /v1/default/banks/{bank}/sessions/{id}`) as the same
+`conversation:<session id>` document the plugin writes, or as one append-mode
+retain to `/memories` when the server predates sessions (404/405) or
+`sessionsApi` is false. `retainSessions: false` stops the write-back only;
+recall keeps working. A server with no session API is remembered per session,
+and pending messages persist on the session until a write-back succeeds.
+- **Skipped sessions** — `btw` chats, `task` subagents, read-only attach servers
+and `--no-session` runs neither inject memory nor write it back.
+
+Shared settings read from the file (all optional): `apiUrl` (default
+`https://api.hindsight.ai`; keyless Cloud stays off), `apiToken`, `apiTokenEnv`,
+`apiHeaders`, `serverMode` (`daemon` derives `http://127.0.0.1:{apiPort}`),
+`apiPort`, `disabled`, `bankId`, `dynamicBankId`, `bankIdTemplate` (default
+`coding-agent::{gitProject}`), `mapPathToBank`, `resolveWorktrees` (default
+true), `optInOnly`, `optInPaths`, `requireGitRepo`, `autoInject`,
+`autoInjectEveryTurns`, `reflectTimeoutMs`, `injectTimeoutMs`, `reflectBudget`,
+`recallOptions`, `recallTags`, `recallTagsMatch`, `retainTags`, `retainContext`,
+`sessionsApi` (default true) and `retainSessions` (default true). A
+`harnesses.zerostack` section overrides any of them for zerostack alone.
+
+Bank ids follow the repository: `<template>` with `{gitProject}` (worktree-aware
+main-repository name, so linked worktrees share one bank), `{project}`,
+`{harness}` (`zerostack`), `{channel}`, `{user}`, `{gitOwner}`,
+`{gitRepoFullName}` and `{repoUrl}`; unknown placeholders become `unknown`. A
+probe that fails skips the session instead of guessing a bank. `retainTags`
+supports the same placeholders; `source:` and `harness:` prefixes are reserved
+for the built-in `source:chat` and `harness:zerostack` attribution.
+
+Zerostack does not seed a cold bank from git history, run the codebase survey,
+or register the `hindsight_*` page tools: another agent using the same bank
+keeps those current, and zerostack's own write-back grows it.
+
+A shared config that exists never fails silently. When memory cannot run for
+a session — invalid JSON, `disabled`, keyless Cloud, `optInOnly` excluding the
+directory, `requireGitRepo` outside a repository, a failed git probe, no
+derivable bank, or both `autoInject` and `retainSessions` off — the daemon
+appends one muted transcript line saying why, and repeats it only if the
+reason changes. A failed memory request (unreachable server, rejected token,
+timeout) shows the same kind of line with the error. A directory with no
+shared config stays silent, as do `btw` chats, subagents, read-only attaches
+and `--no-session` runs.
+
 ## Interactive HTML in Emacs
 
 HTML is on by default in graphical Emacs with WebKit xwidgets. It runs

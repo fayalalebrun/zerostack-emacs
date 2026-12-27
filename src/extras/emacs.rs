@@ -110,6 +110,9 @@ mod imp {
         track_clients: Mutex<Vec<mpsc::Sender<String>>>,
         track_ack: tokio::sync::Notify,
         tool_render_lock: Mutex<()>,
+        /// Serializes Hindsight write-back so one turn's append is not repeated
+        /// while the previous one is in flight.
+        memory_writeback: Mutex<()>,
         activity: Mutex<ActivityState>,
         client: Mutex<AnyClient>,
         cli: Cli,
@@ -166,6 +169,8 @@ mod imp {
         active_response: Option<(u64, String)>,
         last_error: Option<String>,
         finalizing: bool,
+        /// Last Hindsight notice shown to this session, so it is not repeated.
+        hindsight_notice: Option<String>,
     }
 
     fn session_activity(mutable: &MutableState) -> &'static str {
@@ -961,6 +966,7 @@ mod imp {
             track_clients: Mutex::default(),
             track_ack: tokio::sync::Notify::new(),
             tool_render_lock: Mutex::new(()),
+            memory_writeback: Mutex::new(()),
             activity: Mutex::new(ActivityState::default()),
             client: Mutex::new(client),
             cli,
@@ -998,6 +1004,7 @@ mod imp {
                 active_response: None,
                 last_error: None,
                 finalizing: false,
+                hindsight_notice: None,
             }),
             read_only,
             btw,
@@ -3494,6 +3501,147 @@ mod imp {
         Some(sections)
     }
 
+    enum SessionMemory {
+        Active(crate::extras::memory::Memory),
+        Silent,
+        Unavailable(String),
+    }
+
+    /// Resolve Hindsight memory for this session, saying why when configured
+    /// memory cannot be used.
+    ///
+    /// `btw` chats, subagent child sessions, read-only attach servers and
+    /// ephemeral (`--no-session`) runs do not touch memory: their conversation
+    /// is not the one the bank should remember, and they stay silent.
+    async fn session_memory(server: &Server) -> SessionMemory {
+        if !server.cli.emacs || server.btw || server.read_only || server.cli.no_session {
+            return SessionMemory::Silent;
+        }
+        let cwd = {
+            let session = server.session.lock().await;
+            if session.parent_session_id.is_some() {
+                return SessionMemory::Silent;
+            }
+            session.working_dir.to_string()
+        };
+        match crate::extras::memory::Memory::availability(&cwd) {
+            crate::extras::memory::Availability::Active(memory) => SessionMemory::Active(memory),
+            crate::extras::memory::Availability::NotConfigured => SessionMemory::Silent,
+            crate::extras::memory::Availability::Unavailable(reason) => {
+                SessionMemory::Unavailable(reason.notice())
+            }
+        }
+    }
+
+    /// Show a one-line notice in the transcript when it is new, so configured
+    /// memory that never runs is not silent.
+    async fn announce_memory_notice(server: &Server, turn: u64, notice: String) {
+        {
+            let mut mutable = server.mutable.lock().await;
+            if mutable.hindsight_notice.as_deref() == Some(notice.as_str()) {
+                return;
+            }
+            mutable.hindsight_notice = Some(notice.clone());
+        }
+        server
+            .append_lines(
+                "notice-render",
+                turn,
+                vec![WireLine::new(notice, "zs-muted")],
+            )
+            .await;
+    }
+
+    /// Ask Hindsight for the memory section body to apply for this prompt.
+    /// The second value is a notice for a failed request, when one happened.
+    async fn memory_section_body(
+        server: &Server,
+        memory: &crate::extras::memory::Memory,
+        prompt: &str,
+    ) -> (Option<String>, Option<String>) {
+        let (source, cached) = {
+            let mut session = server.session.lock().await;
+            let state = session.hindsight.get_or_insert_with(Default::default);
+            match crate::extras::memory::take_turn(
+                state,
+                memory.settings.auto_inject,
+                memory.settings.auto_inject_every_turns,
+            ) {
+                Some(source) => (Some(source), None),
+                // The section keeps being supplied so the world-state diff sees
+                // it unchanged instead of announcing a removal.
+                None => (None, state.body.clone()),
+            }
+        };
+        let Some(source) = source else {
+            return (cached, None);
+        };
+        let outcome = crate::extras::memory::fetch(memory, prompt, source).await;
+        let failure = match &outcome {
+            crate::extras::memory::FetchOutcome::Failed(error) => {
+                Some(crate::extras::memory::failure_notice(error))
+            }
+            _ => None,
+        };
+        let mut session = server.session.lock().await;
+        let state = session.hindsight.get_or_insert_with(Default::default);
+        (
+            crate::extras::memory::record_fetch(state, source, outcome),
+            failure,
+        )
+    }
+
+    /// Write this turn's messages back to the bank in the background.
+    fn spawn_memory_writeback(server: Arc<Server>) {
+        tokio::spawn(async move {
+            let memory = match session_memory(&server).await {
+                SessionMemory::Active(memory) => memory,
+                _ => return,
+            };
+            if !memory.settings.retain_sessions {
+                return;
+            }
+            let Ok(_guard) = server.memory_writeback.try_lock() else {
+                return;
+            };
+            let batch = {
+                let session = server.session.lock().await;
+                session.hindsight.as_ref().and_then(|state| {
+                    (!state.pending.is_empty()).then(|| {
+                        (
+                            session.id.to_string(),
+                            state.pending.clone(),
+                            state.sessions_unsupported,
+                        )
+                    })
+                })
+            };
+            let Some((session_id, pending, sessions_unsupported)) = batch else {
+                return;
+            };
+            match crate::extras::memory::writeback(
+                &memory,
+                &session_id,
+                &pending,
+                sessions_unsupported,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let mut session = server.session.lock().await;
+                    if let Some(state) = session.hindsight.as_mut() {
+                        state.sessions_unsupported = outcome.sessions_unsupported;
+                        state.clear_delivered(&outcome.delivered);
+                    }
+                    if !server.cli.no_session {
+                        let _ = crate::session::storage::save_session(&session);
+                    }
+                }
+                Err(error) => tracing::debug!("hindsight write-back failed: {error}"),
+            }
+        });
+    }
+
     /// Connect the configured MCP servers on first use.
     ///
     /// Sections are assembled before the agent is built, and the handshake is
@@ -4053,6 +4201,7 @@ mod imp {
                 None
             }
         };
+        spawn_memory_writeback(server.clone());
         let active_before_cleanup = server.sandbox.active_group_count();
         if active_before_cleanup > 0 {
             server.sandbox.kill_active();
@@ -4138,7 +4287,25 @@ mod imp {
         .await;
         #[cfg(feature = "mcp")]
         ensure_mcp_connected(&server).await;
-        let sections = session_sections(&server).await;
+        let memory = match session_memory(&server).await {
+            SessionMemory::Active(memory) => Some(memory),
+            SessionMemory::Unavailable(notice) => {
+                announce_memory_notice(&server, turn, notice).await;
+                None
+            }
+            SessionMemory::Silent => None,
+        };
+        let (memory_body, memory_failure) = match &memory {
+            Some(memory) => memory_section_body(&server, memory, &text).await,
+            None => (None, None),
+        };
+        if let Some(notice) = memory_failure {
+            announce_memory_notice(&server, turn, notice).await;
+        }
+        let mut sections = session_sections(&server).await;
+        if let (Some(sections), Some(body)) = (&mut sections, memory_body) {
+            sections.push(crate::extras::memory::section(body));
+        }
         let (history, user_index, mut assistant_index, attachments, audio_note) = {
             let mut session = server.session.lock().await;
             if let Some(sections) = &sections {
@@ -4155,6 +4322,12 @@ mod imp {
                 (history, media)
             };
             session.add_message(MessageRole::User, &text);
+            if memory.is_some() {
+                session
+                    .hindsight
+                    .get_or_insert_with(Default::default)
+                    .record("user", &text);
+            }
             #[cfg(feature = "multimodal")]
             {
                 let session_id = session.id.clone();
@@ -4928,6 +5101,12 @@ mod imp {
                             reasoning,
                             Some(provider_usage),
                         );
+                        if memory.is_some() {
+                            session
+                                .hindsight
+                                .get_or_insert_with(Default::default)
+                                .record("assistant", &response);
+                        }
                         let billable_input_tokens = usage.billable_input_tokens();
                         let billable_output_tokens = usage.billable_output_tokens();
                         session.total_input_tokens = session
@@ -9686,6 +9865,7 @@ mod imp {
                 active_response: None,
                 last_error: None,
                 finalizing: false,
+                hindsight_notice: None,
             };
 
             assert!(!should_report_agent_ended(&mutable, 1));
@@ -11360,6 +11540,38 @@ mod imp {
         }
 
         #[tokio::test]
+        async fn memory_notice_is_announced_once_until_it_changes() {
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let mut events = server.events.subscribe();
+
+            announce_memory_notice(&server, 1, "Hindsight memory: off".to_string()).await;
+            let event = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.contains(":type notice-render"), "{event}");
+            assert!(event.contains("Hindsight memory: off"), "{event}");
+            assert!(event.contains(":face zs-muted"), "{event}");
+
+            // The same notice is not repeated on the next prompt.
+            announce_memory_notice(&server, 2, "Hindsight memory: off".to_string()).await;
+            assert!(
+                timeout(Duration::from_millis(100), events.recv())
+                    .await
+                    .is_err()
+            );
+
+            // A changed reason is shown.
+            announce_memory_notice(&server, 3, "Hindsight memory: other".to_string()).await;
+            let event = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.contains("Hindsight memory: other"), "{event}");
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+        #[tokio::test]
         async fn question_request_marks_attention_until_answered() {
             let (server, registration, listener) = test_server(Arc::default());
             drop(listener);
@@ -12179,6 +12391,7 @@ mod imp {
                 track_clients: Mutex::default(),
                 track_ack: tokio::sync::Notify::new(),
                 tool_render_lock: Mutex::new(()),
+                memory_writeback: Mutex::new(()),
                 activity: Mutex::new(ActivityState::default()),
                 client: Mutex::new(client),
                 cli: Cli {
@@ -12222,6 +12435,7 @@ mod imp {
                     active_response: None,
                     last_error: None,
                     finalizing: false,
+                    hindsight_notice: None,
                 }),
                 read_only,
                 btw: false,

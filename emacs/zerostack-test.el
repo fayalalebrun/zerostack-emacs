@@ -5008,6 +5008,18 @@ postMessage({zsControl:steps.shift()},'*');
             (should-not (process-get proc 'login-buffer)))
         (when (buffer-live-p login) (kill-buffer login))
         (delete-process proc)))))
+
+(ert-deftest zerostack-test-notice-render-appends-a-muted-line ()
+  (zerostack-test--with-buffer
+    (zerostack--handle-event
+     '(:type notice-render :turn 1 :replace-from 0
+       :lines ((:text "Hindsight memory is configured but off" :face zs-muted))))
+    (should (string-prefix-p
+             "Hindsight memory is configured but off\n"
+             (buffer-string)))
+    (should (eq (get-text-property (point-min) 'face) 'zerostack-muted-face))
+    (should-not zerostack--thinking)))
+
 (provide 'zerostack-test)
 
 ;;; zerostack-test.el ends here
