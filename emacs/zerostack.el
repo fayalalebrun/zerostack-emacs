@@ -59,6 +59,14 @@ snapshot already contains the directory as a project, worktree, workspace, or
 session cwd."
   :type '(repeat directory))
 
+(defcustom zerostack-board-folds-file nil
+  "File used to persist board fold state.
+Nil uses `board-folds.json' in the zerostack data directory.  Set it to
+`none' to disable persistence."
+  :type '(choice (const :tag "Default location" nil)
+                 (const :tag "Disable persistence" none)
+                 file))
+
 (defcustom zerostack-auctex-preview t
   "When non-nil, render LaTeX spans in place with AUCTeX helpers.
 
@@ -239,7 +247,9 @@ math macros while keeping the original LaTeX source and artifact link intact."
 
 (defun zerostack-board--bind-keys (map)
   (set-keymap-parent map special-mode-map)
-  (define-key map (kbd "TAB") #'zerostack-board-toggle-machine)
+  (define-key map (kbd "TAB") #'zerostack-board-toggle)
+  (define-key map (kbd "<backtab>") #'zerostack-board-toggle-all)
+  (define-key map (kbd "S-TAB") #'zerostack-board-toggle-all)
   (define-key map (kbd "g") #'zerostack-board-refresh)
   (define-key map (kbd "S") #'zerostack-board-search-sessions)
   (define-key map (kbd "j") #'zerostack-board-jump)
@@ -345,7 +355,13 @@ bind this to a recording function instead of running `notify-send'.")
 
 (cl-defstruct zerostack-machine host snapshot process error)
 (defvar-local zerostack-board--machines nil)
-(defvar-local zerostack-board--collapsed nil)
+(defvar-local zerostack-board--folds nil)
+(defvar-local zerostack-board--depth nil)
+(defvar zerostack-board--forced-fold nil)
+(defvar-local zerostack-board--session-cache nil
+  "Cache of sessions and subagent children for the current snapshot.")
+(defvar-local zerostack-board--chat-buffer-cache nil
+  "Render-local index of open chat buffers by session and socket.")
 (defvar-local zerostack-board--snapshot nil)
 (defvar-local zerostack-board--show-completed nil)
 (defvar-local zerostack-board--fetch-function nil)
@@ -805,6 +821,7 @@ The root is resolved with Projectile when available, then `project.el', then
   (when (file-remote-p default-directory)
     (setq-local default-directory (expand-file-name "~" "/")))
   (setq-local zerostack-board--session-limits (make-hash-table :test 'equal))
+  (zerostack-board--load-folds)
   (setq-local revert-buffer-function #'zerostack-board--revert))
 
 (defun zerostack-board--revert (_ignore-auto _noconfirm)
@@ -831,6 +848,151 @@ The root is resolved with Projectile when available, then `project.el', then
     (if (or (not key) (eobp))
         (zerostack--goto-line-column line column)
       (move-to-column column))))
+
+(defun zerostack-board--folds-file ()
+  "Return the file used to persist board folds, or nil when disabled."
+  (cond
+   ((eq zerostack-board-folds-file 'none) nil)
+   ((null zerostack-board-folds-file)
+    (expand-file-name "board-folds.json" (zerostack-board--data-dir)))
+   (t (expand-file-name zerostack-board-folds-file))))
+
+(defun zerostack-board--load-folds ()
+  "Load persisted board fold state for the current buffer."
+  (setq-local zerostack-board--folds (make-hash-table :test 'equal))
+  (setq-local zerostack-board--depth nil)
+  (let ((file (zerostack-board--folds-file)))
+    (when (and file (file-readable-p file))
+      (condition-case nil
+          (let* ((json (with-temp-buffer
+                         (insert-file-contents file)
+                         (json-parse-string (buffer-string)
+                                            :object-type 'hash-table
+                                            :null-object nil :false-object nil)))
+                 (depth (gethash "depth" json))
+                 (folds (gethash "folds" json)))
+            (when (and (integerp depth) (<= 1 depth 3))
+              (setq-local zerostack-board--depth depth))
+            (when (hash-table-p folds)
+              (maphash
+               (lambda (key value)
+                 (when (member value '("folded" "children" "subtree"))
+                   (puthash key (intern value) zerostack-board--folds)))
+               folds)))
+        (error nil)))))
+
+(defun zerostack-board--save-folds ()
+  "Persist the current board folds and depth."
+  (let ((file (zerostack-board--folds-file)))
+    (when file
+      (let ((dir (file-name-directory file)))
+        (when dir (make-directory dir t)))
+      (let ((folds (make-hash-table :test 'equal)))
+        (when (hash-table-p zerostack-board--folds)
+          (maphash (lambda (key value)
+                     (puthash key (symbol-name value) folds))
+                   zerostack-board--folds))
+        (condition-case nil
+            (write-region
+             (json-serialize
+              (if zerostack-board--depth
+                  (list :depth zerostack-board--depth :folds folds)
+                (list :folds folds)))
+             nil file nil 'silent)
+          (error nil))))))
+
+(defun zerostack-board--ensure-folds ()
+  (unless (hash-table-p zerostack-board--folds)
+    (setq-local zerostack-board--folds (make-hash-table :test 'equal)))
+  zerostack-board--folds)
+
+(defun zerostack-board--fold-key (type host &optional identity)
+  "Return the fold key for TYPE on HOST with optional IDENTITY."
+  (format "%s|%s|%s" (or host "local") type (or identity "")))
+
+(defun zerostack-board--machine-fold-key (host)
+  (zerostack-board--fold-key "machine" host))
+
+(defun zerostack-board--fold-state (key)
+  (and (hash-table-p zerostack-board--folds)
+       (gethash key zerostack-board--folds)))
+
+(defun zerostack-board--set-fold (key state)
+  "Set KEY's explicit fold state to STATE, or clear it when nil."
+  (let ((folds (zerostack-board--ensure-folds)))
+    (if state (puthash key state folds) (remhash key folds)))
+  (zerostack-board--save-folds))
+
+(defun zerostack-board--depth-fold (kind depth)
+  (pcase kind
+    ('machine (if (>= depth 1) 'open 'folded))
+    ('project (if (>= depth 2) 'open 'folded))
+    ('worktree (if (>= depth 3) 'open 'folded))
+    ('workspace (if (>= depth 3) 'open 'folded))
+    ('subagents (if (>= depth 3) 'open 'folded))
+    (_ 'open)))
+
+(defun zerostack-board--effective-fold (key kind &optional auto)
+  "Return the effective fold mode for KEY of KIND.
+AUTO means the legacy auto-collapse behavior applies when nothing else does.
+An explicit node state takes precedence over an ancestor's forced state."
+  (cond
+   ((zerostack-board--fold-state key))
+   ((eq zerostack-board--forced-fold 'folded) 'folded)
+   ((eq zerostack-board--forced-fold 'subtree) 'subtree)
+   ((integerp zerostack-board--depth)
+    (zerostack-board--depth-fold kind zerostack-board--depth))
+   (auto 'auto)
+   (t 'open)))
+
+(defun zerostack-board--fold-glyph (mode)
+  (pcase mode
+    ((or 'folded 'auto) "▸")
+    ((or 'open 'children 'subtree) "▾")
+    (_ " ")))
+
+(defun zerostack-board--children-forced (mode)
+  (pcase mode
+    ('children 'folded)
+    ('subtree 'subtree)
+    (_ nil)))
+
+(defun zerostack-board--summarize-sessions (sessions &optional noun)
+  "Return a compact summary of SESSIONS."
+  (let ((noun (or noun "session"))
+        (total 0) (live 0) (waiting 0) (running 0))
+    (dolist (session sessions)
+      (setq total (1+ total))
+      (when (plist-get session :alive)
+        (setq live (1+ live))
+        (pcase (plist-get session :activity)
+          ((or "waiting-permission" "waiting-input")
+           (setq waiting (1+ waiting)))
+          ("running" (setq running (1+ running))))))
+    (concat (format "%d %s%s" total noun (if (= total 1) "" "s"))
+            (if (> live 0) (format " · %d live" live) "")
+            (if (> waiting 0) (format " · %d waiting" waiting) "")
+            (if (> running 0) (format " · %d running" running) ""))))
+
+(defun zerostack-board--sessions-of-groups (groups)
+  "Return all sessions in GROUPS."
+  (apply #'append
+         (mapcar (lambda (group) (plist-get group :sessions)) groups)))
+
+(defun zerostack-board--sessions-of-projects (projects)
+  "Return all sessions in PROJECTS."
+  (apply #'append
+         (mapcar (lambda (project)
+                   (zerostack-board--sessions-of-groups
+                    (plist-get project :worktrees)))
+                 projects)))
+
+(defun zerostack-board--subagent-mode (session)
+  (let* ((id (plist-get session :id))
+         (fold-key (zerostack-board--fold-key "subagents" zerostack--host id))
+         (limit-key (format "subagents:%s" id))
+         (auto (not (zerostack-board--session-limit-set-p limit-key))))
+    (zerostack-board--effective-fold fold-key 'subagents auto)))
 
 (defun zerostack-board--machine (host)
   (cl-find host zerostack-board--machines :key #'zerostack-machine-host :test #'equal))
@@ -1603,10 +1765,13 @@ This may use SSH. It never runs checks or acknowledges findings."
   "Render board SNAPSHOT as a tree."
   (unless (eq (car-safe snapshot) 'zerostack-board)
     (error "not a zerostack board snapshot: %S" snapshot))
-  (let ((inhibit-read-only t))
+  (let ((inhibit-read-only t)
+        (zerostack-board--forced-fold nil))
+    (setq-local zerostack-board--session-cache nil)
+    (setq-local zerostack-board--chat-buffer-cache nil)
     (erase-buffer)
     (insert (propertize "zerostack board\n" 'face 'zerostack-heading-face))
-    (insert (propertize "g refresh, l login, S search sessions, j jump, o open, A attention, RET open, c create, d describe, R restart idle, s stop, x trash\n" 'face 'zerostack-muted-face))
+    (insert (propertize "g refresh, l login, S search sessions, j jump, o open, A attention, TAB fold, RET open, c create, d describe, R restart idle, s stop, x trash\n" 'face 'zerostack-muted-face))
     (when zerostack-board--machines
       (insert (propertize "Local defaults  " 'face 'zerostack-muted-face)))
     (zerostack-board--insert-config-controls snapshot)
@@ -1615,7 +1780,7 @@ This may use SSH. It never runs checks or acknowledges findings."
     (zerostack-board--insert-attention snapshot)
     (if (not zerostack-board--machines)
         (zerostack-board--insert-tree snapshot)
-      (insert (propertize "TAB fold machine  ·  c on an SSH host selects a directory  ·  R restarts idle sessions on one machine\n"
+      (insert (propertize "TAB fold · S-TAB all · C-u TAB expands a subtree · C-u 1/2/3 depth  ·  c on an SSH host selects a directory  ·  R restarts idle sessions on one machine\n"
                           'face 'zerostack-muted-face))
       (zerostack-board--insert-machine (make-zerostack-machine :snapshot snapshot))
       (mapc #'zerostack-board--insert-machine zerostack-board--machines))))
@@ -1624,20 +1789,24 @@ This may use SSH. It never runs checks or acknowledges findings."
   (let* ((zerostack--host (zerostack-machine-host machine))
          (snapshot (zerostack-machine-snapshot machine))
          (err (zerostack-machine-error machine))
-         (folded (member zerostack--host zerostack-board--collapsed))
+         (fold-key (zerostack-board--machine-fold-key zerostack--host))
+         (mode (zerostack-board--effective-fold fold-key 'machine nil))
+         (folded (eq mode 'folded))
+         (glyph (zerostack-board--fold-glyph mode))
+         (fold-prop (list :key fold-key :kind 'machine :mode mode :children t))
          (start (point)))
     (insert "\n")
     (zerostack-board--insert-row
-     (format "%s %s   %s" (if folded "▸" "▾") (or zerostack--host "Local")
+     (format "%s %s   %s" glyph (or zerostack--host "Local")
              (cond (err (if snapshot "unreachable · stale" "unreachable"))
                    ((zerostack-machine-process machine) "refreshing…")
                    (t (let* ((zerostack-board--snapshot snapshot)
                              (sessions (zerostack-board--all-sessions)))
-                        (format "%s%d live · %d total" (if zerostack--host "● connected   " "")
-                                (length (zerostack-board--active-sessions sessions))
-                                (length sessions))))))
+                        (concat (if zerostack--host "● connected   " "")
+                                (zerostack-board--summarize-sessions sessions))))))
      (if err 'zerostack-error-face 'zerostack-heading-face)
-     (list :type 'machine :host zerostack--host))
+     (list :type 'machine :host zerostack--host)
+     fold-prop)
     (when err
       (insert "  ")
       (insert-text-button "Retry" 'follow-link t 'action
@@ -1646,23 +1815,147 @@ This may use SSH. It never runs checks or acknowledges findings."
       (insert "  " (propertize (truncate-string-to-width
                                  (zerostack-board--one-line err) 100 nil nil "…")
                                 'help-echo err) "\n"))
-    (when (and snapshot (not folded)) (zerostack-board--insert-tree snapshot))
+    (when (and snapshot (not folded))
+      (let ((zerostack-board--forced-fold (zerostack-board--children-forced mode)))
+        (zerostack-board--insert-tree snapshot)))
     (put-text-property start (point) 'zerostack-machine zerostack--host)))
 
-(defun zerostack-board-toggle-machine ()
-  "Fold or expand the machine at point."
+(defun zerostack-board--root-folds ()
+  "Return (KEY . KIND) entries for the board's top-level groups."
+  (if zerostack-board--machines
+      (cons (cons (zerostack-board--machine-fold-key nil) 'machine)
+            (mapcar (lambda (machine)
+                      (cons (zerostack-board--machine-fold-key
+                             (zerostack-machine-host machine))
+                            'machine))
+                    zerostack-board--machines))
+    (let ((snapshot zerostack-board--snapshot)
+          entries)
+      (when (plist-get (cdr snapshot) :projects)
+        (push (cons (zerostack-board--fold-key "category" nil "projects")
+                    'category)
+              entries))
+      (when (or (plist-get (cdr snapshot) :loose-workspaces)
+                (zerostack-board--pinned-workspaces snapshot))
+        (push (cons (zerostack-board--fold-key "category" nil "workspaces")
+                    'category)
+              entries))
+      (when (plist-get (cdr snapshot) :missing-directories)
+        (push (cons (zerostack-board--fold-key "category" nil "missing")
+                    'category)
+              entries))
+      entries)))
+
+(defun zerostack-board--set-depth (depth)
+  "Set the board's global fold DEPTH and clear per-node overrides."
+  (setq-local zerostack-board--depth depth)
+  (clrhash (zerostack-board--ensure-folds))
+  (zerostack-board--save-folds)
+  (zerostack-board--redraw)
+  (message "Board depth %d" depth))
+
+(defun zerostack-board-toggle (&optional arg)
+  "Cycle the fold state of the row at point.
+Without a prefix, cycle folded, children, and subtree.  A numeric prefix
+1, 2, or 3 sets the board depth.  Other positive prefixes expand the
+subtree; negative prefixes collapse it."
+  (interactive "P")
+  (let ((numeric (and arg (prefix-numeric-value arg))))
+    (cond
+     ((and numeric (<= 1 numeric 3))
+      (zerostack-board--set-depth numeric))
+     (t
+      (let ((fold (get-text-property (point) 'zerostack-board-fold)))
+        (unless fold
+          (user-error "Nothing to fold at point"))
+        (let ((key (plist-get fold :key))
+              (mode (plist-get fold :mode)))
+          (cond
+           ((and numeric (< numeric 0))
+            (zerostack-board--set-fold key 'folded)
+            (zerostack-board--redraw))
+           ((and numeric (> numeric 3))
+            (zerostack-board--set-fold key 'subtree)
+            (zerostack-board--redraw))
+           (t
+            (let ((next (pcase mode
+                          ('open 'folded)
+                          ('auto 'children)
+                          ('folded 'children)
+                          ('children 'subtree)
+                          ('subtree 'folded)
+                          (_ 'folded))))
+              (zerostack-board--set-fold key next)
+              (zerostack-board--redraw))))))))))
+
+(defun zerostack-board-toggle-all ()
+  "Fold or expand every top-level group on the board."
   (interactive)
-  (when zerostack-board--machines
-    (let ((host (get-text-property (point) 'zerostack-machine)))
-      (setq zerostack-board--collapsed
-            (if (member host zerostack-board--collapsed)
-                (delete host zerostack-board--collapsed)
-              (cons host zerostack-board--collapsed)))
+  (let* ((entries (zerostack-board--root-folds))
+         (all-folded
+          (cl-every (lambda (entry)
+                      (eq (zerostack-board--effective-fold (car entry) (cdr entry) nil)
+                          'folded))
+                    entries)))
+    (when entries
+      (let ((folds (zerostack-board--ensure-folds)))
+        (dolist (entry entries)
+          (puthash (car entry) (if all-folded 'subtree 'folded) folds)))
+      (zerostack-board--save-folds)
       (zerostack-board--redraw)
-      (goto-char (point-min))
-      (while (and (not (eobp))
-                  (not (equal (zerostack-board--item-at-point) (list :type 'machine :host host))))
-        (forward-line 1)))))
+      (message "%s board" (if all-folded "Expanded" "Folded")))))
+
+(defun zerostack-board-toggle-machine ()
+  "Fold or expand the machine containing point, or toggle the row at point."
+  (interactive)
+  (let* ((props (text-properties-at (point)))
+         (machine-p (plist-member props 'zerostack-machine))
+         (host (and machine-p (plist-get props 'zerostack-machine)))
+         (fold (get-text-property (point) 'zerostack-board-fold))
+         (key (if machine-p
+                  (zerostack-board--machine-fold-key host)
+                (and fold (plist-get fold :key))))
+         (kind (if machine-p 'machine (and fold (plist-get fold :kind)))))
+    (if (and key (eq kind 'machine))
+        (let* ((mode (zerostack-board--effective-fold key 'machine nil))
+               (next (if (eq mode 'folded) 'open 'folded)))
+          (zerostack-board--set-fold key next)
+          (zerostack-board--redraw)
+          (goto-char (point-min))
+          (while (and (not (eobp))
+                      (not (equal (zerostack-board--item-at-point)
+                                  (list :type 'machine :host host))))
+            (forward-line 1)))
+      (zerostack-board-toggle))))
+
+(defun zerostack-board-reset-folds ()
+  "Clear saved board folds and depth, restoring defaults."
+  (interactive)
+  (unless (derived-mode-p 'zerostack-board-mode)
+    (user-error "Not in a zerostack board buffer"))
+  (setq-local zerostack-board--folds (make-hash-table :test 'equal))
+  (setq-local zerostack-board--depth nil)
+  (when (hash-table-p zerostack-board--session-limits)
+    (clrhash zerostack-board--session-limits))
+  (zerostack-board--save-folds)
+  (zerostack-board--redraw)
+  (message "Board folds reset"))
+
+(defun zerostack-board--insert-category (name label count sessions body)
+  "Insert foldable category NAME labelled LABEL with COUNT, SESSIONS, and BODY."
+  (let* ((fold-key (zerostack-board--fold-key "category" zerostack--host name))
+         (mode (zerostack-board--effective-fold fold-key 'category nil))
+         (glyph (zerostack-board--fold-glyph mode))
+         (fold-prop (list :key fold-key :kind 'category :mode mode :children t))
+         (item (list :type 'category :host zerostack--host :key fold-key
+                     :category name)))
+    (zerostack-board--insert-row
+     (format "%s %s (%d)   %s" glyph label count
+             (zerostack-board--summarize-sessions sessions))
+     'zerostack-heading-face item fold-prop)
+    (unless (eq mode 'folded)
+      (let ((zerostack-board--forced-fold (zerostack-board--children-forced mode)))
+        (funcall body)))))
 
 (defun zerostack-board--insert-tree (snapshot)
   (let* ((zerostack-board--snapshot snapshot)
@@ -1675,15 +1968,28 @@ This may use SSH. It never runs checks or acknowledges findings."
          (all-workspaces (append loose-workspaces pinned-workspaces)))
     (if (or projects all-workspaces missing)
         (progn
-          (dolist (project projects)
-            (zerostack-board--insert-project project))
+          (when projects
+            (zerostack-board--insert-category
+             "projects" "Projects" (length projects)
+             (zerostack-board--sessions-of-projects projects)
+             (lambda ()
+               (dolist (project projects)
+                 (zerostack-board--insert-project project)))))
           (when all-workspaces
             (insert "\n")
-            (insert (propertize "other workspaces\n" 'face 'zerostack-heading-face))
-            (dolist (workspace all-workspaces)
-              (zerostack-board--insert-loose-workspace workspace)))
+            (zerostack-board--insert-category
+             "workspaces" "Other workspaces" (length all-workspaces)
+             (zerostack-board--sessions-of-groups all-workspaces)
+             (lambda ()
+               (dolist (workspace all-workspaces)
+                 (zerostack-board--insert-loose-workspace workspace)))))
           (when missing
-            (zerostack-board--insert-missing-directories missing)))
+            (insert "\n")
+            (zerostack-board--insert-category
+             "missing" "Missing directories" (length missing)
+             (zerostack-board--sessions-of-groups missing)
+             (lambda ()
+               (zerostack-board--insert-missing-directories missing)))))
       (insert (propertize "no saved sessions\n" 'face 'zerostack-muted-face)))))
 
 (defun zerostack-board--missing-descendant-p (path parent)
@@ -1694,7 +2000,6 @@ This may use SSH. It never runs checks or acknowledges findings."
 
 (defun zerostack-board--insert-missing-directories (groups)
   "Insert the missing directory GROUPS and their relink actions."
-  (insert "\n" (propertize "Missing directories\n" 'face 'zerostack-heading-face))
   (dolist (group groups)
     (let* ((path (plist-get group :path))
            (sessions (plist-get group :sessions))
@@ -1714,10 +2019,11 @@ This may use SSH. It never runs checks or acknowledges findings."
             (insert-text-button "Relink directory tree…" 'follow-link t
                                 'action (lambda (_) (zerostack-board--relink path tree-count t))))))
       (insert "\n")
-      (dolist (session sessions)
-        (insert (format "    %s %s%s\n" (plist-get session :short-id)
-                        (plist-get session :title)
-                        (if (plist-get session :alive) " [running]" "")))))))
+      (unless (eq zerostack-board--forced-fold 'folded)
+        (dolist (session sessions)
+          (insert (format "    %s %s%s\n" (plist-get session :short-id)
+                          (plist-get session :title)
+                          (if (plist-get session :alive) " [running]" ""))))))))
 
 (defun zerostack-board--relink (old count tree)
   "Relink COUNT sessions from OLD, including descendants when TREE is non-nil."
@@ -1740,11 +2046,15 @@ This may use SSH. It never runs checks or acknowledges findings."
          (active-worktrees (zerostack-board--active-worktrees worktrees))
          (single-active (and (= (length active-worktrees) 1) (car active-worktrees)))
          (key (format "project:%s" (or (plist-get project :path) "")))
+         (fold-key (zerostack-board--fold-key "project" zerostack--host
+                                              (plist-get project :path)))
          (limit (zerostack-board--session-limit key))
-         (collapsed (and (not zerostack--host) single-active
-                         (not (zerostack-board--busy-worktree-p single-active))
-                         (not (zerostack-board--session-limit-set-p key))))
-         (page (unless collapsed
+         (auto (and (not zerostack--host) single-active
+                    (not (zerostack-board--busy-worktree-p single-active))
+                    (not (zerostack-board--session-limit-set-p key))))
+         (mode (zerostack-board--effective-fold fold-key 'project auto))
+         (auto-collapsed (eq mode 'auto))
+         (page (unless (or auto-collapsed (eq mode 'folded))
                  (zerostack-board--page worktrees #'zerostack-board--busy-worktree-p limit)))
          (face (and single-active
                     (zerostack-board--worktree-face single-active)))
@@ -1754,27 +2064,40 @@ This may use SSH. It never runs checks or acknowledges findings."
                              :name (plist-get project :name))
                        (when single-active
                          (list :workspace-item
-                               (zerostack-board--worktree-item-with-session project single-active))))))
-    (if collapsed
+                               (zerostack-board--worktree-item-with-session project single-active)))))
+         (glyph (zerostack-board--fold-glyph mode))
+         (fold-prop (list :key fold-key :kind 'project :mode mode :children t))
+         (summary (when (memq mode '(folded auto))
+                    (zerostack-board--summarize-sessions
+                     (zerostack-board--sessions-of-groups worktrees)))))
+    (if auto-collapsed
         (zerostack-board--insert-project-row
-         (format "%s project %s  %s"
+         (format "%s %s project %s  %s"
+                 glyph
                  (zerostack-board--alive-marker (plist-get project :alive))
                  (or (plist-get project :name) "")
                  (or (plist-get project :path) ""))
          face
          item
-         (list key (length worktrees) 0))
+         (list key (length worktrees) 0)
+         fold-prop
+         summary)
       (zerostack-board--insert-row
-       (format "%s project %s  %s"
+       (format "%s %s project %s  %s%s"
+               glyph
                (zerostack-board--alive-marker (plist-get project :alive))
                (or (plist-get project :name) "")
-               (or (plist-get project :path) ""))
+               (or (plist-get project :path) "")
+               (if summary (format "   %s" summary) ""))
        face
-       item))
-    (dolist (worktree (car page))
-      (zerostack-board--insert-worktree project worktree))
-    (when (and page (> (cdr page) limit))
-      (zerostack-board--insert-load-more key (cdr page) limit))))
+       item
+       fold-prop))
+    (unless (or auto-collapsed (eq mode 'folded))
+      (let ((zerostack-board--forced-fold (zerostack-board--children-forced mode)))
+        (dolist (worktree (car page))
+          (zerostack-board--insert-worktree project worktree))
+        (when (and page (> (cdr page) limit))
+          (zerostack-board--insert-load-more key (cdr page) limit))))))
 
 (defun zerostack-board--insert-worktree (project worktree)
   "Insert one WORKTREE node and its session children."
@@ -1786,19 +2109,27 @@ This may use SSH. It never runs checks or acknowledges findings."
          (active (zerostack-board--active-sessions sessions))
          (single-active (and (= (length active) 1) (car active)))
          (key (format "worktree:%s" path))
-         (collapsed (and (not zerostack--host) single-active
-                         (not (cl-some #'zerostack-board--keep-visible-p sessions))
-                         (not (zerostack-board--session-limit-set-p key))))
-         (inline-load-more (and collapsed
+         (fold-key (zerostack-board--fold-key "worktree" zerostack--host path))
+         (auto (and (not zerostack--host) single-active
+                    (not (cl-some #'zerostack-board--keep-visible-p sessions))
+                    (not (zerostack-board--session-limit-set-p key))))
+         (mode (zerostack-board--effective-fold fold-key 'worktree auto))
+         (auto-collapsed (eq mode 'auto))
+         (glyph (zerostack-board--fold-glyph mode))
+         (fold-prop (list :key fold-key :kind 'worktree :mode mode :children t))
+         (summary (when (memq mode '(folded auto))
+                    (zerostack-board--summarize-sessions sessions)))
+         (inline-load-more (and auto-collapsed
                                 sessions
                                 (list key (length sessions) 0)))
-         (label (format "  %s %s  %s  "
+         (label (format "  %s %s %s  %s  "
+                        glyph
                         (zerostack-board--alive-marker (plist-get worktree :alive))
                         (if (and description (not (string-empty-p description)))
                             description
                           "(no description)")
                         (if (and branch (not (string-empty-p branch))) branch "-")))
-         (status (and collapsed (zerostack-board--session-status single-active)))
+         (status (and auto-collapsed (zerostack-board--session-status single-active)))
          (item (append (zerostack-board--worktree-item project worktree)
                        (when single-active
                          (list :session-item (zerostack-board--session-item single-active path))))))
@@ -1808,10 +2139,14 @@ This may use SSH. It never runs checks or acknowledges findings."
      (or status "")
      item
      (and single-active (zerostack-board--session-face single-active))
-     inline-load-more)
-    (if collapsed
-        (zerostack-board--insert-subagent-children single-active path "    ")
-      (zerostack-board--insert-session-list key sessions path nil nil))))
+     inline-load-more
+     fold-prop
+     summary)
+    (pcase mode
+      ('auto (zerostack-board--insert-subagent-children single-active path "    "))
+      ('folded nil)
+      (_ (let ((zerostack-board--forced-fold (zerostack-board--children-forced mode)))
+           (zerostack-board--insert-session-list key sessions path nil nil))))))
 
 (defun zerostack-board--insert-loose-workspace (workspace)
   "Insert one non-Git WORKSPACE and its session children."
@@ -1821,28 +2156,40 @@ This may use SSH. It never runs checks or acknowledges findings."
          (active (zerostack-board--active-sessions sessions))
          (single-active (and (= (length active) 1) (car active)))
          (key (format "workspace:%s" path))
-         (collapsed (and (not zerostack--host) single-active
-                         (not (cl-some #'zerostack-board--keep-visible-p sessions))
-                         (not (zerostack-board--session-limit-set-p key))))
+         (fold-key (zerostack-board--fold-key "workspace" zerostack--host path))
+         (auto (and (not zerostack--host) single-active
+                    (not (cl-some #'zerostack-board--keep-visible-p sessions))
+                    (not (zerostack-board--session-limit-set-p key))))
+         (mode (zerostack-board--effective-fold fold-key 'workspace auto))
+         (auto-collapsed (eq mode 'auto))
+         (glyph (zerostack-board--fold-glyph mode))
+         (fold-prop (list :key fold-key :kind 'workspace :mode mode :children t))
+         (summary (when (memq mode '(folded auto))
+                    (zerostack-board--summarize-sessions sessions)))
          (item (append (list :type 'workspace :host zerostack--host
                              :path path)
                        (when single-active
                          (list :session-item (zerostack-board--session-item single-active path)))))
-         (inline-load-more (and collapsed
+         (inline-load-more (and auto-collapsed
                                 sessions
                                 (list key (length sessions) 0)))
-         (status (and collapsed (zerostack-board--session-status single-active))))
+         (status (and auto-collapsed (zerostack-board--session-status single-active))))
     (zerostack-board--insert-workspace-row
-     (format "  %s workspace  "
+     (format "  %s %s workspace  "
+             glyph
              (zerostack-board--alive-marker (plist-get workspace :alive)))
      path-marker
      (or status "")
      item
      (and single-active (zerostack-board--session-face single-active))
-     inline-load-more)
-    (if collapsed
-        (zerostack-board--insert-subagent-children single-active path "    ")
-      (zerostack-board--insert-session-list key sessions path nil nil))))
+     inline-load-more
+     fold-prop
+     summary)
+    (pcase mode
+      ('auto (zerostack-board--insert-subagent-children single-active path "    "))
+      ('folded nil)
+      (_ (let ((zerostack-board--forced-fold (zerostack-board--children-forced mode)))
+           (zerostack-board--insert-session-list key sessions path nil nil))))))
 
 (defun zerostack-board--active-sessions (sessions)
   "Return live SESSIONS."
@@ -1878,7 +2225,7 @@ This may use SSH. It never runs checks or acknowledges findings."
             (when single-active
               (list :session-item (zerostack-board--session-item single-active path))))))
 
-(defun zerostack-board--insert-project-row (text face item load-more)
+(defun zerostack-board--insert-project-row (text face item load-more &optional fold summary)
   "Insert one project row TEXT with FACE, ITEM metadata, and inline LOAD-MORE."
   (let ((start (point)))
     (insert text)
@@ -1889,12 +2236,15 @@ This may use SSH. It never runs checks or acknowledges findings."
        help-echo "RET opens this zerostack board item"
        keymap ,zerostack-board-mode-map
        follow-link t
-       zerostack-board-item ,item))
+       zerostack-board-item ,item
+       ,@(when fold `(zerostack-board-fold ,fold))))
     (insert "  ")
     (apply #'zerostack-board--insert-load-more-inline load-more)
+    (when summary
+      (insert "   " (propertize summary 'face 'zerostack-muted-face)))
     (insert "\n")))
 
-(defun zerostack-board--insert-workspace-row (prefix name suffix item name-face load-more)
+(defun zerostack-board--insert-workspace-row (prefix name suffix item name-face load-more &optional fold summary)
   "Insert a workspace row with NAME optionally styled and LOAD-MORE inline."
   (let ((start (point)))
     (insert prefix name suffix)
@@ -1906,10 +2256,13 @@ This may use SSH. It never runs checks or acknowledges findings."
                   help-echo "RET opens this zerostack board item"
                   keymap ,zerostack-board-mode-map
                   follow-link t
-                  zerostack-board-item ,item))
+                  zerostack-board-item ,item
+                  ,@(when fold `(zerostack-board-fold ,fold))))
     (when load-more
       (insert "  ")
       (apply #'zerostack-board--insert-load-more-inline load-more))
+    (when summary
+      (insert "   " (propertize summary 'face 'zerostack-muted-face)))
     (insert "\n")))
 
 (defun zerostack-board--attention-before-p (a b)
@@ -1960,7 +2313,7 @@ Each entry is a plist with :host and :session.  Local entries use a nil host."
          (cwd (or (plist-get session :cwd) ""))
          (title (zerostack-board--one-line (plist-get session :title)))
          (display-title (if (string-empty-p title) "(untitled)" title))
-         (item (plist-put (zerostack-board--session-item session cwd) :attention t))
+         (item (plist-put (zerostack-board--session-item session cwd title) :attention t))
          (start (point)))
     (insert (format "    %s%s  %s  "
                     (if host (format "[%s] " host) "")
@@ -2063,33 +2416,81 @@ Each entry is a plist with :host and :session.  Local entries use a nil host."
             follow-link t
             zerostack-board-item ,item))))
 
-(defun zerostack-board--session-item (session worktree-path)
+(defun zerostack-board--session-item (session worktree-path &optional title)
   "Return board item metadata for SESSION under WORKTREE-PATH."
   (list :type 'session :host zerostack--host
         :id (plist-get session :id)
-        :title (zerostack-board--one-line (plist-get session :title))
+        :title (or title (zerostack-board--one-line (plist-get session :title)))
         :cwd (plist-get session :cwd)
         :worktree-path worktree-path
         :pid (plist-get session :pid)
         :socket (plist-get session :socket)
         :alive (plist-get session :alive)))
 
+(defun zerostack-board--collect-sessions (snapshot)
+  "Return all sessions in SNAPSHOT."
+  (let (chunks)
+    (dolist (project (plist-get (cdr snapshot) :projects))
+      (dolist (worktree (plist-get project :worktrees))
+        (push (plist-get worktree :sessions) chunks)))
+    (dolist (workspace (plist-get (cdr snapshot) :loose-workspaces))
+      (push (plist-get workspace :sessions) chunks))
+    (apply #'append (nreverse chunks))))
+
+(defun zerostack-board--sessions-and-index ()
+  "Return (SESSIONS . SUBAGENT-INDEX) for the current snapshot."
+  (let ((snapshot zerostack-board--snapshot))
+    (if (and zerostack-board--session-cache
+             (eq (car zerostack-board--session-cache) snapshot))
+        (cdr zerostack-board--session-cache)
+      (let* ((sessions (zerostack-board--collect-sessions snapshot))
+             (index (make-hash-table :test 'equal)))
+        (dolist (session sessions)
+          (when-let* ((parent (plist-get session :parent-session-id)))
+            (push session (gethash parent index))))
+        (let ((data (cons sessions index)))
+          (setq zerostack-board--session-cache (cons snapshot data))
+          data)))))
+
 (defun zerostack-board--all-sessions ()
   "Return all sessions in the current board snapshot."
-  (let (sessions)
-    (dolist (project (plist-get (cdr zerostack-board--snapshot) :projects))
-      (dolist (worktree (plist-get project :worktrees))
-        (setq sessions (append sessions (plist-get worktree :sessions)))))
-    (dolist (workspace (plist-get (cdr zerostack-board--snapshot) :loose-workspaces))
-      (setq sessions (append sessions (plist-get workspace :sessions))))
-    sessions))
+  (car (zerostack-board--sessions-and-index)))
 
 (defun zerostack-board--subagent-children (session-id)
   "Return child subagent sessions for SESSION-ID."
-  (cl-remove-if-not
-   (lambda (session)
-     (equal (plist-get session :parent-session-id) session-id))
-   (zerostack-board--all-sessions)))
+  (reverse (gethash session-id
+                    (cdr (zerostack-board--sessions-and-index)))))
+
+(defun zerostack-board--build-chat-buffer-cache ()
+  "Build and store the chat-buffer cache for the current render."
+  (let ((by-session (make-hash-table :test 'equal))
+        (by-socket (make-hash-table :test 'equal)))
+    (dolist (buffer (buffer-list))
+      (when (zerostack--chat-buffer-p buffer)
+        (with-current-buffer buffer
+          (when zerostack--session
+            (let ((key (cons zerostack--host zerostack--session)))
+              (unless (gethash key by-session)
+                (puthash key buffer by-session))))
+          (when zerostack--socket
+            (let ((key (cons zerostack--host
+                             (zerostack--normalize-socket zerostack--socket))))
+              (unless (gethash key by-socket)
+                (puthash key buffer by-socket)))))))
+    (let ((cache (cons by-session by-socket)))
+      (setq-local zerostack-board--chat-buffer-cache cache)
+      cache)))
+
+(defun zerostack-board--chat-buffer (session socket)
+  "Return the chat buffer for SESSION or SOCKET on the current host."
+  (let ((cache (or zerostack-board--chat-buffer-cache
+                   (zerostack-board--build-chat-buffer-cache)))
+        (host (or zerostack--host nil)))
+    (or (and session
+             (gethash (cons host session) (car cache)))
+        (and socket
+             (gethash (cons host (zerostack--normalize-socket socket))
+                      (cdr cache))))))
 
 (defun zerostack-board--insert-session (session &optional worktree-path subdued-session-id indent)
   "Insert one SESSION node."
@@ -2097,54 +2498,76 @@ Each entry is a plist with :host and :session.  Local entries use a nil host."
          (alive (plist-get session :alive))
          (title (zerostack-board--one-line (plist-get session :title)))
          (display-title (if (string-empty-p title) "(untitled)" title))
-         (buffer (zerostack--find-chat-buffer (plist-get session :id)
+         (buffer (zerostack-board--chat-buffer (plist-get session :id)
                                               (plist-get session :socket)))
          (status (zerostack-board--session-status session buffer))
          (face (if (equal (plist-get session :id) subdued-session-id)
                    'zerostack-board-session-face
                  (zerostack-board--session-face session buffer)))
-         (item (zerostack-board--session-item session worktree-path))
+         (item (zerostack-board--session-item session worktree-path title))
+         (children (zerostack-board--subagent-children (plist-get session :id)))
+         (sub-key (and children
+                       (zerostack-board--fold-key "subagents" zerostack--host
+                                                  (plist-get session :id))))
+         (sub-mode (and children (zerostack-board--subagent-mode session)))
+         (indicator (if children
+                        (concat (zerostack-board--fold-glyph sub-mode) " ")
+                      "  "))
+         (fold-prop (when children
+                      (list :key sub-key :kind 'subagents
+                            :mode sub-mode :children t)))
+         (summary (and children (eq sub-mode 'folded)
+                       (zerostack-board--summarize-sessions children "subagent")))
          (start (point)))
-    (insert (format "%s%s " indent (zerostack-board--alive-marker alive)))
+    (insert (format "%s%s%s " indent indicator (zerostack-board--alive-marker alive)))
     (let ((title-start (point)))
       (insert display-title)
       (add-text-properties title-start (point) `(face ,face)))
     (insert status)
+    (when summary
+      (insert "   " (propertize summary 'face 'zerostack-muted-face)))
     (add-text-properties
      start (point)
      `(mouse-face highlight
                   help-echo "RET opens this zerostack board item"
                   keymap ,zerostack-board-mode-map
                   follow-link t
-                  zerostack-board-item ,item))
+                  zerostack-board-item ,item
+                  ,@(when fold-prop `(zerostack-board-fold ,fold-prop))))
     (insert "\n")
-    (zerostack-board--insert-subagent-children session worktree-path indent)))
+    (zerostack-board--insert-subagent-children session worktree-path indent children sub-mode)))
 
-(defun zerostack-board--insert-subagent-children (session _worktree-path indent)
-  "Insert collapsed child subagent sessions below SESSION."
-  (let* ((children (zerostack-board--subagent-children (plist-get session :id)))
-         (key (format "subagents:%s" (plist-get session :id)))
-         (expanded (zerostack-board--session-limit-set-p key))
-         (limit (if expanded (zerostack-board--session-limit key) 0))
-         (page (zerostack-board--page children #'zerostack-board--keep-visible-p limit))
-         (remaining (- (cdr page) limit))
-         (child-indent (concat indent "  ")))
-    (dolist (child (car page))
-      (zerostack-board--insert-session child (plist-get child :cwd) nil child-indent))
-    (when (> remaining 0)
-      (zerostack-board--insert-row
-       (if expanded
-           (format "%s+ show 5 more subagents (%d remaining)" child-indent remaining)
-         (format "%s+ show %d subagent%s" child-indent remaining (if (= remaining 1) "" "s")))
-       'zerostack-link-face
-       (list :type 'load-more :host zerostack--host :key key :total (cdr page) :shown limit)))))
+(defun zerostack-board--insert-subagent-children (session _worktree-path indent &optional children mode)
+  "Insert child subagent sessions below SESSION."
+  (when (null children)
+    (setq children (zerostack-board--subagent-children (plist-get session :id))))
+  (when (null mode)
+    (setq mode (zerostack-board--subagent-mode session)))
+  (unless (or (null children) (eq mode 'folded))
+    (let* ((key (format "subagents:%s" (plist-get session :id)))
+           (expanded (not (eq mode 'auto)))
+           (limit (if expanded (zerostack-board--session-limit key) 0))
+           (page (zerostack-board--page children #'zerostack-board--keep-visible-p limit))
+           (remaining (- (cdr page) limit))
+           (child-indent (concat indent "  "))
+           (child-forced (zerostack-board--children-forced mode)))
+      (let ((zerostack-board--forced-fold child-forced))
+        (dolist (child (car page))
+          (zerostack-board--insert-session child (plist-get child :cwd) nil child-indent)))
+      (when (> remaining 0)
+        (zerostack-board--insert-row
+         (if expanded
+             (format "%s+ show 5 more subagents (%d remaining)" child-indent remaining)
+           (format "%s+ show %d subagent%s" child-indent remaining (if (= remaining 1) "" "s")))
+         'zerostack-link-face
+         (list :type 'load-more :host zerostack--host :key key :total (cdr page) :shown limit))))))
 
 (defun zerostack-board--session-face (session &optional buffer)
   "Return board face for SESSION, considering live BUFFER state."
   (let* ((alive (plist-get session :alive))
          (chat-buffer (or buffer
-                          (zerostack--find-chat-buffer (plist-get session :id)
-                                                       (plist-get session :socket))))
+                          (zerostack-board--chat-buffer (plist-get session :id)
+                                                        (plist-get session :socket))))
          (needs-input (and chat-buffer
                            (with-current-buffer chat-buffer
                              (zerostack--needs-input-p))))
@@ -2162,7 +2585,7 @@ Each entry is a plist with :host and :session.  Local entries use a nil host."
      (alive 'zerostack-board-alive-face)
      (t 'zerostack-board-session-face))))
 
-(defun zerostack-board--insert-row (text face item)
+(defun zerostack-board--insert-row (text face item &optional fold)
   "Insert one board row TEXT with FACE and clickable ITEM metadata."
   (let ((start (point)))
     (insert text)
@@ -2173,7 +2596,8 @@ Each entry is a plist with :host and :session.  Local entries use a nil host."
        help-echo "RET opens this zerostack board item"
        keymap ,zerostack-board-mode-map
        follow-link t
-       zerostack-board-item ,item))
+       zerostack-board-item ,item
+       ,@(when fold `(zerostack-board-fold ,fold))))
     (insert "\n")))
 
 (defun zerostack-board--alive-marker (alive)
@@ -2271,24 +2695,27 @@ Return non-nil when DIRECTORY was newly added."
 
 (defun zerostack-board--pinned-workspaces (snapshot)
   "Return pinned workspace plists not already present in SNAPSHOT."
-  (let ((keys (zerostack-board--snapshot-directory-keys snapshot))
-        result)
-    (dolist (directory zerostack-board-directories)
-      (let ((dir (zerostack-board--normalize-directory directory)))
-        (unless (gethash dir keys)
-          (puthash dir t keys)
-          (push (list :path dir
-                      :alive nil
-                      :updated-at ""
-                      :sessions nil
-                      :pinned t)
-                result))))
-    (nreverse result)))
+  (when zerostack-board-directories
+    (let ((keys (zerostack-board--snapshot-directory-keys snapshot))
+          result)
+      (dolist (directory zerostack-board-directories)
+        (let ((dir (zerostack-board--normalize-directory directory)))
+          (unless (gethash dir keys)
+            (puthash dir t keys)
+            (push (list :path dir
+                        :alive nil
+                        :updated-at ""
+                        :sessions nil
+                        :pinned t)
+                  result))))
+      (nreverse result))))
 
 (defun zerostack-board--one-line (value)
   "Return VALUE as compact one-line text for board rows."
-  (string-trim
-   (replace-regexp-in-string "[[:space:]]+" " " (or value ""))))
+  (let ((text (or value "")))
+    (if (string-match-p "[\t\n\r\f\v]\\|  \\|\\`[[:space:]]\\|[[:space:]]\\'" text)
+        (string-trim (replace-regexp-in-string "[[:space:]]+" " " text))
+      text)))
 
 (defun zerostack-board--path-marker (path)
   "Return a compact directory marker for board PATH."
@@ -2390,6 +2817,7 @@ Return non-nil when DIRECTORY was newly added."
   "Open board ITEM, using its host even for a collapsed child."
   (pcase (plist-get item :type)
     ('machine (zerostack-board-toggle-machine))
+    ('category (zerostack-board-toggle))
     ('track (zerostack-board--track-details item))
     ((or 'project 'worktree 'workspace)
      (if-let* ((child (or (plist-get item :workspace-item) (plist-get item :session-item))))

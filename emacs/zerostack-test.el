@@ -8,6 +8,9 @@
 (require 'cl-lib)
 (require 'zerostack)
 
+;; Keep tests from reading or writing the user's persisted board folds.
+(setq zerostack-board-folds-file 'none)
+
 (ert-deftest zerostack-copy-after-client-reload ()
   (with-temp-buffer
     (zerostack-mode)
@@ -740,9 +743,9 @@
    (should (equal zerostack-board--snapshot zerostack-test--board-snapshot))
    (let ((text (buffer-string)))
      (should (string-match-p "\\* project live-repo" text))
-     (should (string-match-p "  \\* feature work  feature  live-wt/" text))
+     (should (string-match-p "  ▸ \\* feature work  feature  live-wt/" text))
      (should-not (string-match-p "Live session" text))
-     (should (string-match-p "    (no description)  main  live-other/" text))
+     (should (string-match-p "  ▾   (no description)  main  live-other/" text))
      (should (string-match-p "other workspaces" text))
      (should (string-match-p "workspace  work/" text))
      (should-not (string-match-p "workspace  work/  /nongit/work" text))
@@ -903,7 +906,7 @@
        (should (equal (plist-get opened :host) "lab"))
        (should (equal (plist-get opened :id) "remote-attn"))
        ;; Folding the machine hides its tree, not the global queue.
-       (setq zerostack-board--collapsed '("lab"))
+        (zerostack-board--set-fold (zerostack-board--machine-fold-key "lab") 'folded)
        (zerostack-board--render local-snapshot)
        (let ((text (buffer-string))
              (remote-rows 0)
@@ -913,11 +916,353 @@
          (should (= remote-rows 1))
          (should (string-match-p "\\[lab\\] Remote ready" text)))
        ;; The queue still appears when only a remote snapshot has attention.
-       (setq zerostack-board--collapsed nil)
+        (zerostack-board--set-fold (zerostack-board--machine-fold-key "lab") nil)
        (zerostack-board--render
         '(zerostack-board :version 1 :projects nil :loose-workspaces nil))
        (should (string-match-p "needs attention" (buffer-string)))
        (should (string-match-p "\\[lab\\] Remote ready" (buffer-string)))))))
+
+(ert-deftest zerostack-test-board-tab-cycles-fold-states-and-prefix-depth ()
+  (zerostack-test--with-board-buffer
+   (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+   (zerostack-board--render zerostack-test--board-snapshot)
+   (goto-char (point-min))
+   (search-forward "project live-repo")
+   (backward-char)
+   (let ((fold (get-text-property (point) 'zerostack-board-fold)))
+     (should (eq (plist-get fold :kind) 'project))
+     (should (eq (plist-get fold :mode) 'auto)))
+   (should (string-match-p "▸ \\* project live-repo" (buffer-string)))
+   (zerostack-board-toggle) ; auto -> children
+   (should (string-match-p "▾ \\* project live-repo" (buffer-string)))
+   (should (string-match-p "▸ \\* feature work" (buffer-string)))
+   (should-not (string-match-p "Live session" (buffer-string)))
+   (goto-char (point-min))
+   (search-forward "project live-repo")
+   (backward-char)
+   (should (eq (plist-get (get-text-property (point) 'zerostack-board-fold) :mode)
+               'children))
+   (zerostack-board-toggle) ; children -> subtree
+   (should (string-match-p "Live session" (buffer-string)))
+   (goto-char (point-min))
+   (search-forward "project live-repo")
+   (backward-char)
+   (zerostack-board-toggle) ; subtree -> folded
+   (should (string-match-p "▸ \\* project live-repo" (buffer-string)))
+   (should-not (string-match-p "feature work" (buffer-string)))
+   (should-not (string-match-p "Live session" (buffer-string)))
+   (goto-char (point-min))
+   (search-forward "project live-repo")
+   (backward-char)
+   (zerostack-board-toggle) ; folded -> children
+   (should (string-match-p "feature work" (buffer-string)))
+   (should-not (string-match-p "Live session" (buffer-string)))
+   ;; C-u TAB expands the subtree; a negative prefix folds it.
+   (zerostack-board-toggle 4)
+   (should (string-match-p "Live session" (buffer-string)))
+   (goto-char (point-min))
+   (search-forward "project live-repo")
+   (backward-char)
+   (zerostack-board-toggle -1)
+   (should (string-match-p "▸ \\* project live-repo" (buffer-string)))
+   (should-not (string-match-p "feature work" (buffer-string)))
+   (should (eq (zerostack-board--fold-state
+                (zerostack-board--fold-key "project" nil "/repo/live"))
+               'folded))))
+
+(ert-deftest zerostack-test-board-depth-and-toggle-all ()
+  (zerostack-test--with-board-buffer
+   (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+   (zerostack-board--render zerostack-test--board-snapshot)
+   (zerostack-board-toggle 1)
+   (should (= zerostack-board--depth 1))
+   (should (string-match-p "▸ \\* project live-repo" (buffer-string)))
+   (should-not (string-match-p "feature work" (buffer-string)))
+   (should-not (string-match-p "Old session" (buffer-string)))
+   (should-not (string-match-p "Loose session" (buffer-string)))
+   (zerostack-board-toggle 2)
+   (should (string-match-p "▾ \\* project live-repo" (buffer-string)))
+   (should (string-match-p "▸ \\* feature work" (buffer-string)))
+   (should-not (string-match-p "Live session" (buffer-string)))
+   (should-not (string-match-p "Loose session" (buffer-string)))
+   (zerostack-board-toggle 3)
+   (should (string-match-p "Live session" (buffer-string)))
+   (should (string-match-p "Old session" (buffer-string)))
+   (should (string-match-p "Loose session" (buffer-string)))
+   (zerostack-board-toggle-all)
+   (should (string-match-p "▸ Projects (2)" (buffer-string)))
+   (should (string-match-p "▸ Other workspaces (1)" (buffer-string)))
+   (should-not (string-match-p "project live-repo" (buffer-string)))
+   (should-not (string-match-p "feature work" (buffer-string)))
+   (should-not (string-match-p "Loose session" (buffer-string)))
+   (zerostack-board-toggle-all)
+   (should (string-match-p "Live session" (buffer-string)))
+   (should (string-match-p "Old session" (buffer-string)))
+   (should (string-match-p "Loose session" (buffer-string)))))
+
+(ert-deftest zerostack-test-board-categories-collapse-and-expand ()
+  (zerostack-test--with-board-buffer
+   (let* ((project-session (zerostack-test--session-plist
+                            "s1" "Session one" "2026-06-20T00:00:00Z"))
+          (loose-session (zerostack-test--session-plist
+                          "s2" "Loose session" "2026-06-20T00:00:00Z"))
+          (missing-session (zerostack-test--session-plist
+                            "s3" "Missing session" "2026-06-20T00:00:00Z"))
+          (snapshot
+           `(zerostack-board
+             :version 1
+             :projects
+             ((:name "repo" :path "/repo" :repo "/repo/.git"
+               :alive nil :updated-at "2026-06-20T00:00:00Z"
+               :worktrees
+               ((:path "/repo" :branch "main" :description ""
+                 :alive nil :sessions (,project-session)))))
+             :loose-workspaces
+             ((:path "/loose" :alive nil :updated-at "2026-06-20T00:00:00Z"
+               :sessions (,loose-session)))
+             :missing-directories
+             ((:path "/gone" :alive nil :updated-at "2026-06-20T00:00:00Z"
+               :sessions (,missing-session))))))
+     (setq-local zerostack-board--snapshot snapshot)
+     (zerostack-board--render snapshot)
+     (let ((text (buffer-string)))
+        (should (string-match-p "▾ Projects (1)   1 session" text))
+        (should (string-match-p "▾ Other workspaces (1)   1 session" text))
+        (should (string-match-p "▾ Missing directories (1)   1 session" text))
+       (should (string-match-p "Session one" text))
+       (should (string-match-p "Loose session" text))
+       (should (string-match-p "Missing session" text)))
+     (goto-char (point-min))
+     (search-forward "Projects (1)")
+     (backward-char)
+     (let ((fold (get-text-property (point) 'zerostack-board-fold)))
+       (should (eq (plist-get fold :kind) 'category)))
+     (zerostack-board-toggle) ; open -> folded
+     (let ((text (buffer-string)))
+       (should (string-match-p "▸ Projects (1)" text))
+       (should-not (string-match-p "Session one" text))
+       (should (string-match-p "Loose session" text))
+       (should (string-match-p "Missing session" text)))
+     (goto-char (point-min))
+     (search-forward "Projects (1)")
+     (backward-char)
+     (zerostack-board-toggle) ; folded -> children
+     (let ((text (buffer-string)))
+       (should (string-match-p "▾ Projects (1)" text))
+       (should (string-match-p "project repo" text))
+       (should-not (string-match-p "Session one" text)))
+     (goto-char (point-min))
+     (search-forward "Projects (1)")
+     (backward-char)
+     (zerostack-board-toggle) ; children -> subtree
+     (should (string-match-p "Session one" (buffer-string)))
+     ;; Missing directories is its own collapsible category too.
+     (goto-char (point-min))
+     (search-forward "Missing directories (1)")
+     (backward-char)
+     (zerostack-board-toggle) ; open -> folded
+     (let ((text (buffer-string)))
+       (should (string-match-p "▸ Missing directories (1)" text))
+       (should-not (string-match-p "Missing session" text))))))
+
+(ert-deftest zerostack-test-board-project-expands-under-children-category ()
+  (zerostack-test--with-board-buffer
+   (let* ((session (zerostack-test--session-plist
+                    "s1" "Session one" "2026-06-20T00:00:00Z"))
+          (snapshot `(zerostack-board
+                      :version 1
+                      :projects
+                      ((:name "repo" :path "/repo" :repo "/repo/.git"
+                        :alive nil :updated-at "2026-06-20T00:00:00Z"
+                        :worktrees
+                        ((:path "/repo" :branch "main" :description ""
+                          :alive nil :sessions (,session)))))
+                      :loose-workspaces nil)))
+     (setq-local zerostack-board--snapshot snapshot)
+     (zerostack-board--render snapshot)
+     (dotimes (_ 2)
+       (goto-char (point-min))
+       (search-forward "Projects (1)")
+       (backward-char)
+       (zerostack-board-toggle))
+     (let ((text (buffer-string)))
+       (should (string-match-p "▾ Projects (1)" text))
+       (should (string-match-p "▸   project repo" text))
+       (should-not (string-match-p "Session one" text)))
+     (goto-char (point-min))
+     (search-forward "project repo")
+     (backward-char)
+     (zerostack-board-toggle)
+     (let ((text (buffer-string)))
+       (should (string-match-p "▾   project repo" text))
+       (should (string-match-p "main" text))
+       (should-not (string-match-p "Session one" text)))
+     (goto-char (point-min))
+     (search-forward "project repo")
+     (backward-char)
+     (zerostack-board-toggle)
+     (should (string-match-p "Session one" (buffer-string))))))
+
+(ert-deftest zerostack-test-board-fold-summaries ()
+  (zerostack-test--with-board-buffer
+   (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+   (zerostack-board--render zerostack-test--board-snapshot)
+   (let ((text (buffer-string)))
+     (should (string-match-p "▾ Projects (2)   3 sessions · 1 live" text))
+     (should (string-match-p "▾ Other workspaces (1)   1 session" text))
+     (should (string-match-p "project live-repo  /repo/live.*2 sessions · 1 live" text)))
+   ;; Fold a workspace and check its summary.
+   (goto-char (point-min))
+   (search-forward "workspace  work/")
+   (backward-char)
+   (zerostack-board-toggle)
+   (should (string-match-p "workspace  work/[^\n]*1 session" (buffer-string)))
+   ;; Expand project to children; its folded worktree carries a summary.
+   (goto-char (point-min))
+   (search-forward "project live-repo")
+   (backward-char)
+   (zerostack-board-toggle) ; auto -> children
+   (should (string-match-p "feature work  feature  live-wt/[^\n]*2 sessions · 1 live"
+                           (buffer-string)))))
+
+(ert-deftest zerostack-test-board-toggle-all-machines ()
+  (zerostack-test--with-board-buffer
+   (let* ((session (zerostack-test--session-plist
+                    "remote-session" "Remote session" "2026-06-20T00:00:00Z"))
+          (local (list 'zerostack-board :version 1 :ssh-hosts '("lab")
+                       :projects nil :loose-workspaces nil))
+          (remote `(zerostack-board
+                    :version 1
+                    :projects
+                    ((:name "repo" :path "/repo" :repo "/repo/.git"
+                      :alive nil :updated-at "2026-06-20T00:00:00Z"
+                      :worktrees
+                      ((:path "/repo" :branch "main" :description ""
+                        :alive nil :sessions (,session)))))
+                    :loose-workspaces nil))
+          (machine (make-zerostack-machine :host "lab" :snapshot remote)))
+     (setq-local zerostack-board--snapshot local)
+     (setq-local zerostack-board--machines (list machine))
+     (zerostack-board--render local)
+     (should (string-match-p "Remote session" (buffer-string)))
+     (should (string-match-p "● connected   1 session" (buffer-string)))
+     (zerostack-board-toggle-all)
+     (should-not (string-match-p "Remote session" (buffer-string)))
+     (should (string-match-p "▸ lab" (buffer-string)))
+     (zerostack-board-toggle-all)
+     (should (string-match-p "Remote session" (buffer-string)))
+     (should (string-match-p "▾ lab" (buffer-string))))))
+
+(ert-deftest zerostack-test-board-fold-state-persists-and-resets ()
+  (let* ((file (make-temp-file "zerostack-folds-" nil ".json"))
+         (zerostack-board-folds-file file))
+    (unwind-protect
+        (progn
+          (zerostack-test--with-board-buffer
+           (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+           (zerostack-board--render zerostack-test--board-snapshot)
+           (dotimes (_ 3)
+             (goto-char (point-min))
+             (search-forward "project live-repo")
+             (backward-char)
+             (zerostack-board-toggle))
+           (should (eq (zerostack-board--fold-state
+                        (zerostack-board--fold-key "project" nil "/repo/live"))
+                       'folded))
+           (should (file-exists-p file)))
+          (zerostack-test--with-board-buffer
+           (should (eq (zerostack-board--fold-state
+                        (zerostack-board--fold-key "project" nil "/repo/live"))
+                       'folded))
+           (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+           (zerostack-board--render zerostack-test--board-snapshot)
+           (should (string-match-p "▸ \\* project live-repo" (buffer-string)))
+           (should-not (string-match-p "feature work" (buffer-string)))
+           (zerostack-board-reset-folds)
+           (should-not (zerostack-board--fold-state
+                        (zerostack-board--fold-key "project" nil "/repo/live"))))
+          (zerostack-test--with-board-buffer
+           (should-not (zerostack-board--fold-state
+                        (zerostack-board--fold-key "project" nil "/repo/live")))
+           (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+           (zerostack-board--render zerostack-test--board-snapshot)
+           (should (string-match-p "▸ \\* project live-repo" (buffer-string)))))
+      (when (file-exists-p file)
+        (delete-file file)))))
+
+(ert-deftest zerostack-test-board-depth-persists-and-resets ()
+  (let* ((file (make-temp-file "zerostack-depth-" nil ".json"))
+         (zerostack-board-folds-file file))
+    (unwind-protect
+        (progn
+          (zerostack-test--with-board-buffer
+           (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+           (zerostack-board--render zerostack-test--board-snapshot)
+           (zerostack-board-toggle 2)
+           (should (= zerostack-board--depth 2)))
+          (zerostack-test--with-board-buffer
+           (should (= zerostack-board--depth 2))
+           (setq-local zerostack-board--snapshot zerostack-test--board-snapshot)
+           (zerostack-board--render zerostack-test--board-snapshot)
+           (should (string-match-p "▾ \\* project live-repo" (buffer-string)))
+           (should (string-match-p "▸ \\* feature work" (buffer-string)))
+           (should-not (string-match-p "Live session" (buffer-string)))
+           (zerostack-board-reset-folds)
+           (should-not zerostack-board--depth))
+          (zerostack-test--with-board-buffer
+           (should-not zerostack-board--depth)))
+      (when (file-exists-p file)
+        (delete-file file)))))
+
+(ert-deftest zerostack-test-board-subagent-folds-cycle-with-tab ()
+  (zerostack-test--with-board-buffer
+   (let* ((parent (zerostack-test--session-plist
+                   "parent-session" "Parent session" "2026-06-14T00:00:00Z"))
+          (child (plist-put (zerostack-test--session-plist
+                             "child-session" "Child session" "2026-06-14T00:01:00Z")
+                            :parent-session-id "parent-session"))
+          (snapshot `(zerostack-board
+                      :version 1
+                      :projects
+                      ((:name "repo" :path "/repo/many" :repo "/repo/many/.git"
+                        :alive nil :updated-at "2026-06-14T00:01:00Z"
+                        :worktrees
+                        ((:path "/repo/many" :branch "main" :description ""
+                          :alive nil :sessions (,child ,parent)))))
+                      :loose-workspaces nil)))
+     (setq-local zerostack-board--snapshot snapshot)
+     (zerostack-test--expand-project "/repo/many")
+     (zerostack-board--render snapshot)
+     (should (string-match-p "\\+ show 1 subagent" (buffer-string)))
+     (should-not (string-match-p "Child session" (buffer-string)))
+     (goto-char (point-min))
+     (search-forward "Parent session")
+     (backward-char)
+     (let ((fold (get-text-property (point) 'zerostack-board-fold)))
+       (should (eq (plist-get fold :kind) 'subagents))
+       (should (eq (plist-get fold :mode) 'auto)))
+     (zerostack-board-toggle) ; auto -> children
+     (should (string-match-p "Child session" (buffer-string)))
+     (should-not (string-match-p "\\+ show 1 subagent" (buffer-string)))
+     (goto-char (point-min))
+     (search-forward "Parent session")
+     (backward-char)
+     (zerostack-board-toggle) ; children -> subtree
+     (should (string-match-p "Child session" (buffer-string)))
+     (goto-char (point-min))
+     (search-forward "Parent session")
+     (backward-char)
+     (zerostack-board-toggle) ; subtree -> folded
+     (should-not (string-match-p "Child session" (buffer-string)))
+     (should-not (string-match-p "\\+ show .* subagent" (buffer-string)))
+     (should (string-match-p "1 subagent" (buffer-string)))
+     (should (eq (plist-get (get-text-property (point) 'zerostack-board-fold) :mode)
+                 'folded))
+     (goto-char (point-min))
+     (search-forward "Parent session")
+     (backward-char)
+     (zerostack-board-toggle) ; folded -> children
+     (should (string-match-p "Child session" (buffer-string))))))
 
 (ert-deftest zerostack-test-board-colors-open-thinking-session-yellow ()
   (let ((chat (generate-new-buffer " *zerostack-open-session*")))

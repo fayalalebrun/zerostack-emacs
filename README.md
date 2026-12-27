@@ -230,15 +230,22 @@ fallbacks.
 
 Use `M-x zerostack-board` for a project tree grouped by canonical Git repo,
 worktree, and session. It is backed by `zerostack --emacs-board`, a lightweight
-command that prints one Emacs-readable S-expression and exits. Sessions whose
-working directory is not inside a Git repo are shown under a separate "other
-workspaces" section. Each worktree/workspace initially shows the first five
+command that prints one Emacs-readable S-expression and exits. The board groups
+its tree under foldable **Projects**, **Other workspaces**, and **Missing
+directories** categories. Each worktree/workspace initially shows the first five
 sessions, sorted with live sessions first and then by most-recent update; press
 RET on the `show 5 more` row to expand more. Use `j` to jump to a visible board
 item with completion, `o` to choose and open one, and `A` to dismiss and open a
 session from Needs attention. The Needs attention queue is global: it collects
 the local machine and every loaded SSH host in one list above the machines, and
-remote rows name their host. The board keeps actions pragmatic: `c` creates a
+remote rows name their host. `TAB` cycles a row through folded, children and
+subtree; `C-u TAB` expands its subtree and `C-u -TAB` collapses it. `S-TAB`
+folds or expands every top-level group, and `C-u 1/2/3 TAB` sets the view depth
+to machines/projects, worktrees, or sessions. Fold state and depth persist in
+`board-folds.json` under the zerostack data directory; use
+`M-x zerostack-board-reset-folds` to clear them. Folded and auto-collapsed rows
+summarize hidden sessions with total, live, waiting, and running counts. The
+board keeps actions pragmatic: `c` creates a
 worktree from a project or a new session from a worktree. New worktree branches
 start at `origin/HEAD`, with a default path named `<repo>_<branch>`. Config
 buttons update the persisted provider/model defaults, `s` stops a live session

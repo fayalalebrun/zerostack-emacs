@@ -549,7 +549,7 @@ messages, and compaction summaries, but excludes tool calls, tool results, and
 reasoning. Results open the matching saved session. The first search may need
 to build the local embedding index.
 
-The **Missing directories** section groups saved sessions by their original
+The **Missing directories** category groups saved sessions by their original
 working directory. Choose **Relink…** to change that directory for the group.
 Choose **Relink directory tree…** to include missing descendant directories and
 preserve their relative paths. The destination directories must already exist.
@@ -643,10 +643,11 @@ Projects are canonical Git repos, keyed by Git common dir. Project children are
 the worktrees Git reports for that repo and which still exist in the filesystem,
 including worktrees that currently have no sessions. Worktree rows in Emacs show
 only the branch description, branch name, and a compact directory marker.
-The board groups live and saved sessions by working directory. It lists
-sessions outside Git repositories under `:loose-workspaces` ("other workspaces").
-It lists sessions whose working directories no longer exist under
-`:missing-directories`.
+The board groups live and saved sessions by working directory. The local tree
+and each machine tree present **Projects**, **Other workspaces** (for
+`:loose-workspaces` and pinned directories), and **Missing directories** (for
+`:missing-directories`) as foldable categories. Folded or auto-collapsed nodes
+summarize their hidden sessions by total, live, waiting, and running counts.
 Projects, worktrees, loose workspaces, and sessions with live native Emacs
 sessions sort before inactive ones; sessions are then sorted by most-recent
 update. The board keeps running sessions and sessions waiting for input or
@@ -865,7 +866,16 @@ Main entry points:
 `emacs/zerostack.el` and run `M-x zerostack-board`. The board keeps a separate
 snapshot for each host. `g` refreshes all hosts asynchronously. If a host
 fails, its last snapshot stays visible with a stale marker and a **Retry**
-button. `TAB` folds or expands a machine. The Needs attention queue is global
+button. `TAB` cycles the fold state of any row (category, machine, project,
+worktree, workspace, or session with subagents) through folded, children, and subtree;
+`C-u TAB` expands the row's subtree, `C-u -TAB` collapses it, `S-TAB` folds or
+expands every top-level group, and `C-u 1/2/3 TAB` sets the view depth to
+machines/projects, worktrees, or sessions. Fold state and depth persist across
+refresh, reopening the board, and Emacs restarts; `M-x
+zerostack-board-reset-folds` clears them. Folded and auto-collapsed rows
+summarize hidden sessions by total, live, waiting, and running counts.
+A row's own fold choice takes precedence over an ancestor's children or subtree state. The Needs
+attention queue is global
 across the local machine and every loaded host, so folding a machine leaves its
 attention rows in that queue above the machine trees. `j` and `o` include the
 host name in completion results for visible remote rows.
@@ -909,7 +919,9 @@ Key bindings in `zerostack-board-mode`:
 
 | Key | Action |
 | --- | ------ |
-| `g` | Refresh the board snapshot. |
+| `TAB` | Cycle the fold state of the row at point through folded, children, and subtree. With prefix 1, 2, or 3, set the board depth; `C-u TAB` expands its subtree and `C-u -TAB` collapses it. |
+| `S-TAB` | Fold or expand every top-level group on the board. |
+| `g` | Refresh the board snapshot; folds and depth are preserved. |
 | `l` | [Sign in](#login-in-emacs) to a provider or MCP server on a selected machine. |
 | `S` | Prompt for a semantic search across saved conversations (requires the `veles` feature), then show asynchronously loaded results. `g` reruns the query in the results buffer; `RET` opens its session. |
 | `RET` | Open the item at point. Projects/worktrees open with `dired`; live sessions connect to their socket; inactive sessions start `zerostack --emacs --session <id>`. Subagent lists start collapsed; opening a child session uses its isolated workspace as `default-directory`. Needs-attention rows are collected globally from every loaded machine and also have a clickable `dismiss` button. |
