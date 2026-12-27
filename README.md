@@ -187,7 +187,8 @@ TeX/dvisvgm.
 
 Running `zerostack` starts `emacs -Q -nw` with the client embedded in the binary.
 Use `RET` to send, `M-RET` for a newline, `C-c /` for commands and `C-c z` for
-the project board. `C-c C-c` aborts work. `C-x C-c` exits the standalone Emacs
+the project board. From a remote session it opens the local board without
+pinning the remote directory. `C-c C-c` aborts work. `C-x C-c` exits the standalone Emacs
 and **detaches**: it does not stop the daemon or merge a worktree. Return with
 `zerostack -c` or `zerostack --session NAME`. To stop a daemon, use `s` on the board.
 Graphical clients with WebKit can also display interactive HTML.

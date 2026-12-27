@@ -785,22 +785,31 @@ With prefix argument, read extra command-line ARGS."
   "Add the current project or directory to `zerostack-board' and show it.
 
 The root is resolved with Projectile when available, then `project.el', then
-`default-directory'.  Existing board entries are not duplicated."
+`default-directory'.  Existing board entries are not duplicated.  From a
+remote session, show the local board without pinning the remote directory."
   (interactive)
-  (when (file-remote-p default-directory)
-    (user-error "Use c on the remote machine to choose a directory"))
-  (let* ((dir (zerostack-board--current-directory-root))
-         (snapshot (ignore-errors (zerostack-board--fetch)))
-         (already (and snapshot (zerostack-board--snapshot-has-directory-p snapshot dir)))
-         (added (and (not already) (zerostack-board--remember-directory dir)))
+  (let* ((remote (file-remote-p default-directory))
+         (dir (unless remote (zerostack-board--current-directory-root)))
+         (snapshot
+          (let ((default-directory
+                 (if remote (expand-file-name "~" "/") default-directory)))
+            (ignore-errors (zerostack-board--fetch))))
+         (already (and dir snapshot
+                       (zerostack-board--snapshot-has-directory-p snapshot dir)))
+         (added (and dir (not already)
+                     (zerostack-board--remember-directory dir)))
          (buffer (get-buffer-create zerostack-board-buffer-name)))
     (cond
+     (remote
+      (message "Showing zerostack board; remote directories are not pinned locally"))
      (already (message "zerostack board already contains %s" dir))
      (added (message "Added %s to zerostack board" dir))
      (t (message "zerostack board already has %s pinned" dir)))
     (with-current-buffer buffer
       (unless (derived-mode-p 'zerostack-board-mode)
         (zerostack-board-mode))
+      (when (file-remote-p default-directory)
+        (setq-local default-directory (expand-file-name "~" "/")))
       (if snapshot
           (zerostack-board--apply-snapshot snapshot)
         (zerostack-board-refresh)))

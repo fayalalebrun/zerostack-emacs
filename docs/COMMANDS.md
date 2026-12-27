@@ -879,6 +879,8 @@ attention queue is global
 across the local machine and every loaded host, so folding a machine leaves its
 attention rows in that queue above the machine trees. `j` and `o` include the
 host name in completion results for visible remote rows.
+`C-c z` from a remote chat opens the local board without pinning the remote
+directory.
 
 - Press `c` on a machine to select a directory, even if it has no sessions.
   Press `c` on a workspace or worktree to start there directly.
