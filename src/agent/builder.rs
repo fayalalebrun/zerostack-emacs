@@ -323,6 +323,7 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
                 "openai-codex",
                 &model_id,
                 crate::session::AttachmentKind::Image,
+                None,
             )
             .is_none();
             builder = builder.tool(tools::GenerateImageTool::new(

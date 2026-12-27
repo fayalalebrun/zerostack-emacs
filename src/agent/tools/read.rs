@@ -106,7 +106,7 @@ impl ReadTool {
     }
 
     #[cfg(feature = "multimodal")]
-    fn audio_refusal(&self) -> Option<String> {
+    fn audio_refusal(&self, mime: Option<&str>) -> Option<String> {
         let provider = match self.audio.0 {
             AudioRoute::Codex => "openai-codex",
             AudioRoute::Responses => "openai",
@@ -118,6 +118,7 @@ impl ReadTool {
             provider,
             &self.audio.1,
             crate::session::AttachmentKind::Audio,
+            mime,
         )
     }
 
@@ -146,9 +147,9 @@ impl ReadTool {
         );
 
         #[cfg(feature = "multimodal")]
-        let desc = if self.audio_refusal().is_none() {
+        let desc = if self.audio_refusal(None).is_none() {
             format!(
-                "Listen to audio files (WAV, MP3, OGG, FLAC, M4A, AAC) by reading the file directly. The result includes native audio, not a transcript. {desc}"
+                "Listen to audio files (WAV, MP3, M4A, OGG, WebM, PCM) by reading the file directly. The result includes native audio, not a transcript; any other format has to be converted first. {desc}"
             )
         } else {
             desc
@@ -234,7 +235,7 @@ impl Tool for ReadTool {
                         limit = MAX_INLINE_AUDIO_BYTES / (1024 * 1024)
                     )));
                 }
-                if let Some(reason) = self.audio_refusal() {
+                if let Some(reason) = self.audio_refusal(Some(mime)) {
                     return Err(ToolError::Msg(reason));
                 }
                 let mut bytes = Vec::with_capacity(file_size as usize);
@@ -629,6 +630,34 @@ mod tests {
             .unwrap_err();
 
         assert!(error.to_string().contains("UTF-8") || error.to_string().contains("utf-8"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// The provider validates the container: a FLAC sent as a data URL is
+    /// rejected with a 400 the model cannot act on, so the read says so while
+    /// the file can still be converted.
+    #[cfg(feature = "multimodal")]
+    #[tokio::test]
+    async fn an_audio_format_the_route_rejects_is_refused_with_a_conversion_hint() {
+        let path =
+            std::env::temp_dir().join(format!("zerostack-read-flac-{}.flac", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"fLaC\x00\x00\x00\x22rest").unwrap();
+        let tool = ReadTool::new(None, None, None, 2000)
+            .with_audio(super::AudioRoute::Codex, "gpt-6.3-astra");
+        let error = tool
+            .call(
+                &mut rig::tool::ToolContext::new(),
+                ReadArgs {
+                    path: path.to_string_lossy().to_string(),
+                    offset: None,
+                    limit: None,
+                },
+            )
+            .await
+            .expect_err("audio/flac is not on the Responses audio list");
+        let message = error.to_string();
+        assert!(message.contains("audio/flac"), "{message}");
+        assert!(message.contains("ffmpeg"), "{message}");
         std::fs::remove_file(path).unwrap();
     }
 }

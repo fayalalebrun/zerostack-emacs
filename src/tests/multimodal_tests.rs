@@ -753,6 +753,41 @@ mod audio_delivery {
         );
         let _ = std::fs::remove_file(path);
     }
+
+    #[test]
+    fn a_recording_the_wire_refuses_is_replayed_as_a_note_not_a_data_url() {
+        // A FLAC left in the transcript fails every later request: the
+        // Responses API rejects the MIME in the data URL, so replay keeps the
+        // text and leaves the part out instead.
+        let mut session = Session::new("openai-codex", "gpt-6.3-astra", 128_000);
+        session.add_message(MessageRole::User, "Listen");
+        session.add_tool_call_structured(
+            "read",
+            &serde_json::json!({"path": "game.flac"}),
+            "call-flac",
+            None,
+        );
+        session.add_tool_result_structured("read", "Read audio", "call-flac", None);
+        let mut attachment = crate::session::SessionAttachment::from_stored(
+            "game.flac",
+            "game.flac",
+            "audio/flac",
+            939_950,
+        );
+        attachment.kind = AttachmentKind::Audio;
+        session
+            .messages
+            .last_mut()
+            .and_then(|message| message.tool_result.as_mut())
+            .expect("tool result was recorded")
+            .attachments
+            .push(attachment);
+
+        let history = format!("{:?}", crate::agent::runner::convert_history(&session));
+        assert!(history.contains("unavailable in this request"), "{history}");
+        assert!(history.contains("audio/flac"), "{history}");
+        assert!(!history.contains("zerostack_audio"), "{history}");
+    }
 }
 
 #[cfg(feature = "multimodal")]
@@ -766,15 +801,25 @@ mod transport_gate {
         // Responses encoder had no audio part, so rig swapped in a placeholder
         // and the model heard silence without any error.
         assert_eq!(
-            media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Audio),
+            media_refusal(
+                "openai-codex",
+                "gpt-6.3-astra",
+                AttachmentKind::Audio,
+                Some("audio/wav"),
+            ),
             None
         );
     }
 
     #[test]
     fn a_route_without_an_audio_part_still_refuses_it() {
-        let reason = media_refusal("anthropic", "gpt-6.3-astra", AttachmentKind::Audio)
-            .expect("the anthropic wire cannot carry audio");
+        let reason = media_refusal(
+            "anthropic",
+            "gpt-6.3-astra",
+            AttachmentKind::Audio,
+            Some("audio/wav"),
+        )
+        .expect("the anthropic wire cannot carry audio");
         assert!(reason.contains("route"), "{reason}");
         assert!(reason.contains("cannot carry audio"), "{reason}");
     }
@@ -782,7 +827,12 @@ mod transport_gate {
     #[test]
     fn a_chat_completions_route_carries_audio_the_model_accepts() {
         assert_eq!(
-            media_refusal("openai", "gpt-6.3-astra", AttachmentKind::Audio),
+            media_refusal(
+                "openai",
+                "gpt-6.3-astra",
+                AttachmentKind::Audio,
+                Some("audio/wav"),
+            ),
             None,
             "chat completions encodes input_audio"
         );
@@ -791,15 +841,20 @@ mod transport_gate {
     #[test]
     fn the_model_side_still_refuses_audio_where_the_catalog_says_no() {
         crate::model_discovery::seed_test_discovery();
-        let reason = media_refusal("openai-codex", "test-discovered", AttachmentKind::Audio)
-            .expect("test-discovered is text and image only");
+        let reason = media_refusal(
+            "openai-codex",
+            "test-discovered",
+            AttachmentKind::Audio,
+            Some("audio/wav"),
+        )
+        .expect("test-discovered is text and image only");
         assert!(reason.contains("does not accept audio"), "{reason}");
     }
 
     #[test]
     fn images_are_not_affected_by_the_audio_route_limit() {
         assert_eq!(
-            media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Image),
+            media_refusal("openai-codex", "gpt-6.3-astra", AttachmentKind::Image, None,),
             None
         );
     }
@@ -821,6 +876,41 @@ mod transport_gate {
         assert!(
             warnings[0].contains("cannot carry audio"),
             "the warning must name the transport, not just the model: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn an_audio_container_the_wire_does_not_list_is_refused_with_a_conversion_hint() {
+        // The Responses API reads the MIME out of the data URL and rejects the
+        // whole request for one it does not list, so a FLAC recording would
+        // fail every turn that replays it.
+        let reason = media_refusal(
+            "openai-codex",
+            "gpt-6.3-astra",
+            AttachmentKind::Audio,
+            Some("audio/flac"),
+        )
+        .expect("the Responses wire does not take audio/flac");
+        assert!(reason.contains("audio/flac"), "{reason}");
+        assert!(reason.contains("ffmpeg"), "{reason}");
+        assert_eq!(
+            media_refusal(
+                "openai-codex",
+                "gpt-6.3-astra",
+                AttachmentKind::Audio,
+                Some("audio/mpeg")
+            ),
+            None
+        );
+        // A route that sends the container without a MIME check is left alone.
+        assert_eq!(
+            media_refusal(
+                "opencode-go",
+                "some-model-not-in-any-catalog",
+                AttachmentKind::Audio,
+                Some("audio/flac")
+            ),
+            None
         );
     }
 }

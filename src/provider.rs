@@ -1110,6 +1110,27 @@ pub fn provider_carries_audio(provider: &str) -> bool {
     )
 }
 
+/// Audio container MIME types the Responses wire accepts in an `audio_url`.
+///
+/// The provider reads the MIME from the data URL and rejects the whole request
+/// when it is not one of these: "Invalid audio URL. Expected a raw base64 data
+/// URL with a supported audio MIME type." A FLAC or AAC recording therefore
+/// fails every turn that replays it. This is the list models.dev publishes for
+/// `gpt-6.3-astra`, the model the codex audio route was verified against.
+pub const RESPONSES_AUDIO_MIMES: &[&str] = &[
+    "audio/wav",
+    "audio/mpeg",
+    "audio/mp4",
+    "audio/ogg",
+    "audio/webm",
+    "audio/pcm",
+];
+
+/// Whether this route carries audio as a data URL whose MIME the provider checks.
+pub fn validates_audio_mime(provider: &str) -> bool {
+    matches!(provider, "openai" | "openai-codex" | "codex")
+}
+
 pub fn supports_reasoning_effort(provider: &str, model: &str) -> bool {
     !supported_reasoning_efforts(provider, model).is_empty()
 }

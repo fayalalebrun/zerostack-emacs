@@ -243,13 +243,32 @@ pub fn load_attachment(path: &Path) -> std::io::Result<MediaAttachment> {
     })
 }
 
+/// Why an audio container cannot ride `provider`'s wire, or `None` when it can.
+///
+/// The Responses API reads the MIME out of the data URL and rejects the whole
+/// request for a format it does not list, so the gate has to look at the
+/// container and not only at whether the model takes audio.
+pub fn audio_format_refusal(provider: &str, mime: &str) -> Option<String> {
+    if !crate::provider::validates_audio_mime(provider)
+        || crate::provider::RESPONSES_AUDIO_MIMES.contains(&mime)
+    {
+        return None;
+    }
+    Some(format!(
+        "the {provider} route cannot send {mime} recordings (it takes {}). Convert it first with the shell tool, for example: ffmpeg -i <file> -ac 1 -ar 16000 -b:a 32k out.mp3",
+        crate::provider::RESPONSES_AUDIO_MIMES.join(", ")
+    ))
+}
+
 /// Why a piece of media cannot be delivered, or `None` when it can.
 ///
-/// Check both the catalog and the wire. Unknown modalities are not an explicit refusal.
+/// Check the catalog, the wire, and — when `mime` is known — the audio container.
+/// Unknown modalities and unknown formats are not an explicit refusal.
 pub fn media_refusal(
     provider: &str,
     model: &str,
     kind: crate::session::AttachmentKind,
+    mime: Option<&str>,
 ) -> Option<String> {
     use crate::session::AttachmentKind;
     match kind {
@@ -265,6 +284,9 @@ pub fn media_refusal(
                     "the {provider} route cannot carry audio (no audio part on its wire)"
                 ));
             }
+            if let Some(reason) = mime.and_then(|mime| audio_format_refusal(provider, mime)) {
+                return Some(reason);
+            }
             None
         }
         AttachmentKind::Image => {
@@ -279,7 +301,7 @@ pub fn media_refusal(
 
 /// Whether the route can deliver this attachment.
 pub fn model_accepts(provider: &str, model: &str, attachment: &SessionAttachment) -> bool {
-    media_refusal(provider, model, attachment.kind).is_none()
+    media_refusal(provider, model, attachment.kind, Some(&attachment.mime)).is_none()
 }
 
 /// Split freshly loaded media into what the model can accept and what it cannot.
@@ -299,7 +321,12 @@ pub fn filter_for_model(
             MediaAttachment::Audio { .. } => crate::session::AttachmentKind::Audio,
             MediaAttachment::Document { .. } => crate::session::AttachmentKind::Document,
         };
-        let refusal = media_refusal(provider, model, kind);
+        let mime = match &attachment {
+            MediaAttachment::Image { mime, .. }
+            | MediaAttachment::Audio { mime, .. }
+            | MediaAttachment::Document { mime, .. } => mime.as_str(),
+        };
+        let refusal = media_refusal(provider, model, kind, Some(mime));
         if refusal.is_none() {
             accepted.push(attachment);
         } else {

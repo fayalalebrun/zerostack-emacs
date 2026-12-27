@@ -633,9 +633,12 @@ fn tool_result_messages(
             ));
             continue;
         }
-        if let Some(reason) =
-            crate::extras::multimodal::media_refusal(provider, model, attachment.kind)
-        {
+        if let Some(reason) = crate::extras::multimodal::media_refusal(
+            provider,
+            model,
+            attachment.kind,
+            Some(&attachment.mime),
+        ) {
             output.push_str(&format!(
                 "\n[{} unavailable in this request: {reason}. Earlier delivery is unknown.]",
                 attachment.filename

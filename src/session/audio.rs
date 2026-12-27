@@ -80,9 +80,16 @@ pub(crate) fn report() -> String {
     )
 }
 
+/// Whether the route will actually send this recording: a container the wire
+/// refuses takes no room in the window.
+fn sends_audio(provider: &str, mime: &str) -> bool {
+    !crate::provider::validates_audio_mime(provider)
+        || crate::provider::RESPONSES_AUDIO_MIMES.contains(&mime)
+}
+
 impl Session {
     fn responses_audio(&self) -> bool {
-        matches!(self.provider.as_str(), "openai-codex" | "codex" | "openai")
+        crate::provider::validates_audio_mime(&self.provider)
     }
 
     /// Active recordings in the transcript plus uploads not yet attached: what
@@ -98,6 +105,7 @@ impl Session {
                 if clip.kind == AttachmentKind::Audio
                     && !clip.audio_evicted
                     && !clip.request_evicted
+                    && sends_audio(&self.provider, &clip.mime)
                 {
                     usage.add(clip.duration_ms, clip.size_bytes);
                 }
@@ -160,6 +168,7 @@ impl Session {
         let mut usage = self.active_usage();
         let mut removed = Usage::default();
         let mut clips = Vec::new();
+        let provider = self.provider.clone();
         for (index, msg) in self.messages.iter_mut().enumerate().skip(first) {
             for clip in msg.attachments.iter_mut().chain(
                 msg.tool_result
@@ -169,6 +178,7 @@ impl Session {
                 if clip.kind == AttachmentKind::Audio
                     && !clip.audio_evicted
                     && !clip.request_evicted
+                    && sends_audio(&provider, &clip.mime)
                 {
                     clips.push((index, clip));
                 }
@@ -282,6 +292,33 @@ mod tests {
         let s: Session = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert!(s.messages[0].attachments[0].audio_evicted);
         assert!(!s.messages[1].attachments[0].audio_evicted);
+    }
+
+    /// The wire refuses a container it does not list, so that recording never
+    /// rides a request: it must take no room in the window and must not push a
+    /// real recording out.
+    #[test]
+    fn a_container_the_wire_refuses_takes_no_room_in_the_window() {
+        let _guard = test_lock();
+        let mut s = Session::new("openai-codex", "gpt", 10000);
+        clip(&mut s, 19 * 60);
+        s.add_tool_result("read", "recording");
+        let mut flac =
+            SessionAttachment::from_stored("game.flac", "game.flac", "audio/flac", 939_950);
+        flac.duration_ms = Some(5 * 60 * 1000);
+        s.messages
+            .last_mut()
+            .unwrap()
+            .tool_result
+            .as_mut()
+            .unwrap()
+            .attachments
+            .push(flac);
+        s.refresh_audio_usage();
+        let report = report();
+        assert!(report.contains("Audio remaining: 1m 00s / 20m"), "{report}");
+        assert!(report.contains("Active recordings: 1"), "{report}");
+        assert!(s.preflight_audio().is_none(), "{report}");
     }
     /// One turn labels a sweep and reads its recordings in batches. Every batch
     /// pushes the request past the window, and the turn has to outlive as many

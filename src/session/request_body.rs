@@ -99,8 +99,13 @@ impl Session {
         if attachment.request_evicted || attachment.audio_evicted {
             return false;
         }
-        if crate::extras::multimodal::media_refusal(&self.provider, &self.model, attachment.kind)
-            .is_some()
+        if crate::extras::multimodal::media_refusal(
+            &self.provider,
+            &self.model,
+            attachment.kind,
+            Some(&attachment.mime),
+        )
+        .is_some()
         {
             return false;
         }

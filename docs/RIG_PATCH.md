@@ -104,6 +104,14 @@ confirmation that the part is decoded rather than ignored.
 For OpenAI Responses and Codex, `read` advertises native audio if the model
 catalog does not refuse it. A read checks the model again before it returns
 bytes. Other tool transports refuse audio instead of sending base64 as text.
+The route also checks the container, not only the modality: the API reads the
+MIME out of the data URL and rejects the whole request for one it does not list
+(`Invalid audio URL. Expected a raw base64 data URL with a supported audio MIME
+type.`). `provider::RESPONSES_AUDIO_MIMES` holds the accepted containers
+(wav, mpeg, mp4, ogg, webm, pcm) and `media_refusal` refuses a FLAC or AAC
+recording in `read`, in an upload, and on replay, where a stored one becomes a
+note instead of a request that fails every turn. The audio window ignores a
+recording the wire refuses.
 This does not change the separate user upload path.
 
 Rig has no audio variant in `ToolResultContent`. The live tool and history
