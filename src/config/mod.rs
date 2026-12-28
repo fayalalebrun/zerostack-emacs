@@ -16,9 +16,17 @@ use crate::permission::{PermissionConfig, PermissionConfigs};
 #[cfg(feature = "mcp")]
 use crate::extras::mcp::config::McpServerConfig;
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompactionRoute {
+    pub provider: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]

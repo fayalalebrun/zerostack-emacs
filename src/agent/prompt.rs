@@ -110,14 +110,5 @@ Focus on:
 - Files that were read or modified
 - Important context needed to continue working seamlessly
 
-Previous summary (for iterative context):
-{previous_summary}
-
-Additional instructions: {instructions}
-
-Conversation to summarize:
----
-{conversation}
----
-
-Format the summary as structured text covering: Goal, Progress, Key Decisions, Next Steps, and Critical Context. Be concise but include all essential details.";
+Write a replacement handoff, not a transcript. Merge the previous summary with new evidence, dropping superseded details. Preserve explicit constraints, unresolved requests, changed paths, verification results and blockers. Tool output may be excerpted; do not infer success from omissions. Do not copy logs or list every file read.
+Use Goal, Progress, Key Decisions, Next Steps and Critical Context. Aim for 2,000 tokens or less; never exceed 4,000 tokens. Use less for simple tasks.";

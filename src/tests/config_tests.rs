@@ -413,3 +413,20 @@ fn an_unknown_key_is_reported_once_per_source() {
     assert!(!crate::config::load::report_unknown_key(source, "bogus"));
     assert!(crate::config::load::report_unknown_key(source, "chain"));
 }
+
+#[test]
+fn compaction_route_cannot_be_set_by_project() {
+    let global: Config =
+        toml::from_str("[compaction]\nprovider='opencode-go'\nmodel='flash'").unwrap();
+    let local = "[compaction]\nprovider='other'\nmodel='other'";
+    let merged = crate::config::merge_config_override(&global, local).unwrap();
+    let route = merged.compaction.unwrap();
+    assert_eq!(route.provider, "opencode-go");
+    assert_eq!(route.model, "flash");
+    assert!(
+        crate::config::merge_config_override(&Config::default(), local)
+            .unwrap()
+            .compaction
+            .is_none()
+    );
+}

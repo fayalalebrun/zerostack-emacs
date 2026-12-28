@@ -395,6 +395,30 @@ original command. Builds without the feature keep the historical bash execution
 path. When compiled with `rtk`, the bash tool exposes a per-call `disable_rtk`
 boolean so the agent can bypass RTK for commands that need raw output.
 
+## Compaction model and summary size
+
+Manual and automatic compaction use the active chat provider and model by
+default. To send the history being summarized to a different model, add a
+complete route to your personal or system config (not project config):
+
+```toml
+[compaction]
+provider = "opencode-go"
+model = "deepseek-v4.1-flash"
+```
+
+Choose a provider you trust with the conversation and a model with enough
+context. A different provider uses its own global credentials, not the chat's
+CLI key. Errors do not silently fall back to the chat model. Remove the table
+to follow the chat model again.
+
+The summarizer gets the previous summary once, plus excerpts of tool results
+(up to 2 KiB each, sharing 64 KiB of output; repeated long outputs are marked).
+This does not shorten user messages, assistant replies, the retained recent
+history or the archived session. The prompt requests a summary of about 2,000
+tokens or less, with a 4,000-token ceiling in the instructions, not a hard
+output cutoff.
+
 ## Mid-turn compaction
 
 Auto-compaction protects long tool-call sequences in Emacs.

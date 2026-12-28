@@ -513,3 +513,21 @@ fn compacted_context_returns_summary_after_compress() {
     assert_eq!(summary, Some("the summary"));
     assert_eq!(index, 1);
 }
+
+#[test]
+fn compaction_usage_belongs_to_summarizer_not_chat() {
+    let mut s = Session::new("openai-codex", "chat", 128000);
+    s.add_compaction_provider_call(
+        "opencode-go",
+        "flash",
+        crate::event::ProviderCall {
+            call_index: 0,
+            usage: Default::default(),
+            duration_ms: 1,
+        },
+    );
+    assert_eq!(s.provider_calls[0].provider, "opencode-go");
+    assert_eq!(s.provider_calls[0].model, "flash");
+    assert_eq!(s.provider, "openai-codex");
+    assert_eq!(s.model, "chat");
+}

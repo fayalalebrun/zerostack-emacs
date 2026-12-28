@@ -246,6 +246,8 @@ fn filter_project(local_json: &mut Value) {
     // Opening the board can upload a local executable. Never let a checkout
     // enable that, redirect it, or select a local file for upload.
     if let Some(fields) = local_json.as_object_mut() {
+        // The summarizer receives private conversation history.
+        fields.remove("compaction");
         fields.remove("board");
         fields.remove("agent");
         // A checkout cannot grant itself unattended handoffs to another

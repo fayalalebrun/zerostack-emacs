@@ -3682,6 +3682,7 @@ mod imp {
             let previous_summary = session.compactions.last().map(|c| c.summary.to_string());
             let saved_tokens = messages.iter().map(|m| m.estimated_tokens).sum::<u64>();
             (
+                session.provider.to_string(),
                 session.model.to_string(),
                 cut_idx,
                 messages,
@@ -3690,17 +3691,33 @@ mod imp {
             )
         };
 
-        let (model, cut_idx, messages, previous_summary, saved_tokens) = plan;
-        let client = server.client.lock().await.clone();
+        let (active, model, cut_idx, messages, previous_summary, saved_tokens) = plan;
+        let (provider, model) = match &server.cfg.compaction {
+            Some(route) => (route.provider.as_str(), route.model.as_str()),
+            None => (active.as_str(), model.as_str()),
+        };
+        let client = if provider == active {
+            server.client.lock().await.clone()
+        } else {
+            // Never forward the active provider's CLI credential to another service.
+            let global = crate::config::load_global()?;
+            crate::provider::create_client(
+                provider,
+                None,
+                &global.custom_providers_map(),
+                global.api_keys.as_ref(),
+                None,
+            )?
+        };
         let compression = client
-            .compress_messages(&model, &messages, previous_summary.as_deref(), instructions)
+            .compress_messages(model, &messages, previous_summary.as_deref(), instructions)
             .await?;
 
         let sections = session_sections(server).await;
         let (tokens, context_window) = {
             let mut session = server.session.lock().await;
             if let Some(call) = compression.provider_call {
-                session.add_compaction_provider_call(call.call_index, call.usage, call.duration_ms);
+                session.add_compaction_provider_call(provider, model, call);
             }
             if !server.cli.no_session {
                 crate::session::storage::archive_pre_compaction(&session)?;

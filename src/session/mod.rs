@@ -744,33 +744,38 @@ impl Session {
         usage: crate::event::TokenUsage,
         duration_ms: u64,
     ) {
+        self.sync_context_usage(Some(usage));
         self.add_provider_call_with_purpose(
-            call_index,
-            usage,
-            duration_ms,
+            self.provider.clone(),
+            self.model.clone(),
+            crate::event::ProviderCall {
+                call_index,
+                usage,
+                duration_ms,
+            },
             ProviderCallPurpose::Agent,
         );
     }
 
     pub fn add_compaction_provider_call(
         &mut self,
-        call_index: usize,
-        usage: crate::event::TokenUsage,
-        duration_ms: u64,
+        provider: &str,
+        model: &str,
+        call: crate::event::ProviderCall,
     ) {
         self.add_provider_call_with_purpose(
-            call_index,
-            usage,
-            duration_ms,
+            provider.into(),
+            model.into(),
+            call,
             ProviderCallPurpose::Compaction,
         );
     }
 
     fn add_provider_call_with_purpose(
         &mut self,
-        call_index: usize,
-        usage: crate::event::TokenUsage,
-        duration_ms: u64,
+        provider: CompactString,
+        model: CompactString,
+        call: crate::event::ProviderCall,
         purpose: ProviderCallPurpose,
     ) {
         let message_index = self
@@ -778,17 +783,14 @@ impl Session {
             .iter()
             .rposition(|message| message.role == MessageRole::User)
             .unwrap_or(0);
-        // Publish the provider's real figures before they are moved into the
-        // record, so `get_context_remaining` answers with billed tokens.
-        self.sync_context_usage(Some(usage));
         self.provider_calls.push(SessionProviderCall {
             message_index,
-            call_index,
-            provider: self.provider.clone(),
-            model: self.model.clone(),
+            call_index: call.call_index,
+            provider,
+            model,
             purpose,
-            usage: usage.into(),
-            duration_ms,
+            usage: call.usage.into(),
+            duration_ms: call.duration_ms,
         });
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
     }

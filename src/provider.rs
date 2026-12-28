@@ -704,16 +704,26 @@ fn resolve_codex_effort(body: &mut serde_json::Map<String, serde_json::Value>) {
     };
     body["reasoning"]["effort"] = effort.into();
     if let Some(input) = body.get_mut("input").and_then(|v| v.as_array_mut()) {
-        let developer = |text: String| serde_json::json!({"role":"developer", "content":[{"type":"input_text", "text":text}]});
-        if let Some((initial, update)) = budget {
-            input.insert(0, developer(initial));
-            if let Some(update) = update {
-                input.push(developer(update));
-            }
+        insert_effort_guidance(input, instructions, budget);
+    }
+}
+
+fn insert_effort_guidance(
+    input: &mut Vec<serde_json::Value>,
+    instructions: Option<String>,
+    budget: Option<(String, Option<String>)>,
+) {
+    let developer = |text: String| serde_json::json!({"role":"developer", "content":[{"type":"input_text", "text":text}]});
+    // The deadline changes every root turn. Keep it after all replayable
+    // messages, including tool outputs, so even the last turn can be reused.
+    if let Some((initial, update)) = budget {
+        input.push(developer(initial));
+        if let Some(update) = update {
+            input.push(developer(update));
         }
-        if let Some(text) = instructions.filter(|text| !text.is_empty()) {
-            input.insert(0, developer(text));
-        }
+    }
+    if let Some(text) = instructions.filter(|text| !text.is_empty()) {
+        input.insert(0, developer(text));
     }
 }
 
@@ -1229,12 +1239,7 @@ impl AnyClient {
         previous_summary: Option<&str>,
         instructions: Option<&str>,
     ) -> anyhow::Result<CompressionResult> {
-        let conversation = serialize_conversation(messages);
-
-        let prompt = prompt::COMPACTION_PROMPT
-            .replace("{conversation}", &conversation)
-            .replace("{previous_summary}", previous_summary.unwrap_or("(none)"))
-            .replace("{instructions}", instructions.unwrap_or("(none)"));
+        let prompt = compaction_prompt(messages, previous_summary, instructions);
 
         let model = self.completion_model(model_name.to_string());
         summarize_with_model(model, prompt).await
@@ -1552,8 +1557,37 @@ where
     })
 }
 
+fn compaction_prompt(
+    messages: &[SessionMessage],
+    previous: Option<&str>,
+    instructions: Option<&str>,
+) -> String {
+    // Session::compress also installs the summary as the first system message.
+    let messages = match messages {
+        [first, rest @ ..]
+            if first.role == crate::session::MessageRole::System
+                && Some(first.content.as_str()) == previous =>
+        {
+            rest
+        }
+        _ => messages,
+    };
+    format!(
+        "{}\n\nPrevious summary:\n{}\n\nAdditional instructions: {}\n\nConversation to summarize:\n{}",
+        prompt::COMPACTION_PROMPT,
+        previous.unwrap_or("(none)"),
+        instructions.unwrap_or("(none)"),
+        serialize_conversation(messages)
+    )
+}
+
 pub(crate) fn serialize_conversation(messages: &[SessionMessage]) -> String {
     let mut result = String::new();
+    // Share a fixed excerpt budget among tool results. Short results leave
+    // room for later ones; never shorten user instructions or assistant text.
+    let mut remaining = 64 * 1024usize;
+    let mut results = messages.iter().filter(|m| m.tool_result.is_some()).count();
+    let mut seen = std::collections::HashSet::new();
     for msg in messages {
         let role_tag = match msg.role {
             crate::session::MessageRole::User => "User",
@@ -1566,10 +1600,26 @@ pub(crate) fn serialize_conversation(messages: &[SessionMessage]) -> String {
                 "ToolCall"
             }
             crate::session::MessageRole::ToolResult => {
-                if msg.tool_result.is_none() {
+                let Some(tool) = &msg.tool_result else {
                     continue;
+                };
+                let budget = (remaining / results).min(2048);
+                results -= 1;
+                let text = msg.content.as_str();
+                if text.len() > 64 && !seen.insert(text) {
+                    result.push_str(&format!(
+                        "[ToolResult]: {} (repeated output)\n\n",
+                        tool.name
+                    ));
+                } else if budget < 64 {
+                    result.push_str(&format!("[ToolResult]: {} (output omitted)\n\n", tool.name));
+                } else {
+                    let excerpt =
+                        crate::extras::truncate::truncate_middle(text, budget, "[...excerpt...]");
+                    remaining -= excerpt.len();
+                    result.push_str(&format!("[ToolResult]: {excerpt}\n\n"));
                 }
-                "ToolResult"
+                continue;
             }
             crate::session::MessageRole::SubagentToolCall => "SubagentToolCall",
         };
@@ -2542,6 +2592,47 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn changing_deadline_preserves_history_including_tool_outputs() {
+        let history = vec![
+            json!({"role":"user","content":"task"}),
+            json!({"type":"function_call_output","output":"done"}),
+        ];
+        let mut a = history.clone();
+        let mut b = history.clone();
+        super::insert_effort_guidance(&mut a, Some("stable".into()), Some(("first".into(), None)));
+        super::insert_effort_guidance(
+            &mut b,
+            Some("stable".into()),
+            Some(("second".into(), Some("renewal".into()))),
+        );
+        assert_eq!(a[..3], b[..3]);
+        assert_eq!(a[1..3], history);
+        assert_eq!(a[3]["content"][0]["text"], "first");
+        assert_eq!(b[3]["content"][0]["text"], "second");
+        assert_eq!(b[4]["content"][0]["text"], "renewal");
+    }
+
+    #[test]
+    fn compaction_excerpts_only_tool_outputs_and_includes_summary_once() {
+        use crate::session::{MessageRole, Session};
+        let mut s = Session::new("openai", "model", 128000);
+        s.add_message(MessageRole::System, "prior handoff");
+        let user = "{instructions}".repeat(500);
+        s.add_message(MessageRole::User, &user);
+        for n in 0..100 {
+            s.add_tool_result("bash", &format!("start {n} {} end {n}", "界".repeat(900)));
+        }
+        s.add_tool_result("bash", &format!("start 99 {} end 99", "界".repeat(900)));
+        let prompt = super::compaction_prompt(&s.messages, Some("prior handoff"), Some("focus"));
+        assert_eq!(prompt.matches("prior handoff").count(), 1);
+        assert!(prompt.contains(&user));
+        assert!(prompt.contains("start 0") && prompt.contains("end 99"));
+        assert!(prompt.contains("repeated output"));
+        assert!(prompt.len() < 76000);
+        assert!(s.messages[2].content.len() > 2600);
+    }
+
+    #[test]
     fn a_catalog_effort_the_crate_does_not_know_still_travels() {
         // `ultra` is advertised by several models and named nowhere in this
         // crate. A closed allowlist here would reject what the provider
@@ -2607,9 +2698,9 @@ mod tests {
             let body = request("persistent");
             assert_eq!(body["reasoning"]["effort"], "disabled");
             assert_eq!(body["input"][0]["role"],"developer");
-            assert_eq!(body["input"][1]["role"],"developer");
-            assert_eq!(super::input_item_text(&body["input"][1]).unwrap(), "<developer_instructions>Track time.</developer_instructions>\n\nFinish by 1970-01-01 01:00:00 UTC.");
-            assert_eq!(body["input"][2]["role"],"user");
+            assert_eq!(body["input"][2]["role"],"developer");
+            assert_eq!(super::input_item_text(&body["input"][2]).unwrap(), "<developer_instructions>Track time.</developer_instructions>\n\nFinish by 1970-01-01 01:00:00 UTC.");
+            assert_eq!(body["input"][1]["role"],"user");
             assert_eq!(request("high")["input"].as_array().unwrap().len(),1);
         }).await;
         assert_eq!(request("persistent")["input"].as_array().unwrap().len(), 2);
