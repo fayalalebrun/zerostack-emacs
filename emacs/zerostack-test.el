@@ -4788,6 +4788,18 @@ postMessage({zsControl:steps.shift()},'*');
              (should (equal (buffer-local-value 'default-directory b) "/ssh:lab:/project/"))))
        (mapc #'kill-buffer opened)))))
 
+(ert-deftest zerostack-tracks-display-client-local-time ()
+  (let ((original (getenv "TZ")))
+    (unwind-protect
+        (progn
+          (set-time-zone-rule "CET-1CEST,M3.5.0,M10.5.0/3")
+          (should (equal (zerostack-board--track-time "2026-12-28T11:22:23.987841082Z")
+                         "2026-12-28 12:22 CET"))
+          (should (equal (zerostack-board--track-time "2026-07-01T23:15:00Z")
+                         "2026-07-02 01:15 CEST"))
+          (should (equal (zerostack-board--track-time nil) "never")))
+      (set-time-zone-rule original))))
+
 (ert-deftest zerostack-tracks-only-show-configured-owner-and-retain-stale-findings ()
   (zerostack-test--with-board-buffer
     (let* ((data "[{\"id\":\"id-1\",\"title\":\"Review\",\"status\":\"completed\",\"unread\":true,\"history\":[{\"text\":\"First\\nsecond\"}],\"sessions\":[\"abc\"]}]")

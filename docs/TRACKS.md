@@ -24,8 +24,9 @@ zerostack track dismiss ID
 
 Replace `ID` with a track UUID or an unambiguous prefix. `check` brings the
 check forward to now. `dismiss` marks the finding read without deleting it.
-**No timer is installed automatically.** To handle due work without manual
-checks, set up the [owner's clock](#set-up-the-clock) below.
+Open the personal chat or run `zerostack agent start` once to start automatic
+scheduling. The daemon keeps working after you close the chat. No timer unit
+or separate tool list is needed.
 
 In `M-x zerostack-board`:
 
@@ -43,8 +44,9 @@ to a phone. Without a connected client, findings wait on the host.
 
 ## Schedule and inspect work
 
-For monitoring, [approve read-only sources](#approve-investigation-sources)
-first. Then ask in the coding conversation, for example:
+For monitoring, ask in personal chat. If you ask in a coding conversation,
+review the imported instructions on the owner and **resume** the track first.
+For example:
 
 > Check this PR every two hours starting now. Summarize new reviews, flag any
 > requests for changes, and tell me when it merges.
@@ -72,17 +74,17 @@ zerostack track complete ID
 - `pause` or `complete` stops scheduling. `resume` preserves the old deadline;
   overdue tracks are eligible on the next tick. `snooze` reactivates at a future
   time. `check` reactivates now, **including any repeat schedule**. An edit or
-  pause invalidates a pending result, but cannot undo an already issued read.
+  pause invalidates a pending result, but cannot undo actions already taken.
 - `notify` (default) posts the instructions or title directly to Tracks, without
-  a provider, MCP connection or agent session. `investigate` uses a model and
-  requires approved sources. It reports findings, not automated changes. Ask
+  a model turn or MCP connection. `investigate` schedules a follow-up in
+  the main personal conversation with its usual tools and permissions. Ask
   the personal agent to complete the track or use `complete` to stop recurring
   monitoring. For a separate deadline, ask for a second, one-off reminder.
 
 `zerostack agent host` resolves the owner without contacting it. `agent start`
 starts or resumes the personal daemon and returns JSON attachment metadata.
 `agent status` and `agent stop` inspect or stop the idle daemon. Stopping it
-doesn't disable scheduled work. The next investigation can start it again.
+stops automatic scheduling until the next start.
 The personal chat works directly on the owner with `track_list`, `track_history`,
 `track_create` and `track_update`. In standard mode, the last two ask by default.
 
@@ -131,7 +133,7 @@ for sensitive details before approving. The daemon supplies the session ID.
   while connected, and replays pending proposals on reattach. A delay like
   `2h` starts at proposal time. Retrying the same proposal after a lost receipt
   won't create a second track, move the deadline or undo subsequent edits.
-- **Without the laptop:** the owner's `track run-due` collects its own local
+- **Without the laptop:** the personal daemon collects its own local
   proposals. To also collect from `coding`, give the owner noninteractive SSH
   access to that account and add the following to the **owner's global**
   `config.toml`:
@@ -146,75 +148,44 @@ collect-from = ["coding"]
 ```
 
 This pull is optional. Only list machines you trust to schedule work, including
-investigations against the owner's approved sources. Use the same host entries
+proposals for investigations. Use the same host entries
 on both machines for working session links, and one owner for each source outbox.
 Each tick requests up to 16 pending proposals per source, even if its session
 daemon has stopped. An unreachable source doesn't block checks on other tracks.
-The timer cannot approve a permission prompt: `track_propose` asks by default,
+`track_propose` asks by default,
 even in `yolo`. Only grant it on the **source** if you want to skip that review
 for future requests. See [Permissions](CONFIG.md#permissions).
 
-## Approve investigation sources
+## How scheduled turns work
 
-Use the owner's **global** config, alongside the normal `[mcp_servers.NAME]`
-entries. This example assumes a server named `reviews` with these original tool
-names; use the actual names your server exposes:
+While the personal daemon runs, it wakes at the next deadline. Local edits
+signal it immediately; CLI and remote edits are picked up within 30 seconds.
+A separate collection pass checks proposal sources every minute. `track run-due`
+is still available as a manual pass, not a prerequisite.
 
-```toml
-[agent.check-tools]
-reviews = ["get_pull_request", "list_reviews"]
-```
+A busy conversation finishes its queued work first. The daemon then submits
+the oldest due investigation as a labelled prompt with the instructions,
+schedule and previous observation. It uses the conversation history, model,
+MCP discovery and normal permission checks. **This is not a read-only sandbox.**
+An approval request can wait for you just as in an interactive turn. The prompt,
+tool activity and response appear in chat. The final reply also becomes the
+track report; `NO_CHANGE` advances the schedule without adding an unread finding.
+An interrupted turn pauses for review rather than automatically repeating actions.
 
-The list is empty by default. Every `investigate` track can use all these
-exact server/tool pairs with model-selected arguments. Only grant tools you
-trust to be read-only for **all** arguments. Use narrowly scoped credentials;
-don't grant a generic query executor, write tool, or unrestricted URL fetcher.
-A tool marked destructive or non-read-only is excluded, but a server can omit
-or misstate hints. Tool results and previous findings are untrusted data and may
-be sent to the configured model. After changing grants or credentials, stop and
-restart the idle personal daemon to pick up the new config.
+## Upgrading and running unattended
 
-Scheduled checks have no interactive tools, shell, local file access, subagents,
-permission prompts, discovery, chat history or ability to change tracks. `yolo`,
-session approvals and `allow_all_mcp_calls` do not expand their tool set. The
-personal working directory ignores project config. An investigation needs the
-`mcp` feature. Its model turn is capped at eight rounds and the whole check at
-three minutes. A check must successfully query a source before reporting. A
-`NO_CHANGE` reply advances the schedule without clearing older unread findings.
-A failed check pauses with an unread explanation; fix the issue and check again.
+Upgrade the owner and clients together, stop the old daemon when idle, then
+run `zerostack agent start`. The first store write upgrades `tracks.json` to
+version 2; older binaries cannot use it. Back it up first if you need to revert.
+Old active investigations and new imported investigations start paused with
+an unread notice. Review the instructions before `zerostack track resume ID`.
+Personal-chat creations need no extra resume. Reminders continue as before.
+The old `[agent.check-tools]` setting is accepted but no longer restricts tools.
 
-## Set up the clock
-
-Install a stable `zerostack` executable **on the owner**. The SSH upload cache
-is not an installation path. From a checkout on the owner, inspect the
-[service](../examples/systemd/zerostack-tracks.service) and
-[timer](../examples/systemd/zerostack-tracks.timer) first. Adjust `ExecStart` if
-needed. To opt in on a machine with a systemd user manager:
-
-```sh
-mkdir -p ~/.config/systemd/user
-cp examples/systemd/zerostack-tracks.{service,timer} ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now zerostack-tracks.timer
-systemctl --user list-timers zerostack-tracks.timer
-journalctl --user -u zerostack-tracks.service
-```
-
-Enable lingering so the user manager runs while logged out (the board shows
-`⚠ no linger` on a host that lacks it) and so it can find the same executable
-dependencies, credentials, config,
-data and runtime directories as SSH. Use absolute paths for MCP commands if
-needed. Disable with `systemctl --user disable --now zerostack-tracks.timer`.
-Without systemd, run `zerostack track run-due` periodically under the same user.
-
-The timer supplies one clock for all tracks. An idle tick starts no model or MCP
-client. One invocation delivers all due reminders and attempts at most one
-investigation, oldest due first. `busy` means it remains due. `accepted` means
-the personal daemon owns the check, **not** that it has finished. The daemon
-claims only an eligible track while idle; the deadline stays due until a matching
-result is saved. After a crash the next daemon can retry, so source reads may
-repeat. A one-shot completes on success. A dispatch failure before admission
-leaves work due; see the service log for startup errors.
+Disable the old `zerostack-tracks.timer` if installed. For an always-on host,
+start `zerostack agent start` at login or boot using a stable installation.
+Check `loginctl show-user "$USER" -p Linger` if the user service must survive
+logout. The daemon does not install a boot service itself.
 
 `tracks.json` lives under `ZS_DATA_DIR` (normally `~/.local/share/zerostack`).
 It stores the personal session UUID, schedules, linked session IDs, pending run

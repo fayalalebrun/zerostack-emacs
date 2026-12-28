@@ -263,8 +263,9 @@ process, and `x` moves a worktree/session to trash after confirmation.
 
 Ask in chat, “Keep an eye on this PR and let me know if anyone requests changes.”
 The assistant hands the follow-up to your personal agent as a track. On the
-board, `a` opens the personal chat and `t` manages an existing track. One optional
-timer runs reminders and approved checks locally or on a trusted SSH host.
+board, `a` opens the personal chat and `t` manages an existing track. The personal
+daemon runs reminders and scheduled chat turns locally or on a trusted SSH host.
+Review and resume investigations imported from coding sessions.
 See [Personal agent and Tracks](docs/TRACKS.md) for setup and offline delivery.
 
 The Nix dev shell includes Emacs with SVG image support plus TeX/dvisvgm.

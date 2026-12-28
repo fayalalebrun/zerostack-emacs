@@ -1,4 +1,4 @@
-//! Personal follow-ups. The clock only invokes `run-due`; all decisions and
+//! Personal follow-ups. The personal daemon owns the clock; all decisions and
 //! mutations happen on one host. The SSH client never mirrors the store.
 pub(crate) mod handoff;
 pub(crate) mod store;
@@ -24,7 +24,7 @@ pub enum AgentCommand {
     Start,
     /// Inspect without starting a session.
     Status,
-    /// Stop the idle personal daemon. Does not disable the timer.
+    /// Stop the idle personal daemon. Automatic scheduling stops with it.
     Stop,
 }
 
@@ -62,7 +62,7 @@ pub enum TrackCommand {
     Check {
         id: String,
     },
-    /// Timer entry point. Runs only on the owner, never forwards via SSH.
+    /// Manual scheduling pass. Runs only on the owner, never forwards via SSH.
     RunDue,
 }
 
@@ -105,7 +105,7 @@ pub async fn dispatch(cli: &Cli, cfg: &Config) -> Result<()> {
                     command: TrackCommand::RunDue
                 })
             ),
-            "install the timer on the agent host, not this client"
+            "run-due is local to the agent host"
         );
         let mut args = std::env::args().skip(1).collect::<Vec<_>>();
         ensure!(

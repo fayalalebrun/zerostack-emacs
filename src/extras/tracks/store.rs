@@ -39,7 +39,7 @@ pub struct Fields {
     /// Repeat after a check (e.g. 2h), or once.
     #[arg(long)]
     pub interval: Option<String>,
-    /// Notify without a model (default), or investigate using approved MCP tools.
+    /// Notify without a model (default), or schedule a personal chat turn.
     #[arg(long)]
     pub autonomy: Option<Autonomy>,
     /// Link a session UUID on this host. Never sends prompts to the linked session.
@@ -71,8 +71,7 @@ pub struct Track {
     pub last_check: Option<DateTime<Utc>>,
     pub history: Vec<Observation>,
     pub unread: bool,
-    // Remains due until the owning agent commits the result. A new run can
-    // reclaim an interrupted check, but an obsolete result cannot win a race.
+    // Only the matching turn may commit a result.
     pub run_id: Option<String>,
 }
 
@@ -245,6 +244,14 @@ impl Track {
         Ok(())
     }
 
+    pub fn require_review(&mut self, now: DateTime<Utc>) {
+        if self.autonomy == Autonomy::Investigate && self.status == Status::Active {
+            self.status = Status::Paused;
+            self.run_id = None;
+            self.record(now, "Review instructions before resuming: this will run in personal chat with its normal tools and permissions.");
+        }
+    }
+
     fn record(&mut self, now: DateTime<Utc>, text: &str) {
         self.unread = true;
         self.history.push(Observation {
@@ -280,6 +287,8 @@ impl Track {
     }
 }
 
+pub static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 impl Store {
     pub fn read() -> Result<Self> {
         let path = storage::data_dir().join("tracks.json");
@@ -287,16 +296,23 @@ impl Store {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self {
-                    version: 1,
+                    version: 2,
                     agent_session: None,
                     tracks: Vec::new(),
                 });
             }
             Err(e) => return Err(e.into()),
         };
-        let store: Self = serde_json::from_slice(&bytes).context("invalid tracks.json")?;
+        let mut store: Self = serde_json::from_slice(&bytes).context("invalid tracks.json")?;
+        // Old investigations were approved only for isolated read-only execution.
+        if store.version == 1 {
+            for track in &mut store.tracks {
+                track.require_review(Utc::now());
+            }
+            store.version = 2;
+        }
         ensure!(
-            store.version == 1,
+            store.version == 2,
             "unsupported tracks.json version {}",
             store.version
         );
@@ -320,6 +336,7 @@ impl Store {
             &storage::data_dir().join("tracks.json"),
             &serde_json::to_vec_pretty(&store)?,
         )?;
+        CHANGED.notify_one();
         Ok(output)
     }
 
@@ -351,8 +368,7 @@ impl Store {
         Ok(count)
     }
 
-    // Only the single idle personal daemon may claim. A dead daemon's claim
-    // is still due, so recovery needs no wall-clock lease or PID guessing.
+    // Only the single idle personal daemon may claim.
     pub fn claim(&mut self, session: &str, id: &str, now: DateTime<Utc>) -> Result<Option<Track>> {
         ensure!(
             self.agent_session.as_deref() == Some(session),
@@ -360,6 +376,16 @@ impl Store {
         );
         let track = self.find(id)?;
         if track.id != id || !track.due(now) || track.autonomy != Autonomy::Investigate {
+            return Ok(None);
+        }
+        if track.run_id.is_some() {
+            // A previous process may already have performed side effects.
+            track.finish(
+                now,
+                Err(anyhow::anyhow!(
+                    "Interrupted scheduled turn; review before resuming"
+                )),
+            )?;
             return Ok(None);
         }
         track.run_id = Some(Uuid::new_v4().to_string());

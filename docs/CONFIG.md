@@ -127,14 +127,14 @@ bar settings no longer apply. Worktrees no longer merge on exit.
 `[agent]` is global-only. `host` defaults to `"localhost"`; set it to an
 host enabled under `[board]` to keep your personal session and tracks on
 that machine. An attached Emacs client forwards approved proposals from coding
-sessions to this owner. Only the owner runs the optional clock.
+sessions to this owner. The personal daemon on the owner runs the schedule.
 
 On the owner, `collect-from = ["coding"]` under `[agent]` enables collection
 from a trusted source while Emacs is offline. The source must also be enabled
 under the owner's `[board]` and reachable via SSH **from the owner**. Collection
-from other hosts is off by default. `[agent.check-tools]` maps MCP server names
-to the exact tool names trusted for unattended reads. No tools are granted by
-default. See [Tracks](TRACKS.md) for examples, permissions and timer setup.
+from other hosts is off by default. Scheduled turns use personal chat's
+normal tools and permissions. The legacy `[agent.check-tools]` table is ignored.
+See [Tracks](TRACKS.md) for migration and review of imported tasks.
 
 ## SSH hosts for the Emacs board
 

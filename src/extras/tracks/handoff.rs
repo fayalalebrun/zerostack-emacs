@@ -191,6 +191,8 @@ fn accept(source: Option<&str>, batch: &[Proposal]) -> Result<Vec<Receipt>> {
                 continue;
             }
             let mut track = Track::new(&p.fields, Utc::now())?;
+            // A source machine may propose work, not issue personal chat commands.
+            track.require_review(Utc::now());
             track.id = id;
             track.origin = Some(Origin {
                 session: p.session,
@@ -391,6 +393,18 @@ mod tests {
             "2026-03-01T10:00:00Z".parse().unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn imported_investigations_need_owner_review() -> Result<()> {
+        let _dir = Isolated::new();
+        let mut p = draft();
+        p.fields.autonomy = Some(store::Autonomy::Investigate);
+        accept(Some("coding"), &[p])?;
+        let track = &Store::read()?.tracks[0];
+        assert_eq!(track.status, Status::Paused);
+        assert!(track.unread);
+        Ok(())
     }
 
     #[test]

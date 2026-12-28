@@ -10,7 +10,6 @@ pub enum AgentRole {
     #[default]
     Ordinary,
     Personal,
-    TrackCheck,
 }
 
 #[derive(Parser, Debug, Default, Clone, serde::Serialize, serde::Deserialize)]

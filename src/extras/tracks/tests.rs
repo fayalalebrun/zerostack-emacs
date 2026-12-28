@@ -137,7 +137,7 @@ fn failed_edits_and_invalid_snapshots_do_not_replace_the_store() -> Result<()> {
     assert_eq!(fs::read(&path)?, before);
     for bad in [
         "{",
-        r#"{"version":2,"tracks":[]}"#,
+        r#"{"version":3,"tracks":[]}"#,
         r#"{"version":1,"tracks":[],"unknown":true}"#,
     ] {
         fs::write(&path, bad)?;
@@ -148,7 +148,7 @@ fn failed_edits_and_invalid_snapshots_do_not_replace_the_store() -> Result<()> {
 }
 
 #[test]
-fn interrupted_claim_stays_due_and_stale_results_never_win() -> Result<()> {
+fn interrupted_claim_pauses_and_stale_results_never_win() -> Result<()> {
     let _dir = Isolated::new();
     let now = Utc::now();
     let owner = Uuid::new_v4().to_string();
@@ -170,21 +170,24 @@ fn interrupted_claim_stays_due_and_stale_results_never_win() -> Result<()> {
     };
     let first = claim();
     assert!(Store::read()?.find(&t.id)?.due(now));
+    assert!(Store::write(|s| s.claim(&owner, &t.id, now))?.is_none());
+    assert_eq!(Store::read()?.find(&t.id)?.status, Status::Paused);
+    change(&t.id, "resume", &Fields::default())?;
     let second = claim();
     assert_ne!(first.run_id, second.run_id);
     Store::write(|s| s.settle(&first, now, Ok("obsolete".into())))?;
     change(&t.id, "pause", &Fields::default())?;
     Store::write(|s| s.settle(&second, now, Ok("late".into())))?;
-    assert!(Store::read()?.find(&t.id)?.history.is_empty());
+    assert_eq!(Store::read()?.find(&t.id)?.history.len(), 1);
     change(&t.id, "resume", &Fields::default())?;
     let third = claim();
     Store::write(|s| s.settle(&third, now, Ok("reviewed".into())))?;
     assert!(Store::write(|s| s.claim(&owner, &t.id, now))?.is_none());
     let mut store = Store::read()?;
     let result = store.find(&t.id)?;
-    assert_eq!(result.history.len(), 1);
+    assert_eq!(result.history.len(), 2);
     assert_eq!(result.status, Status::Completed);
-    assert_eq!(result.history[0].text, "reviewed");
+    assert_eq!(result.history[1].text, "reviewed");
     Ok(())
 }
 
@@ -321,5 +324,32 @@ fn no_change_preserves_unread_findings_and_failures_pause_instead_of_spinning() 
             .contains("source offline")
     );
     assert!(!track.due(later + TimeDelta::days(1)));
+    Ok(())
+}
+
+#[test]
+fn legacy_investigations_require_review_but_reminders_still_fire() -> Result<()> {
+    let _dir = Isolated::new();
+    let now = Utc::now();
+    let mut store = Store::read()?;
+    store.create(&reminder(), now)?;
+    let check = store.create(
+        &Fields {
+            autonomy: Some(Autonomy::Investigate),
+            ..reminder()
+        },
+        now,
+    )?;
+    let mut old = json!(store);
+    std::fs::create_dir_all(storage::data_dir())?;
+    old["version"] = json!(1);
+    storage::atomic_write(
+        &storage::data_dir().join("tracks.json"),
+        &serde_json::to_vec(&old)?,
+    )?;
+    assert_eq!(Store::write(|s| s.remind(now, None))?, 1);
+    assert_eq!(Store::read()?.find(&check.id)?.status, Status::Paused);
+    change(&check.id, "resume", &Fields::default())?;
+    assert!(Store::read()?.find(&check.id)?.due(now));
     Ok(())
 }

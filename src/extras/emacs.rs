@@ -803,6 +803,10 @@ mod imp {
         );
         eprintln!("socket {}", registration.socket_path.display());
 
+        if _owner.is_some() {
+            tokio::spawn(tracks::schedule(server.clone()));
+            tokio::spawn(tracks::collect(server.clone()));
+        }
         loop {
             let (stream, _) = listener.accept().await?;
             tokio::spawn(handle_client(server.clone(), stream));
@@ -2230,7 +2234,6 @@ mod imp {
                     "track_list",
                     "track_update",
                 ]),
-                crate::cli::AgentRole::TrackCheck => {}
             }
             tools.sort_unstable();
         }
@@ -3127,13 +3130,7 @@ mod imp {
         if state.loop_state.as_ref().is_some_and(|ls| ls.active) {
             anyhow::bail!("loop is active; stop it before sending a one-off prompt");
         }
-        state.running = true;
-        state.queue = Some(Default::default());
-        state.last_error = None;
-        state.turn = state.turn.saturating_add(1);
-        let turn = state.turn;
-        let task = tokio::spawn(run_prompt(server.clone(), text, turn));
-        state.driver_abort_handle = Some(task.abort_handle());
+        let turn = start_prompt(&server, &mut state, text, None);
         drop(state);
         server.update_meta_from_session().await;
         dismiss_attention_marker(&server).await;
@@ -4119,12 +4116,32 @@ mod imp {
         Ok(())
     }
 
-    async fn run_prompt(server: Arc<Server>, text: String, turn: u64) {
+    fn start_prompt(
+        server: &Arc<Server>,
+        state: &mut MutableState,
+        text: String,
+        track: Option<crate::extras::tracks::store::Track>,
+    ) -> u64 {
+        state.running = true;
+        state.queue = Some(Default::default());
+        state.last_error = None;
+        state.turn = state.turn.saturating_add(1);
+        let task = tokio::spawn(run_prompt(server.clone(), text, state.turn, track));
+        state.driver_abort_handle = Some(task.abort_handle());
+        state.turn
+    }
+
+    async fn run_prompt(
+        server: Arc<Server>,
+        text: String,
+        turn: u64,
+        mut track: Option<crate::extras::tracks::store::Track>,
+    ) {
         let mut prompt = text;
         let mut current_turn = turn;
         loop {
             let (cleared_current_turn, response) =
-                run_prompt_once(server.clone(), prompt, current_turn, false).await;
+                run_prompt_turn(server.clone(), prompt, current_turn, false, track.is_some()).await;
             if !cleared_current_turn {
                 break;
             }
@@ -4133,6 +4150,9 @@ mod imp {
             let mut state = server.mutable.lock().await;
             if state.turn != current_turn || !state.running {
                 break;
+            }
+            if let Some(check) = track.take() {
+                tracks::finish(&check, response.as_deref(), state.last_error.as_deref());
             }
             let queued = state.queue.as_mut().and_then(|queue| queue.pop_front());
             let is_nudge = queued.is_none();
@@ -4164,6 +4184,9 @@ mod imp {
             prompt = next;
         }
         finish_driver(&server, current_turn).await;
+        if server.cli.agent_role == crate::cli::AgentRole::Personal {
+            crate::extras::tracks::store::CHANGED.notify_one();
+        }
     }
 
     async fn finish_driver(server: &Arc<Server>, turn: u64) {
@@ -4182,7 +4205,17 @@ mod imp {
         turn: u64,
         mark_attention_on_clear: bool,
     ) -> (bool, Option<String>) {
-        let response = match run_prompt_inner(server.clone(), text, turn).await {
+        run_prompt_turn(server, text, turn, mark_attention_on_clear, false).await
+    }
+
+    async fn run_prompt_turn(
+        server: Arc<Server>,
+        text: String,
+        turn: u64,
+        mark_attention_on_clear: bool,
+        scheduled: bool,
+    ) -> (bool, Option<String>) {
+        let response = match run_prompt_inner(server.clone(), text, turn, scheduled).await {
             Ok(response) => response,
             Err(e) => {
                 let error = e.to_string();
@@ -4277,6 +4310,7 @@ mod imp {
         server: Arc<Server>,
         text: String,
         turn: u64,
+        _scheduled: bool,
     ) -> anyhow::Result<Option<String>> {
         let provider = server.session.lock().await.provider.clone();
         crate::model_discovery::prepare_capabilities(
@@ -4316,7 +4350,12 @@ mod imp {
             let history = convert_history(&session);
             #[cfg(feature = "multimodal")]
             let (history, media) = {
-                let media = session.drain_media();
+                // Pending uploads belong to the next human prompt, not a timer.
+                let media = if _scheduled {
+                    Vec::new()
+                } else {
+                    session.drain_media()
+                };
                 let mut history = history;
                 history.extend(crate::agent::runner::media_to_messages(&media));
                 (history, media)
@@ -11902,24 +11941,25 @@ mod imp {
                     .join("tracks.json")
                     .exists()
             );
-            // No capabilities on subagent attachments or background turns.
+            // No capabilities on subagent attachments or personal turns.
             let (mut other, _registration, _listener) = test_server_mode(Arc::default(), true);
             assert!(tracks::proposer(&other).is_none());
             let state = Arc::get_mut(&mut other).unwrap();
             state.read_only = false;
-            state.cli.agent_role = crate::cli::AgentRole::TrackCheck;
+            state.cli.agent_role = crate::cli::AgentRole::Personal;
             assert!(tracks::proposer(&other).is_none());
         }
 
         #[tokio::test]
-        async fn track_wakes_require_the_idle_owner_and_never_consume_chat() {
+        async fn track_wakes_require_the_idle_owner_and_run_in_personal_chat() {
             use crate::cli::AgentRole;
             use crate::extras::tracks::{
                 store::{Autonomy, Fields, Status, Store},
                 tests::Isolated,
             };
             let _dir = Isolated::new();
-            let (mut server, _registration, _listener) = test_server(Arc::default());
+            let prompts = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (mut server, _registration, _listener) = test_server(prompts.clone());
             let session_id = server.current_session_id().await;
             let track = Store::write(|s| {
                 s.agent_session = Some(session_id);
@@ -11955,15 +11995,28 @@ mod imp {
             assert!(replies.recv().await.unwrap().contains("busy"));
             assert!(Store::read().unwrap().tracks[0].run_id.is_none());
             server.mutable.lock().await.running = false;
-            handle_command(server.clone(), wake(), &out).await;
-            assert!(replies.recv().await.unwrap().contains("accepted"));
+            // No client command: the daemon picks up the overdue check on startup.
+            let scheduler = tokio::spawn(tracks::schedule(server.clone()));
+            timeout(Duration::from_secs(3), async {
+                while Store::read().unwrap().tracks[0].status == Status::Active {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            scheduler.abort();
             wait_for_not_running(&server).await;
-            // No approved sources: the daemon must publish a blocker, not
-            // silently consume the obligation or enter its ordinary chat loop.
+            assert!(
+                prompts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|text| text.contains(&track.id))
+            );
             let store = Store::read().unwrap();
-            assert_eq!(store.tracks[0].status, Status::Paused);
+            assert_eq!(store.tracks[0].status, Status::Completed);
             assert!(store.tracks[0].unread);
-            assert!(server.session.lock().await.messages.is_empty());
+            assert!(!server.session.lock().await.messages.is_empty());
             handle_command(server.clone(), wake(), &out).await;
             assert!(replies.recv().await.unwrap().contains("skipped"));
         }

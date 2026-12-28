@@ -11,7 +11,8 @@ pub struct AgentConfig {
     /// Explicitly trusted SSH sources for unattended proposal collection.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collect_from: Vec<String>,
-    /// Original MCP server name -> exact read-only tools trusted by the user.
+    /// Legacy setting accepted for config compatibility; scheduled turns use normal permissions.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub check_tools: HashMap<String, Vec<String>>,
 }
 

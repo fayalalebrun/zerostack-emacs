@@ -20,7 +20,7 @@ Single crate, no workspace. The Emacs client lives in `emacs/`; Rust lives in `s
 | `src/extras/session_cli.rs` | Terminal bootstrap, daemon lifecycle and headless session launch |
 | `src/extras/tracks/` | Personal agent routing, JSON responsibilities, scheduling and interactive tools |
 | `src/extras/tracks/handoff.rs` | Durable coding-session outbox, owner import, receipts and optional SSH collection |
-| `src/extras/emacs/imp/tracks.rs` | Session-scoped proposals, idle-only wake protocol and isolated background investigations |
+| `src/extras/emacs/imp/tracks.rs` | Session-scoped proposals, personal schedule and normal chat turn dispatch |
 | `src/context/` | Skills and project instruction loading |
 | `src/config/` | Configuration: `load.rs` merges built-in, system, personal and filtered project layers and writes sparse personal patches; `inspect.rs` explains sources and redacts secrets; `types.rs` defines nested settings |
 | `src/logging.rs` | Tracing setup, optional log file, and the panic hook that writes crash reports under the data directory |
@@ -71,18 +71,18 @@ temporary tool and media files, not workspace edits.
 An ordinary interactive turn can propose a follow-up, not manage personal
 tracks. The daemon checks permission, binds the proposal to its session and
 saves it in `track-handoffs.json`. An attached Emacs client relays it using
-the client's global owner setting. Independently, the owner's `track run-due`
+the client's global owner setting. Independently, the personal daemon
 can pull from explicitly trusted board hosts. Both paths use the same locked
 import: the proposal UUID becomes the track UUID, the original draft digest
 identifies retries independently of later edits, and only a committed track
 gets a receipt. No store lock spans an SSH call.
 
 One host owns `tracks.json` and one persistent personal session. That session
-can create and manage tracks directly. An optional timer collects proposals,
-posts deterministic reminders, then submits at most one due investigation.
-The idle personal daemon claims the work and runs a bounded turn with isolated
-history and only explicitly granted read-only MCP tools. Only the current run
-ID can commit a result. Busy or interrupted work remains due.
+can create and manage tracks directly. The daemon owns the clock, posts deterministic reminders and admits the oldest
+due investigation when idle. Scheduled prompts use the normal personal chat
+driver, history, tools and permissions. The first reply settles the matching
+run before queued follow-ups. Imported and legacy investigations require review;
+interrupted claims pause instead of repeating potential side effects.
 
 ## Design Decisions
 

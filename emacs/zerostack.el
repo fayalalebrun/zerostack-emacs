@@ -1660,7 +1660,7 @@ This may use SSH. It never runs checks or acknowledges findings."
          (zerostack--retry-handoffs (error-message-string problem)))))))
 
 (defun zerostack-board--track-time (value)
-  (if value (format-time-string "%Y-%m-%d %H:%M" (date-to-time value)) "never"))
+  (if value (format-time-string "%Y-%m-%d %H:%M %Z" (date-to-time value)) "never"))
 
 (defun zerostack-board--insert-track (host track)
   (let* ((status (plist-get track :status))
