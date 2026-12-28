@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use rmcp::transport::auth::{
     AuthClient, AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession,
-    CredentialStore, StoredCredentials,
+    CredentialRefreshGuard, CredentialStore, StoredCredentials,
 };
 
 use super::config::OAuthSettings;
@@ -93,6 +93,43 @@ impl FileCredentialStore {
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, AuthError>> + Send + 'a>>;
 
 impl CredentialStore for FileCredentialStore {
+    fn acquire_refresh_guard<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> StoreFuture<'async_trait, Option<CredentialRefreshGuard>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        // Atomic saves replace the JSON inode. Keep a stable sibling file so
+        // every process locks the same inode across token rotations.
+        let path = self.path.with_extension("lock");
+        Box::pin(async move {
+            let file = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let mut options = std::fs::OpenOptions::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let file = options
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(path)?;
+                file.lock()?;
+                Ok(file)
+            })
+            .await
+            .map_err(|e| AuthError::InternalError(format!("refresh lock task: {e}")))?
+            .map_err(|e| AuthError::InternalError(format!("lock token file: {e}")))?;
+            Ok(Some(CredentialRefreshGuard::new(file)))
+        })
+    }
+
     fn load<'life0, 'async_trait>(
         &'life0 self,
     ) -> StoreFuture<'async_trait, Option<StoredCredentials>>
@@ -392,4 +429,50 @@ pub(crate) fn percent_decode(s: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn refresh_guard_serializes_same_server_across_atomic_saves() {
+        let dir = std::env::temp_dir().join(format!("mcp-oauth-{}", uuid::Uuid::new_v4()));
+        let store = |name| FileCredentialStore {
+            path: dir.join(token_filename(name)),
+        };
+        let first = store("a");
+        let second = store("a");
+        let guard = first.acquire_refresh_guard().await.unwrap().unwrap();
+        crate::session::storage::atomic_write(&first.path, b"old").unwrap();
+        crate::session::storage::atomic_write(&first.path, b"new").unwrap();
+        let mut waiting = second.acquire_refresh_guard();
+        assert!(
+            timeout(Duration::from_millis(100), &mut waiting)
+                .await
+                .is_err()
+        );
+        let other = timeout(Duration::from_secs(5), store("b").acquire_refresh_guard())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(guard);
+        let next = timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop((next, other));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_guard_fails_closed_when_lock_cannot_be_created() {
+        let store = FileCredentialStore {
+            path: std::env::current_exe().unwrap().join("server.json"),
+        };
+        assert!(store.acquire_refresh_guard().await.is_err());
+    }
 }

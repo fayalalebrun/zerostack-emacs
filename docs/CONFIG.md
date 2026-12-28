@@ -858,8 +858,11 @@ matching callback request line over SSH. No SSH port forwarding is required.
 The selected host exchanges the code and stores the token privately under
 `<data_dir>/mcp-oauth/<server>.json` (mode 0600 on Unix). An in-session login
 reconnects that session's MCP client. Later sessions reuse the refresh token
-without a browser. Use
-`mcp-logout` to remove a stored token. A server with OAuth enabled but
+without a browser. Processes sharing the data directory use `<server>.lock`
+to serialize refreshes. Each process reloads the credentials after acquiring
+the lock so it uses the latest rotated token. Leave the lock file in place;
+the operating system releases the lock when the process exits.
+Use `mcp-logout` to remove a stored token. A server with OAuth enabled but
 no stored token fails to connect until you log in. OAuth callbacks preserve the
 RFC 9207 `iss` parameter for issuer validation, including servers such as Linear
 that require it.
