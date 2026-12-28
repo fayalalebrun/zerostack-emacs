@@ -2,6 +2,7 @@
 //! not a second runner in this process: the shell, goals, subagent event sink,
 //! live tool output and model policy all belong to one interactive session.
 use super::*;
+use crate::extras::program::live_image;
 use anyhow::{Result, ensure};
 use std::os::fd::{AsFd, OwnedFd};
 use std::process::Stdio;
@@ -207,7 +208,7 @@ async fn launch(
     let (parent, worker) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
     let stream = tokio::net::UnixStream::from_std(parent)?;
-    let mut child = ProcessCommand::new(std::env::current_exe()?)
+    let mut child = ProcessCommand::new(live_image()?)
         .arg("--emacs-btw")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(OwnedFd::from(worker)))

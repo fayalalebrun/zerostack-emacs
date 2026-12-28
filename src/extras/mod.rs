@@ -13,6 +13,8 @@ pub mod mcp;
 #[cfg(feature = "subagents")]
 pub mod subagents;
 
+pub(crate) mod program;
+
 pub mod emacs;
 
 pub mod emacs_attention;

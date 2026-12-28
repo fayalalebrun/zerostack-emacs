@@ -11,6 +11,7 @@ use veles_core::{SearchMode, SearchResult, VelesIndex};
 use crate::agent::tools::{
     AskSender, PermCheck, ToolError, check_perm, check_perm_path, truncate_live_tool_output,
 };
+use crate::extras::program::live_image;
 
 #[derive(Deserialize, serde::Serialize)]
 pub struct VelesArgs {
@@ -105,12 +106,7 @@ impl Tool for VelesTool {
 async fn worker_search(args: &VelesArgs) -> anyhow::Result<String> {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
-    // The installed binary may have changed since this session started.
-    #[cfg(target_os = "linux")]
-    let executable = "/proc/self/exe";
-    #[cfg(not(target_os = "linux"))]
-    let executable = std::env::current_exe()?;
-    let mut child = tokio::process::Command::new(executable)
+    let mut child = tokio::process::Command::new(live_image()?)
         .arg("--veles-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -16,6 +16,7 @@ Single crate, no workspace. The Emacs client lives in `emacs/`; Rust lives in `s
 | `src/session/` | Session state: `mod.rs` (messages, compactions, costs), `storage.rs` (JSON file I/O), `chat_history.rs` |
 | `src/permission/` | Security: `checker.rs` (glob+regex rules), `ask.rs` (user prompt UI), `pattern.rs` |
 | `emacs/zerostack.el` | The single interactive client: chat, history, dashboard, commands, and optional graphical widgets |
+| `src/extras/program.rs` | Resolves the zerostack executable: the running image for this process to spawn or read, the installed path for a path another process resolves later |
 | `src/extras/emacs.rs` | Native session daemon, streaming, questions, compaction, and transcript rendering |
 | `src/extras/session_cli.rs` | Terminal bootstrap, daemon lifecycle and headless session launch |
 | `src/extras/tracks/` | Personal agent routing, JSON responsibilities, scheduling and interactive tools |
@@ -63,8 +64,13 @@ normal agent builder and renderer over an anonymous stream. It has no new
 session identity, listener, registry entry or saved conversation. Each chat
 owns its shell across agent rebuilds. Killing the buffer or losing the
 connection stops the worker and its shell process group. The source removes
-temporary tool and media files, not workspace edits.
-(`src/extras/emacs/imp/btw.rs`)
+temporary tool and media files, not workspace edits. The worker is started
+from the running image, so reinstalling zerostack under a running daemon does
+not turn the launch into a missing file, and the worker is the build that
+serialized its snapshot. The same rule covers the veles worker, subagents,
+workspace jobs and the SSH handoff exchange; a path handed to systemd or
+Emacs instead names the installed binary.
+(`src/extras/emacs/imp/btw.rs`, `src/extras/program.rs`)
 
 ### Personal agent and Tracks
 

@@ -84,7 +84,10 @@ pub fn terminal(cli: &crate::cli::Cli, cfg: &crate::config::Config) -> anyhow::R
     let options = serde_json::json!({"args":args, "prompt":cli.message.join(" ")});
     let error = command
         .args(["--eval", BOOTSTRAP])
-        .env("ZS_EMACS_EXECUTABLE", std::env::current_exe()?)
+        .env(
+            "ZS_EMACS_EXECUTABLE",
+            crate::extras::program::installed_program()?,
+        )
         .env("ZS_EMACS_OPTIONS", options.to_string())
         .exec();
     Err(error).context("start terminal Emacs; install emacs on PATH or use zerostack -p PROMPT")
@@ -238,7 +241,7 @@ async fn launch_inner(
         .mode(0o600)
         .open(&log_path)?;
     eprintln!("log {}", log_path.display());
-    let executable = std::env::current_exe()?;
+    let executable = crate::extras::program::installed_program()?;
     let managed = Command::new("systemctl")
         .args(["--user", "show-environment"])
         .stdout(Stdio::null())

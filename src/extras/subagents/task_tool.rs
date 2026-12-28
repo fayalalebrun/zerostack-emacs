@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::agent::tools::{ToolError, check_perm};
 use crate::event::AgentEvent;
+use crate::extras::program::live_image;
 use crate::extras::subagents::{clone_subagent_event_tx, with_config, workspace};
 use crate::extras::truncate::truncate_cjk;
 use crate::permission::ask::AskSender;
@@ -407,8 +408,11 @@ fn child_command(
     Ok((command, selected.clone()))
 }
 
+/// Subagents start from the image this process is running, not from what the
+/// recorded path now holds; the `PATH` fallback stays for platforms without a
+/// live image.
 fn subagent_executable() -> std::path::PathBuf {
-    resolve_subagent_executable(std::env::current_exe().ok())
+    resolve_subagent_executable(live_image().ok())
 }
 
 pub(crate) fn resolve_subagent_executable(

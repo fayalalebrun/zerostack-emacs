@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
-use super::{emacs, session_cli};
+use super::{emacs, program::live_image, session_cli};
 use crate::config::Config;
 
 // OpenSSH passes a command string, not an argv, to the login shell.
@@ -98,7 +98,7 @@ pub fn run(cfg: &Config, host: &str, cwd: Option<&str>, args: &[String]) -> Resu
             );
             path.clone()
         }
-        None => std::env::current_exe()?,
+        None => live_image()?,
     };
     let mut binary = File::open(&path).with_context(|| format!("open {}", path.display()))?;
     let mut hash = Sha256::new();

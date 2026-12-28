@@ -14,6 +14,7 @@ use uuid::Uuid;
 
 use super::store::{self, Fields, Store, Track};
 use crate::config::{BoardConfig, Config};
+use crate::extras::program::live_image;
 use crate::session::storage;
 
 const BATCH: usize = 16;
@@ -299,7 +300,7 @@ fn receive(session: Uuid, source: Option<&str>) -> Result<()> {
 // Run the existing SSH transport in a child: it replaces itself with ssh.
 // Bound both the response and lifetime; a broken source must not stall ticks.
 async fn exchange(host: &str, operation: &str, input: &[u8]) -> Result<Vec<u8>> {
-    let mut child = tokio::process::Command::new(std::env::current_exe()?)
+    let mut child = tokio::process::Command::new(live_image()?)
         .args(["emacs-remote", host, "--", "track-handoff", operation])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

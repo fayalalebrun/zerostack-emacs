@@ -139,7 +139,7 @@ pub fn start(
     };
     job.transition("queued", job.created_at_ms.unwrap());
     save(&dir, &job)?;
-    let spawned = Command::new(std::env::current_exe()?)
+    let spawned = Command::new(crate::extras::program::live_image()?)
         .args(["workspace", "run-job", "--job", &id])
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
