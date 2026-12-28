@@ -6432,23 +6432,294 @@ _F_ fork        _/_ all commands                          _b_ login
                        (read (current-buffer))))
           (delete-file stderr))))))
 
-(defun zerostack--open-remote-link (url)
-  "Open a file link on the session host.  Never follow a different authority."
-  (let* ((location (string-match "\\(?:#L\\|:\\)\\([0-9]+\\)\\(?:[-:]L?[0-9]+\\)?\\'" url))
+(defvar zerostack--remote-forwards (make-hash-table :test 'equal)
+  "SSH local forwards keyed by (HOST . REMOTE-PORT).")
+
+(defun zerostack--proc-error-text (process stderr fallback)
+  "Return error text for PROCESS from STDERR, or FALLBACK."
+  (let* ((exit (and (processp process) (process-exit-status process)))
+         (text (and (buffer-live-p stderr)
+                    (string-trim (with-current-buffer stderr (buffer-string))))))
+    (cond
+     ((and text (not (string-empty-p text)))
+      (if (and (integerp exit) (/= exit 0))
+          (format "%s: %s" fallback text)
+        text))
+     ((and (integerp exit) (/= exit 0))
+      (format "%s (exit %d)" fallback exit))
+     (t fallback))))
+
+(defun zerostack--free-local-port ()
+  "Return an unused loopback TCP port."
+  (let* ((server (make-network-process
+                  :name "zerostack-free-port" :server t
+                  :host "127.0.0.1" :service t :noquery t))
+         (port (cadr (process-contact server))))
+    (delete-process server)
+    port))
+
+(defun zerostack--port-accepting-p (port)
+  "Return non-nil when 127.0.0.1:PORT accepts a TCP connection."
+  (condition-case nil
+      (let ((conn (open-network-stream "zerostack-port-check" nil
+                                       "127.0.0.1" port)))
+        (delete-process conn)
+        t)
+    (error nil)))
+
+(defun zerostack--browse-local-url (url)
+  "Open URL in the browser on the Emacs machine."
+  (let ((default-directory (expand-file-name "~" "/")))
+    (browse-url url)))
+
+(defun zerostack--drop-remote-forward (key)
+  "Stop and forget the forward at KEY."
+  (let ((entry (gethash key zerostack--remote-forwards)))
+    (when entry
+      (remhash key zerostack--remote-forwards)
+      (when-let ((timer (plist-get entry :timer)))
+        (when (timerp timer) (cancel-timer timer)))
+      (when-let ((process (plist-get entry :process)))
+        (when (process-live-p process)
+          (set-process-sentinel process #'ignore)
+          (delete-process process)))
+      (when-let ((stderr (plist-get entry :stderr)))
+        (when (buffer-live-p stderr) (kill-buffer stderr))))))
+
+(defun zerostack--settle-remote-forward (key error)
+  "Finish forward KEY with ERROR, or expose its ready local port."
+  (let* ((entry (gethash key zerostack--remote-forwards))
+         (waiters (plist-get entry :waiters)))
+    (when entry
+      (if error
+          (progn
+            (zerostack--drop-remote-forward key)
+            (dolist (callback waiters)
+              (ignore-errors (funcall callback nil error))))
+        (when-let ((timer (plist-get entry :timer)))
+          (when (timerp timer) (cancel-timer timer)))
+        (setq entry (plist-put (plist-put entry :timer nil) :status 'ready))
+        (setq entry (plist-put entry :waiters nil))
+        (puthash key entry zerostack--remote-forwards)
+        (let ((port (plist-get entry :local-port)))
+          (dolist (callback waiters)
+            (ignore-errors (funcall callback port nil))))))))
+
+(defun zerostack--poll-remote-forward (key)
+  "Check whether forward KEY is accepting connections yet."
+  (let ((entry (gethash key zerostack--remote-forwards)))
+    (when (and entry (eq (plist-get entry :status) 'starting))
+      (let ((process (plist-get entry :process))
+            (local-port (plist-get entry :local-port)))
+        (cond
+         ((zerostack--port-accepting-p local-port)
+          (zerostack--settle-remote-forward key nil))
+         ((or (not (process-live-p process))
+              (> (float-time) (plist-get entry :deadline)))
+          (zerostack--settle-remote-forward
+           key (zerostack--proc-error-text
+                process (plist-get entry :stderr)
+                (format "SSH forward to %s:%s failed"
+                        (plist-get entry :host) (plist-get entry :remote-port))))))))))
+
+(defun zerostack--forward-sentinel (process event)
+  "Handle the SSH forward PROCESS EVENT."
+  (when (memq (process-status process) '(exit signal failed closed))
+    (let ((key (process-get process 'zerostack-forward-key)))
+      (when key
+        (let ((entry (gethash key zerostack--remote-forwards)))
+          (when (and entry (eq process (plist-get entry :process)))
+            (if (eq (plist-get entry :status) 'starting)
+                (zerostack--settle-remote-forward
+                 key (zerostack--proc-error-text
+                      process (plist-get entry :stderr)
+                      (format "SSH forward to %s stopped: %s"
+                              (plist-get entry :host) (string-trim event))))
+              (zerostack--drop-remote-forward key))))))))
+
+(defun zerostack--start-remote-forward (host remote-port callback)
+  "Start an SSH forward to REMOTE-PORT on HOST for CALLBACK."
+  (let* ((key (cons host remote-port))
+         (local-port (zerostack--free-local-port))
+         (stderr (generate-new-buffer " *zerostack forward*"))
+         (default-directory (expand-file-name "~" "/"))
+         process)
+    (condition-case error-data
+        (progn
+          (setq process
+                (make-process
+                 :name (format "zerostack-forward-%s-%s" host remote-port)
+                 :buffer nil
+                 :command (list "ssh" "-T" "-oBatchMode=yes" "-oConnectTimeout=8"
+                                "-oExitOnForwardFailure=yes" "-oServerAliveInterval=15"
+                                "-oServerAliveCountMax=2" "-oForwardAgent=no"
+                                "-N" "-L"
+                                (format "127.0.0.1:%d:127.0.0.1:%d" local-port remote-port)
+                                "--" host)
+                 :connection-type 'pipe :coding 'utf-8-unix :noquery t
+                 :stderr stderr :sentinel #'zerostack--forward-sentinel))
+          (process-put process 'zerostack-forward-key key)
+          (let* ((entry (list :process process :stderr stderr :host host
+                              :remote-port remote-port :local-port local-port
+                              :status 'starting :waiters (list callback)
+                              :deadline (+ (float-time) 12)))
+                 (timer (run-at-time 0.05 0.05 #'zerostack--poll-remote-forward key)))
+            (plist-put entry :timer timer)
+            (puthash key entry zerostack--remote-forwards)))
+      (error
+       (kill-buffer stderr)
+       (funcall callback nil (error-message-string error-data))))))
+
+(defun zerostack--remote-forward (host remote-port callback)
+  "Ensure a local forward to loopback REMOTE-PORT on HOST.
+Call CALLBACK with (LOCAL-PORT nil), or (nil ERROR)."
+  (let* ((key (cons host remote-port))
+         (entry (gethash key zerostack--remote-forwards)))
+    (cond
+     ((and entry (eq (plist-get entry :status) 'ready)
+           (process-live-p (plist-get entry :process)))
+      (funcall callback (plist-get entry :local-port) nil))
+     ((and entry (eq (plist-get entry :status) 'starting))
+      (puthash key
+               (plist-put entry :waiters (cons callback (plist-get entry :waiters)))
+               zerostack--remote-forwards))
+     (t
+      (when entry (zerostack--drop-remote-forward key))
+      (zerostack--start-remote-forward host remote-port callback)))))
+
+(defun zerostack--cleanup-remote-forwards ()
+  "Stop SSH forwards started for remote links."
+  (let (keys)
+    (maphash (lambda (key _entry) (push key keys))
+             zerostack--remote-forwards)
+    (dolist (key keys) (zerostack--drop-remote-forward key))))
+
+(add-hook 'kill-emacs-hook #'zerostack--cleanup-remote-forwards)
+
+(defun zerostack--loopback-host-p (host)
+  "Return non-nil when HOST is a loopback name or address."
+  (let ((host (downcase host)))
+    (or (member host '("localhost" "localhost." "[::1]" "::1" "127.0.0.1"))
+        (and (string-match-p
+              "\\`127\\.[0-9]+\\.[0-9]+\\.[0-9]+\\'" host)
+             (cl-every (lambda (part) (<= 0 part 255))
+                       (mapcar #'string-to-number (split-string host "\\.")))))))
+
+(defun zerostack--remote-loopback-url (url)
+  "Return (SCHEME PORT REST) for a loopback HTTP URL, else nil."
+  (let ((case-fold-search t))
+    (when (string-match
+           "\\`\\(https?\\)://\\(\\[[0-9a-fA-F:.]+\\]\\|[^/:?#@[:space:]]+\\)\\(?::\\([0-9]+\\)\\)?\\([/?#].*\\)?\\'"
+           url)
+      (let* ((scheme (downcase (match-string 1 url)))
+             (host (match-string 2 url))
+             (port (if (match-string 3 url)
+                       (string-to-number (match-string 3 url))
+                     (if (equal scheme "https") 443 80)))
+             (rest (or (match-string 4 url) "/")))
+        (when (and (zerostack--loopback-host-p host)
+                   (<= 1 port 65535))
+          (list scheme port rest))))))
+
+(defun zerostack--open-remote-loopback-url (url)
+  "Open loopback URL from the current session host through an SSH forward."
+  (pcase-let ((`(,scheme ,port ,rest) (zerostack--remote-loopback-url url)))
+    (zerostack--remote-forward
+     zerostack--host port
+     (lambda (local error)
+       (if (not local)
+           (message "Zerostack: %s" error)
+         (zerostack--browse-local-url
+          (format "%s://127.0.0.1:%d%s" scheme local rest)))))))
+
+(defun zerostack--remote-link-url-external-p (path)
+  "Return non-nil when `browse-url' would hand PATH to an external browser."
+  (require 'browse-url)
+  (let* ((encoded (mapconcat #'url-hexify-string
+                             (split-string (string-trim-left path "/") "/")
+                             "/"))
+         (handler (browse-url-select-handler (concat "file:///" encoded))))
+    (not (and handler
+              (eq (get handler 'browse-url-browser-kind) 'internal)))))
+
+(defun zerostack--remote-link-native-path (path base)
+  "Return the absolute native PATH on the current session host.
+A `~/' PATH is expanded on the remote host; other paths are resolved
+against native directory BASE."
+  (if (string-prefix-p "~/" path)
+      (file-local-name
+       (expand-file-name (concat (zerostack--prefix zerostack--host) path)))
+    (expand-file-name path base)))
+
+(defun zerostack--remote-link-local-file (host native)
+  "Mount HOST through TRAMP's sshfs method and return NATIVE's local path."
+  (require 'tramp-sshfs)
+  (require 'tramp-fuse)
+  (tramp-fuse-local-file-name (concat "/sshfs:" host ":" native)))
+
+(defun zerostack--browse-remote-file (host native fragment)
+  "Open NATIVE file on HOST in the local browser through an sshfs mount."
+  (require 'browse-url)
+  (let* ((local (zerostack--remote-link-local-file host native))
+         (url (browse-url-file-url local)))
+    (when (and (stringp fragment) (not (string-empty-p fragment)))
+      (setq url (concat url "#" fragment)))
+    (zerostack--browse-local-url url)))
+
+(defun zerostack--parse-remote-file-link (url)
+  "Parse a remote session file URL and return a plist.
+The result has :path (native remote path), :line, and :fragment."
+  (let* ((location (string-match
+                    "\\(?:#L\\|:\\)\\([0-9]+\\)\\(?:[-:]L?[0-9]+\\)?\\'" url))
          (line (and location (string-to-number (match-string 1 url))))
-         (target (if location (substring url 0 location) url))
-         (path (if (string-prefix-p "file:" target t)
-                   (or (zerostack--markdown-image-path target "/")
-                       (user-error "Not a file on this SSH host"))
-                 (decode-coding-string (url-unhex-string target) 'utf-8)))
-         (base (or zerostack--cwd (file-local-name default-directory))))
-    (when (or (file-remote-p path) (string-prefix-p "//" path)
-              (string-match-p "\0" path))
+         (url (if location (substring url 0 location) url))
+         path fragment)
+    (if (string-prefix-p "file:" url t)
+        (let* ((parsed (url-generic-parse-url url))
+               (host (url-host parsed))
+               (filename (url-filename parsed)))
+          (unless (and (equal (downcase (or (url-type parsed) "")) "file")
+                       (stringp filename)
+                       (string-prefix-p "/" filename)
+                       (or (null host) (string-empty-p host)
+                           (equal (downcase host) "localhost"))
+                       (not (url-user parsed))
+                       (not (url-password parsed))
+                       (not (url-portspec parsed))
+                       (not (string-match-p "?" filename)))
+            (user-error "Not a file on this SSH host"))
+          (setq path (decode-coding-string (url-unhex-string filename) 'utf-8)
+                fragment (url-target parsed)))
+      (let ((hash (string-match "#" url)))
+        (if hash
+            (setq path (substring url 0 hash)
+                  fragment (substring url (1+ hash)))
+          (setq path url)))
+      (setq path (decode-coding-string (url-unhex-string path) 'utf-8)))
+    (when (or (not (stringp path)) (string-empty-p path)
+              (string-match-p "\0" path)
+              (file-remote-p path)
+              (string-prefix-p "//" path))
       (user-error "Invalid file link for %s" zerostack--host))
-    (find-file (if (string-prefix-p "~/" path)
-                   (concat (zerostack--prefix zerostack--host) path)
-                 (zerostack--host-path zerostack--host (expand-file-name path base))))
-    (when line (goto-char (point-min)) (forward-line (1- line)))))
+    (list :path path :line line :fragment fragment)))
+
+(defun zerostack--open-remote-link (url)
+  "Open a file link on the session host.  Never follow a different authority.
+When `browse-url' would use an external browser for the file, mount the
+host through TRAMP's sshfs method and open the mounted local path."
+  (let* ((parsed (zerostack--parse-remote-file-link url))
+         (path (plist-get parsed :path))
+         (line (plist-get parsed :line))
+         (fragment (plist-get parsed :fragment))
+         (base (or zerostack--cwd (file-local-name default-directory)))
+         (probe (if (string-prefix-p "~/" path) path (expand-file-name path base))))
+    (if (zerostack--remote-link-url-external-p probe)
+        (zerostack--browse-remote-file
+         zerostack--host (zerostack--remote-link-native-path path base) fragment)
+      (find-file (if (string-prefix-p "~/" path)
+                     (concat (zerostack--prefix zerostack--host) path)
+                   (zerostack--host-path zerostack--host probe)))
+      (when line (goto-char (point-min)) (forward-line (1- line))))))
 
 (defun zerostack-open-url-at-point (&optional event)
   "Open the Markdown URL at point or mouse EVENT."
@@ -6475,13 +6746,15 @@ _F_ fork        _/_ all commands                          _b_ login
                      :cwd workspace
                      :worktree-path workspace
                      :socket (and (not zerostack--host) socket (file-exists-p socket) socket))))
-          (if (and zerostack--host
-                   (or (string-prefix-p "file:" url t)
-                       (not (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]*:" url))
-                       (string-match-p "\\`[^:/]+:[0-9]+\\'" url)))
-              (zerostack--open-remote-link url)
-            (let ((default-directory (if zerostack--host (expand-file-name "~" "/") default-directory)))
-              (browse-url url)))))
+          (if (and zerostack--host (zerostack--remote-loopback-url url))
+              (zerostack--open-remote-loopback-url url)
+            (if (and zerostack--host
+                     (or (string-prefix-p "file:" url t)
+                         (not (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]*:" url))
+                         (string-match-p "\\`[^:/]+:[0-9]+\\'" url)))
+                (zerostack--open-remote-link url)
+              (let ((default-directory (if zerostack--host (expand-file-name "~" "/") default-directory)))
+                (browse-url url))))))
     (zerostack--append-local-line "no URL at point" 'zs-error)))
 
 (defun zerostack--make-artifact-region (start end artifact)

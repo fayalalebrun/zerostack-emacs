@@ -923,8 +923,16 @@ the daemon survives the last logout.
 
 For a session in `/srv/app` on `workstation`, `default-directory` is
 `/ssh:workstation:/srv/app/`. Relative file links use that directory. Absolute
-paths, `file:` links, tool output and logs use the same TRAMP host. Web links
-open locally. Subagent sessions and compaction archives stay on the original
+paths, `file:` links, tool output and logs use the same TRAMP host. Remote file
+links follow `browse-url`'s handler choice: files Emacs handles itself open
+through TRAMP, while HTML and other external-browser targets are exposed
+through TRAMP's `sshfs` method and opened from the local FUSE mount (requires
+`sshfs` and FUSE on this machine), so relative assets and multiple files work.
+Web links to loopback addresses (`localhost`, `127.x`, `[::1]`) are forwarded
+over SSH to the session host and opened in the local browser, so dev servers
+there work; other web links open locally. Forward processes stop when Emacs
+exits. Subagent sessions and
+compaction archives stay on the original
 machine. Press `g` in a remote activity log to read new entries. To avoid
 blocking the chat, Emacs does not fetch remote images or SVG previews inline.
 Attach files from the same TRAMP host. Zerostack does not upload local
