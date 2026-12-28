@@ -153,6 +153,10 @@ math macros while keeping the original LaTeX source and artifact link intact."
   '((t :inherit error))
   "Error face.")
 
+(defface zerostack-warning-face
+  '((t :inherit warning))
+  "Warning face.")
+
 (defface zerostack-prompt-face
   '((t :inherit minibuffer-prompt :weight bold))
   "Input prompt face.")
@@ -1787,12 +1791,28 @@ This may use SSH. It never runs checks or acknowledges findings."
     (insert "\n")
     (zerostack-board--insert-tracks snapshot)
     (zerostack-board--insert-attention snapshot)
+    (when (and (not zerostack-board--machines)
+               (eq (plist-get (cdr snapshot) :linger) 'off))
+      (zerostack-board--insert-linger-warning
+       (plist-get (cdr snapshot) :linger-user) nil))
     (if (not zerostack-board--machines)
         (zerostack-board--insert-tree snapshot)
       (insert (propertize "TAB fold · S-TAB all · C-u TAB expands a subtree · C-u 1/2/3 depth  ·  c on an SSH host selects a directory  ·  R restarts idle sessions on one machine\n"
                           'face 'zerostack-muted-face))
       (zerostack-board--insert-machine (make-zerostack-machine :snapshot snapshot))
       (mapc #'zerostack-board--insert-machine zerostack-board--machines))))
+
+(defun zerostack-board--insert-linger-warning (user host)
+  "Warn that USER's daemons on HOST stop when the last login session ends."
+  (insert "  ")
+  (insert (propertize
+           "⚠ no linger" 'face 'zerostack-warning-face
+           'help-echo "systemd ends this user manager, and every unit under it, when the last login session closes"))
+  (insert (propertize
+           (format "  daemons stop when the last session closes; run: loginctl enable-linger %s%s"
+                   (or user "$USER") (if host (format " on %s" host) ""))
+           'face 'zerostack-muted-face))
+  (insert "\n"))
 
 (defun zerostack-board--insert-machine (machine)
   (let* ((zerostack--host (zerostack-machine-host machine))
@@ -1823,7 +1843,10 @@ This may use SSH. It never runs checks or acknowledges findings."
                             (zerostack-board--redraw)))
       (insert "  " (propertize (truncate-string-to-width
                                  (zerostack-board--one-line err) 100 nil nil "…")
-                                'help-echo err) "\n"))
+                                 'help-echo err) "\n"))
+    (when (eq (plist-get (cdr snapshot) :linger) 'off)
+      (zerostack-board--insert-linger-warning
+       (plist-get (cdr snapshot) :linger-user) zerostack--host))
     (when (and snapshot (not folded))
       (let ((zerostack-board--forced-fold (zerostack-board--children-forced mode)))
         (zerostack-board--insert-tree snapshot)))

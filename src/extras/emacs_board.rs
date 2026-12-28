@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
@@ -109,6 +109,17 @@ struct BoardSnapshot {
     projects: Vec<BoardProject>,
     loose_workspaces: Vec<BoardLooseWorkspace>,
     missing_directories: Vec<BoardLooseWorkspace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linger: Option<LingerState>,
+}
+
+/// Whether this account's user manager survives logout. Without lingering it
+/// stops — and takes every transient daemon unit with it — as soon as the last
+/// login session closes.
+#[derive(Debug, Clone, Serialize)]
+struct LingerState {
+    user: String,
+    enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -602,7 +613,56 @@ fn relink_saved(
 
 fn collect_board() -> anyhow::Result<BoardSnapshot> {
     let live = live_sessions_by_id()?;
-    collect_board_from(live, storage::read_session_records()?)
+    let mut snapshot = collect_board_from(live, storage::read_session_records()?)?;
+    snapshot.linger = linger_state();
+    Ok(snapshot)
+}
+
+/// Ask systemd whether this account's user manager outlives its login sessions.
+/// Unknown when systemd cannot answer: the board then says nothing.
+#[cfg(unix)]
+fn linger_state() -> Option<LingerState> {
+    let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").ok()?);
+    let output = Command::new("loginctl")
+        .args([
+            "show-user",
+            &uid.to_string(),
+            "--property=Name",
+            "--property=Linger",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_linger(&String::from_utf8(output.stdout).ok()?)
+}
+
+#[cfg(not(unix))]
+fn linger_state() -> Option<LingerState> {
+    None
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn parse_linger(output: &str) -> Option<LingerState> {
+    let (mut user, mut enabled) = (None, None);
+    for line in output.lines().map(str::trim) {
+        if let Some(value) = line.strip_prefix("Name=") {
+            user = Some(value.to_string());
+        } else if let Some(value) = line.strip_prefix("Linger=") {
+            enabled = match value {
+                "yes" => Some(true),
+                "no" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    Some(LingerState {
+        user: user?,
+        enabled: enabled?,
+    })
 }
 
 fn collect_board_from(
@@ -730,6 +790,7 @@ fn collect_board_from(
         projects,
         loose_workspaces,
         missing_directories,
+        linger: None,
     })
 }
 
@@ -1231,8 +1292,16 @@ fn board_to_sexp(snapshot: &BoardSnapshot, hosts: &[String], tracks: &str) -> St
     } else {
         format!(" :ssh-hosts ({})", hosts.join(" "))
     };
+    let linger = match &snapshot.linger {
+        Some(state) => format!(
+            " :linger {} :linger-user {}",
+            if state.enabled { "on" } else { "off" },
+            sexp_quote(&state.user)
+        ),
+        None => String::new(),
+    };
     format!(
-        "(zerostack-board :version 1{remotes} :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}){tracks})",
+        "(zerostack-board :version 1{remotes}{linger} :provider {} :model {} :reasoning-effort {} :reasoning-efforts ({}) :subagent-provider {} :subagent-model {} :subagent-models ({}) :subagents-enabled {} :needs-attention ({}) :projects ({}) :loose-workspaces ({}) :missing-directories ({}){tracks})",
         sexp_quote(&snapshot.provider),
         sexp_quote(&snapshot.model),
         snapshot
@@ -1649,6 +1718,7 @@ mod tests {
                 ),
             ],
             missing_directories: vec![],
+            linger: None,
             loose_workspaces: vec![BoardLooseWorkspace {
                 path: "/loose".into(),
                 alive: false,
@@ -2164,6 +2234,7 @@ mod tests {
             needs_attention: vec![session("attention-session", "2026-06-21T00:00:00Z", true)],
             projects,
             missing_directories: vec![],
+            linger: None,
             loose_workspaces: vec![BoardLooseWorkspace {
                 path: PathBuf::from("/nongit"),
                 alive: false,
@@ -2190,5 +2261,36 @@ mod tests {
         assert!(sexp.contains(":short-id \"12345678\""));
         assert!(sexp.contains(":alive t"));
         assert!(sexp.contains(":socket \"/tmp/sock\""));
+    }
+
+    #[test]
+    fn linger_fields_report_the_account_and_its_state() {
+        let mut snapshot = filter_fixture();
+        snapshot.linger = Some(LingerState {
+            user: "bianca2".into(),
+            enabled: false,
+        });
+        let sexp = board_to_sexp(&snapshot, &[], "");
+        assert!(sexp.contains(":version 1 :linger off :linger-user \"bianca2\" :provider"));
+        snapshot.linger = Some(LingerState {
+            user: "fal".into(),
+            enabled: true,
+        });
+        assert!(board_to_sexp(&snapshot, &[], "").contains(":linger on :linger-user \"fal\""));
+        snapshot.linger = None;
+        assert!(!board_to_sexp(&snapshot, &[], "").contains(":linger"));
+    }
+
+    #[test]
+    fn linger_parses_loginctl_properties() {
+        let state = parse_linger("Name=fal\nLinger=yes\n").unwrap();
+        assert_eq!(state.user, "fal");
+        assert!(state.enabled);
+        let state = parse_linger("Name=bianca2\nLinger=no\n").unwrap();
+        assert_eq!(state.user, "bianca2");
+        assert!(!state.enabled);
+        assert!(parse_linger("Linger=no\n").is_none());
+        assert!(parse_linger("Name=fal\nLinger=maybe\n").is_none());
+        assert!(parse_linger("Failed to get user: No such user\n").is_none());
     }
 }

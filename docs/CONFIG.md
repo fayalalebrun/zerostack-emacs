@@ -168,7 +168,15 @@ or their defaults).
 The remote Linux host needs `sh`, `mktemp`, `sha256sum` and permission to
 run executables in the home directory. With an active systemd user manager, the
 launcher uses `systemd-run`. Otherwise, it starts a separate process group.
-Host policy can stop these processes at logout.
+Host policy can stop these processes at logout. The launcher runs the daemon as a
+transient unit of the SSH user's systemd user manager, and that manager exits —
+stopping every unit under it — when the last login session closes, unless the
+account has lingering enabled. Enable it as root on that host with
+`loginctl enable-linger USER`. Without it the remote daemon stops when you end the
+last SSH connection, and a connection that dies while the client machine sleeps is
+reaped by TCP keepalive an hour or two later. A board snapshot does not change host
+policy: a host whose account lacks lingering shows `⚠ no linger` with the command to
+run, and the warning disappears on the next refresh after you enable it.
 
 On x86-64 and ARM64 Linux, the repository's Nix development shell builds a
 static musl executable by default. There is no `flake.nix`; run commands in the

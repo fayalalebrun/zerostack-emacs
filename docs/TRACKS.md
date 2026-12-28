@@ -200,8 +200,9 @@ systemctl --user list-timers zerostack-tracks.timer
 journalctl --user -u zerostack-tracks.service
 ```
 
-Ensure the user manager runs while logged out (check the host's login/linger
-policy) and can find the same executable dependencies, credentials, config,
+Enable lingering so the user manager runs while logged out (the board shows
+`⚠ no linger` on a host that lacks it) and so it can find the same executable
+dependencies, credentials, config,
 data and runtime directories as SSH. Use absolute paths for MCP commands if
 needed. Disable with `systemctl --user disable --now zerostack-tracks.timer`.
 Without systemd, run `zerostack track run-due` periodically under the same user.

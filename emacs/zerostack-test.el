@@ -1153,6 +1153,35 @@
      (should (string-match-p "Remote session" (buffer-string)))
      (should (string-match-p "▾ lab" (buffer-string))))))
 
+(ert-deftest zerostack-test-board-warns-when-linger-is-off ()
+  (zerostack-test--with-board-buffer
+   (let* ((local (list 'zerostack-board :version 1 :ssh-hosts '("lab")
+                       :projects nil :loose-workspaces nil))
+          (off '(zerostack-board :version 1 :linger off :linger-user "bianca2"
+                                 :projects nil :loose-workspaces nil))
+          (on '(zerostack-board :version 1 :linger on :linger-user "bianca2"
+                                :projects nil :loose-workspaces nil))
+          (machine (make-zerostack-machine :host "lab" :snapshot off)))
+     (setq-local zerostack-board--snapshot local)
+     (setq-local zerostack-board--machines (list machine))
+     (zerostack-board--render local)
+     (should (string-match-p "no linger" (buffer-string)))
+     (should (string-match-p
+              "loginctl enable-linger bianca2 on lab" (buffer-string)))
+     (setf (zerostack-machine-snapshot machine) on)
+     (zerostack-board--render local)
+     (should-not (string-match-p "no linger" (buffer-string))))))
+
+(ert-deftest zerostack-test-board-warns-when-local-linger-is-off ()
+  (zerostack-test--with-board-buffer
+   (let ((local '(zerostack-board :version 1 :linger off :linger-user "fal"
+                                  :projects nil :loose-workspaces nil)))
+     (setq-local zerostack-board--snapshot local)
+     (zerostack-board--render local)
+     (should (string-match-p
+              (regexp-quote "loginctl enable-linger fal") (buffer-string)))
+     (should-not (string-match-p "enable-linger fal on" (buffer-string))))))
+
 (ert-deftest zerostack-test-board-fold-state-persists-and-resets ()
   (let* ((file (make-temp-file "zerostack-folds-" nil ".json"))
          (zerostack-board-folds-file file))
