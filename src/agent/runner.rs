@@ -5,9 +5,10 @@ use std::time::Duration;
 use base64::Engine;
 use compact_str::CompactString;
 use futures::StreamExt;
-use rig::agent::{Agent, MultiTurnStreamItem, StreamingResult};
-#[cfg(feature = "subagents")]
-use rig::agent::{AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext};
+use rig::agent::{
+    Agent, AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext,
+    MultiTurnStreamItem, StreamingResult,
+};
 use rig::completion::message::{
     AssistantContent, Text, ToolCall, ToolFunction, ToolResult, ToolResultContent, UserContent,
 };
@@ -836,6 +837,7 @@ async fn continue_prompt_injector(
         .prompt("Please continue.")
         .history(new_history)
         .add_hook(provider_turn.clone())
+        .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
         .tool_concurrency(8)
         .stream()
 }
@@ -903,6 +905,7 @@ pub fn spawn_agent_in_turn(
                 .prompt(prompt)
                 .history(history)
                 .add_hook(provider_turn.clone())
+                .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
                 .tool_concurrency(8)
                 .stream(),
         );
@@ -1104,6 +1107,7 @@ pub fn spawn_agent_in_turn(
                                     .prompt(retry_prompt.clone())
                                     .history(retry_history.clone())
                                     .add_hook(provider_turn.clone())
+                                    .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
                                     .tool_concurrency(8)
                                     .stream(),
                             );
@@ -1155,6 +1159,7 @@ pub async fn run_print(
             .prompt(prompt.to_string())
             .history(Vec::<Message>::new())
             .max_turns(max_turns)
+            .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
             .tool_concurrency(8)
             .stream(),
     );
@@ -1369,36 +1374,46 @@ impl SubagentLimits {
     }
 }
 
-#[cfg(feature = "subagents")]
-const SUBAGENT_INVALID_TOOL_RETRIES: usize = 2;
+/// Retries allowed when the model calls a tool that is not available this
+/// turn. Rig's default fails the whole run instead.
+pub(crate) const INVALID_TOOL_CALL_RETRIES: usize = 2;
 
-#[cfg(feature = "subagents")]
-#[derive(Clone, Copy)]
-struct SubagentPromptHook;
-
-#[cfg(feature = "subagents")]
-impl AgentHook for SubagentPromptHook {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        Some(InvalidToolCallAction::retry(
-            subagent_invalid_tool_feedback(&context.tool_name, &context.allowed_tools),
-        ))
-    }
-}
-
-#[cfg(feature = "subagents")]
-fn subagent_invalid_tool_feedback(tool_name: &str, allowed_tools: &[String]) -> String {
+/// Corrective feedback for a model call to a tool that is not available this
+/// turn. It lists the tools the turn allows, and says how MCP tools come back
+/// once a compaction has dropped their discovery result.
+pub(crate) fn invalid_tool_feedback(tool_name: &str, allowed_tools: &[String]) -> String {
     let tools = if allowed_tools.is_empty() {
         "none".to_string()
     } else {
         allowed_tools.join(", ")
     };
-    format!(
+    let mut feedback = format!(
         "Unknown tool `{tool_name}`. Available tools: {tools}. Retry using only an available tool, or answer without calling a tool."
-    )
+    );
+    if allowed_tools.iter().any(|name| name == "mcp_search_tools") {
+        feedback.push_str(
+            " MCP tools become callable only after mcp_search_tools returns them; call mcp_search_tools again if one disappeared after compaction.",
+        );
+    }
+    feedback
+}
+
+/// Retries an unknown or disallowed tool call with that feedback instead of
+/// failing the run and reporting the model's mistake to the user.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InvalidToolFeedbackHook;
+
+impl AgentHook for InvalidToolFeedbackHook {
+    async fn on_invalid_tool_call(
+        &self,
+        _ctx: &HookContext,
+        context: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        Some(InvalidToolCallAction::retry(invalid_tool_feedback(
+            &context.tool_name,
+            &context.allowed_tools,
+        )))
+    }
 }
 
 #[cfg(feature = "subagents")]
@@ -1416,8 +1431,7 @@ pub async fn run_subagent(
         agent
             .prompt(retry_prompt.clone())
             .history(retry_history.clone())
-            .add_hook(SubagentPromptHook)
-            .max_invalid_tool_call_retries(SUBAGENT_INVALID_TOOL_RETRIES)
+            .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
             .max_turns(max_turns)
             .tool_concurrency(8)
             .stream(),
@@ -1529,8 +1543,7 @@ pub async fn run_subagent(
                         agent
                             .prompt(retry_prompt.clone())
                             .history(retry_history.clone())
-                            .add_hook(SubagentPromptHook)
-                            .max_invalid_tool_call_retries(SUBAGENT_INVALID_TOOL_RETRIES)
+                            .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
                             .max_turns(max_turns)
                             .tool_concurrency(8)
                             .stream(),
@@ -1612,6 +1625,7 @@ async fn run_subagent_cutoff_stream(agent: &Agent, prompt: String) -> anyhow::Re
             agent
                 .prompt(prompt.clone())
                 .history(Vec::<Message>::new())
+                .max_invalid_tool_call_retries(INVALID_TOOL_CALL_RETRIES)
                 .tool_concurrency(8)
                 .stream(),
         );
@@ -1675,11 +1689,11 @@ fn recent_tool_notes(tool_notes: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "subagents")]
-    use super::{SubagentLimits, subagent_cutoff_prompt, subagent_invalid_tool_feedback};
+    use super::{SubagentLimits, subagent_cutoff_prompt};
     use super::{
-        convert_history, is_context_limit_error, prepare_retry_continuation, push_tool_call,
-        retry_delay_ms, streamed_assistant_content_has_output, streamed_provider_reasoning,
-        streamed_reasoning_text,
+        convert_history, invalid_tool_feedback, is_context_limit_error, prepare_retry_continuation,
+        push_tool_call, retry_delay_ms, streamed_assistant_content_has_output,
+        streamed_provider_reasoning, streamed_reasoning_text,
     };
     use crate::session::assistant_message_with_reasoning;
     use crate::session::{MessageRole, ProviderReasoning, ProviderReasoningContent, Session};
@@ -1919,24 +1933,33 @@ mod tests {
         assert_eq!(limits.cutoff_tokens(), Some(900));
     }
 
-    #[cfg(feature = "subagents")]
     #[test]
-    fn subagent_invalid_tool_feedback_lists_allowed_tools() {
-        let feedback =
-            subagent_invalid_tool_feedback("bash", &["read".to_string(), "grep".to_string()]);
+    fn invalid_tool_feedback_lists_allowed_tools() {
+        let feedback = invalid_tool_feedback("bash", &["read".to_string(), "grep".to_string()]);
 
         assert!(feedback.contains("Unknown tool `bash`"));
         assert!(feedback.contains("read, grep"));
         assert!(feedback.contains("Retry"));
+        assert!(!feedback.contains("mcp_search_tools"));
     }
 
-    #[cfg(feature = "subagents")]
     #[test]
-    fn subagent_invalid_tool_feedback_handles_no_allowed_tools() {
-        let feedback = subagent_invalid_tool_feedback("bash", &[]);
+    fn invalid_tool_feedback_handles_no_allowed_tools() {
+        let feedback = invalid_tool_feedback("bash", &[]);
 
         assert!(feedback.contains("Available tools: none"));
         assert!(feedback.contains("answer without calling a tool"));
+    }
+
+    #[test]
+    fn invalid_tool_feedback_explains_mcp_discovery() {
+        let feedback = invalid_tool_feedback(
+            "mcp_bifrost_searchrotation_search_web_447d3695fb183f36",
+            &["bash".to_string(), "mcp_search_tools".to_string()],
+        );
+
+        assert!(feedback.contains("mcp_search_tools"));
+        assert!(feedback.contains("disappeared after compaction"));
     }
 
     #[cfg(feature = "subagents")]

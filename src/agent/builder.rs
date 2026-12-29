@@ -341,6 +341,7 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
             builder = builder.tool(tools::VelesTool::new(permission.clone(), ask_tx.clone()));
         }
 
+        builder = builder.add_hook(crate::agent::runner::InvalidToolFeedbackHook);
         let agent = builder.build();
         // Remove handlers as well as definitions, before the first snapshot
         // used by a request. Permissions still apply to the retained tools.
