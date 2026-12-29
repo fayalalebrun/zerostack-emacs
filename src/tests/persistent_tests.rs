@@ -104,10 +104,7 @@ fn renew_at_the_boundary_and_share_the_clock_across_retries() {
     let retry = first.clone();
     let spec = policy(Some(43200));
     let (initial, update) = first.messages(&spec, at(43199));
-    assert_eq!(
-        initial,
-        "<developer_instructions>Check the clock.</developer_instructions>\n\nFinish by 1970-01-02 00:00:00 UTC."
-    );
+    assert_eq!(initial, "Finish by 1970-01-02 00:00:00 UTC.");
     assert!(update.is_none());
     let renewed = first.messages(&spec, at(43200));
     assert_eq!(renewed.0, initial);

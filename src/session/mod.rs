@@ -970,6 +970,46 @@ impl Session {
         duration_ms: u64,
     ) -> String {
         let (content, output_path) = self.tool_result_content(name, output);
+        self.record_tool_result(
+            name,
+            (content, output_path),
+            id,
+            call_id,
+            loaded_context,
+            duration_ms,
+        )
+    }
+
+    /// Rig already supplied this text to the model. Never replace part of the
+    /// cached prefix with a different excerpt or a new artifact UUID on replay.
+    pub fn add_live_tool_result(
+        &mut self,
+        name: &str,
+        output: &str,
+        id: &str,
+        call_id: Option<&str>,
+        loaded_context: Vec<String>,
+        duration_ms: u64,
+    ) {
+        self.record_tool_result(
+            name,
+            (format!("{name}:\n{output}"), None),
+            id,
+            call_id,
+            loaded_context,
+            duration_ms,
+        );
+    }
+
+    fn record_tool_result(
+        &mut self,
+        name: &str,
+        (content, output_path): (String, Option<PathBuf>),
+        id: &str,
+        call_id: Option<&str>,
+        loaded_context: Vec<String>,
+        duration_ms: u64,
+    ) -> String {
         let tokens = Self::estimate_tokens(&content);
         self.messages.push(SessionMessage {
             role: MessageRole::ToolResult,

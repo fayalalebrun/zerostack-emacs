@@ -101,21 +101,22 @@ pub(crate) fn set_active_session_id(id: impl Into<Option<String>>) {
 
 pub(crate) fn truncate_live_tool_output(tool_name: &str, output: &str) -> String {
     let output_chars = output.chars().count();
-    if output_chars <= crate::session::TOOL_RESULT_SAVE_THRESHOLD {
-        return output.to_string();
+    let (threshold, head_len, tail_len) = if matches!(tool_name, "bash" | "shell") {
+        // Keep setup diagnostics, final status and a pointer to the full log.
+        (4096, 1024, 2048)
+    } else {
+        (
+            crate::session::TOOL_RESULT_SAVE_THRESHOLD,
+            crate::session::TOOL_RESULT_HEAD_CHARS,
+            crate::session::TOOL_RESULT_TAIL_CHARS,
+        )
+    };
+    if output_chars <= threshold {
+        return crate::extras::truncate::apply_tool_policy(output);
     }
-
-    let head: String = output
-        .chars()
-        .take(crate::session::TOOL_RESULT_HEAD_CHARS)
-        .collect();
-    let tail: String = output
-        .chars()
-        .skip(output_chars.saturating_sub(crate::session::TOOL_RESULT_TAIL_CHARS))
-        .collect();
-    let omitted = output_chars.saturating_sub(
-        crate::session::TOOL_RESULT_HEAD_CHARS + crate::session::TOOL_RESULT_TAIL_CHARS,
-    );
+    let head: String = output.chars().take(head_len).collect();
+    let tail: String = output.chars().skip(output_chars - tail_len).collect();
+    let omitted = output_chars - head_len - tail_len;
     let saved = ACTIVE_SESSION_ID
         .lock()
         .unwrap_or_else(|e| e.into_inner())

@@ -1,3 +1,4 @@
+pub(crate) mod cache_trace;
 use crate::agent::persistent;
 use std::collections::HashMap;
 #[cfg(test)]
@@ -545,6 +546,7 @@ impl HttpClientExt for OpenCodeGoHttpClient {
 
 #[derive(Clone, Debug, Default)]
 pub struct CodexHttpClient {
+    trace: cache_trace::History,
     inner: rig::http_client::ReqwestClient,
     prompt_cache_key: Option<String>,
 }
@@ -554,6 +556,7 @@ impl CodexHttpClient {
         Self {
             inner: inner.into(),
             prompt_cache_key,
+            trace: Default::default(),
         }
     }
 
@@ -583,15 +586,24 @@ impl CodexHttpClient {
         body: bytes::Bytes,
     ) -> http_client::Result<bytes::Bytes> {
         self.authorize_headers(headers).await?;
-        let patched = ensure_codex_instructions(body, self.prompt_cache_key.as_deref())?;
+        let patched = prepare_codex_body(body, self.prompt_cache_key.as_deref(), &self.trace)?;
         headers.remove(reqwest::header::CONTENT_LENGTH);
         Ok(patched)
     }
 }
 
+#[cfg(test)]
 fn ensure_codex_instructions(
     body: bytes::Bytes,
     prompt_cache_key: Option<&str>,
+) -> http_client::Result<bytes::Bytes> {
+    prepare_codex_body(body, prompt_cache_key, &Default::default())
+}
+
+fn prepare_codex_body(
+    body: bytes::Bytes,
+    prompt_cache_key: Option<&str>,
+    trace: &cache_trace::History,
 ) -> http_client::Result<bytes::Bytes> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
         return Ok(body);
@@ -642,8 +654,28 @@ fn ensure_codex_instructions(
             }
         }
     }
+    // Codex can place top-level instructions after the conversation. Send
+    // our own preamble once as a stable leading developer item instead. Keep
+    // the required instructions field nonempty; leave custom callers alone.
+    if object
+        .get("instructions")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.starts_with(prompt::core_instructions()))
+        && object.get("input").is_some_and(|v| v.is_array())
+    {
+        let original = object
+            .insert(
+                "instructions".into(),
+                serde_json::json!("Follow the developer instructions."),
+            )
+            .unwrap();
+        if let Some(items) = object.get_mut("input").and_then(|v| v.as_array_mut()) {
+            items.insert(0, developer(original));
+        }
+    }
     resolve_codex_effort(object);
     normalize_codex_input_content(object.get_mut("input"));
+    cache_trace::capture(trace, object);
     if let Some(input) = object.get("input").and_then(serde_json::Value::as_array) {
         let count = input
             .iter()
@@ -674,6 +706,7 @@ fn resolve_codex_effort(body: &mut serde_json::Map<String, serde_json::Value>) {
         .and_then(|m| m.as_str())
         .and_then(|model| crate::model_discovery::capabilities("openai-codex", model))
         .unwrap_or_default();
+    let mut policy_text = None;
     let budget = if choice == "persistent" {
         persistent::Turn::current().and_then(|turn| {
             let policy = caps
@@ -681,6 +714,10 @@ fn resolve_codex_effort(body: &mut serde_json::Map<String, serde_json::Value>) {
                 .as_ref()?
                 .persistent_turn_budget
                 .as_ref()?;
+            policy_text = Some(format!(
+                "<developer_instructions>{}</developer_instructions>",
+                policy.instructions
+            ));
             Some(turn.messages(policy, std::time::SystemTime::now()))
         })
     } else {
@@ -704,8 +741,15 @@ fn resolve_codex_effort(body: &mut serde_json::Map<String, serde_json::Value>) {
     };
     body["reasoning"]["effort"] = effort.into();
     if let Some(input) = body.get_mut("input").and_then(|v| v.as_array_mut()) {
+        if let Some(text) = policy_text {
+            input.insert(0, developer(text));
+        }
         insert_effort_guidance(input, instructions, budget);
     }
+}
+
+fn developer(text: impl Into<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({"role":"developer", "content":[{"type":"input_text", "text":text.into()}]})
 }
 
 fn insert_effort_guidance(
@@ -713,7 +757,6 @@ fn insert_effort_guidance(
     instructions: Option<String>,
     budget: Option<(String, Option<String>)>,
 ) {
-    let developer = |text: String| serde_json::json!({"role":"developer", "content":[{"type":"input_text", "text":text}]});
     // The deadline changes every root turn. Keep it after all replayable
     // messages, including tool outputs, so even the last turn can be reused.
     if let Some((initial, update)) = budget {
@@ -1501,11 +1544,13 @@ where
         .build();
 
     let mut started = std::time::Instant::now();
-    let mut stream = agent
-        .prompt(prompt.clone())
-        .history(Vec::<Message>::new())
-        .max_turns(1)
-        .stream();
+    let mut stream = crate::provider::cache_trace::traced(
+        agent
+            .prompt(prompt.clone())
+            .history(Vec::<Message>::new())
+            .max_turns(1)
+            .stream(),
+    );
 
     let mut response = String::new();
     let mut provider_call = None;
@@ -1534,11 +1579,13 @@ where
                     provider_call = None;
                     runner::sleep_for_retry(delay_ms).await;
                     started = std::time::Instant::now();
-                    stream = agent
-                        .prompt(prompt.clone())
-                        .history(Vec::<Message>::new())
-                        .max_turns(1)
-                        .stream();
+                    stream = crate::provider::cache_trace::traced(
+                        agent
+                            .prompt(prompt.clone())
+                            .history(Vec::<Message>::new())
+                            .max_turns(1)
+                            .stream(),
+                    );
                     continue;
                 }
                 return Err(anyhow::anyhow!("Compression failed: {}", e));
@@ -2592,6 +2639,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn codex_preamble_precedes_replay_and_is_not_duplicated() {
+        let preamble = crate::agent::builder::build_static_preamble();
+        let req = json!({"instructions":preamble,"input":[{"role":"user","content":"task"}]});
+        let bytes = ensure_codex_instructions(Bytes::from(req.to_string()), None).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["input"][0]["role"], "developer");
+        assert_eq!(v["input"][0]["content"][0]["text"], preamble);
+        assert_eq!(v["input"][1], req["input"][0]);
+        assert!(v["instructions"].as_str().unwrap().len() < 50);
+    }
+
+    #[test]
     fn changing_deadline_preserves_history_including_tool_outputs() {
         let history = vec![
             json!({"role":"user","content":"task"}),
@@ -2697,12 +2756,19 @@ mod tests {
         TURN.scope(Some(Turn::from_budget(budget)), async {
             let body = request("persistent");
             assert_eq!(body["reasoning"]["effort"], "disabled");
-            assert_eq!(body["input"][0]["role"],"developer");
-            assert_eq!(body["input"][2]["role"],"developer");
-            assert_eq!(super::input_item_text(&body["input"][2]).unwrap(), "<developer_instructions>Track time.</developer_instructions>\n\nFinish by 1970-01-01 01:00:00 UTC.");
-            assert_eq!(body["input"][1]["role"],"user");
-            assert_eq!(request("high")["input"].as_array().unwrap().len(),1);
-        }).await;
+            assert_eq!(body["input"][0]["role"], "developer");
+            assert_eq!(
+                super::input_item_text(&body["input"][1]).unwrap(),
+                "<developer_instructions>Track time.</developer_instructions>"
+            );
+            assert_eq!(body["input"][2]["role"], "user");
+            assert_eq!(
+                super::input_item_text(&body["input"][3]).unwrap(),
+                "Finish by 1970-01-01 01:00:00 UTC."
+            );
+            assert_eq!(request("high")["input"].as_array().unwrap().len(), 1);
+        })
+        .await;
         assert_eq!(request("persistent")["input"].as_array().unwrap().len(), 2);
     }
 

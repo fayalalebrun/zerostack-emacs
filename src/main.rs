@@ -906,7 +906,7 @@ async fn run_subagent_child(
                 is_error,
                 ..
             } => {
-                session.add_tool_result_structured_with_context(
+                session.add_live_tool_result(
                     &name,
                     &output,
                     &id,

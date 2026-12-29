@@ -76,6 +76,14 @@ After implementation, briefly report the outcome, validation, and any blockers.
 Avoid routine narration.
 Do not use `sandbox:` URLs. Link local files with `file:///absolute/path` URLs.";
 
+/// Shared task, verification and safety rules, without interactive presentation.
+pub fn core_instructions() -> &'static str {
+    SYSTEM_PROMPT
+        .split_once("## Communication")
+        .map_or(SYSTEM_PROMPT, |(core, _)| core)
+        .trim_end()
+}
+
 #[cfg(feature = "veles")]
 pub const CODE_SEARCH_PROMPT: &str = "
 

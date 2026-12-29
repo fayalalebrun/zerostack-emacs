@@ -123,11 +123,8 @@ impl Turn {
                 &time.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
             )
         };
-        let initial = format!(
-            "<developer_instructions>{}</developer_instructions>\n\n{}",
-            policy.instructions,
-            deadline(start)
-        );
+        // Only the clock belongs at the tail. The policy is static across turns.
+        let initial = deadline(start);
         let Some(interval) = policy.refresh_interval_seconds.filter(|n| *n > 0) else {
             return (initial, None);
         };

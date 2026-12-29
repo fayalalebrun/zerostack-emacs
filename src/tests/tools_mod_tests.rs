@@ -44,11 +44,23 @@ fn live_tool_output_is_truncated_before_model_replay() {
         "T".repeat(TOOL_RESULT_TAIL_CHARS)
     );
 
-    let truncated = truncate_live_tool_output("bash", &output);
+    let truncated = truncate_live_tool_output("grep", &output);
 
     assert!(truncated.len() < output.len());
     assert!(truncated.contains("tool output truncated for live model context"));
     assert!(truncated.contains("full output was not saved"));
     assert!(truncated.starts_with(&"H".repeat(TOOL_RESULT_HEAD_CHARS)));
     assert!(truncated.ends_with(&"T".repeat(TOOL_RESULT_TAIL_CHARS)));
+}
+
+#[test]
+fn verbose_commands_preserve_diagnostics_and_exit_status() {
+    let output = format!("setup failed\n{}\nExit code: 9", "界".repeat(5000));
+    for tool in ["bash", "shell"] {
+        let preview = truncate_live_tool_output(tool, &output);
+        assert!(preview.starts_with("setup failed"));
+        assert!(preview.ends_with("Exit code: 9"));
+        assert!(preview.chars().count() < 4096);
+    }
+    assert_eq!(truncate_live_tool_output("grep", &output), output);
 }

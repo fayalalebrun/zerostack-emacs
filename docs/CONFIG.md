@@ -419,6 +419,39 @@ history or the archived session. The prompt requests a summary of about 2,000
 tokens or less, with a 4,000-token ceiling in the instructions, not a hard
 output cutoff.
 
+## Codex prompt cache diagnostics
+
+Start the daemon or print process with `ZEROSTACK_CACHE_TRACE=1` to append
+`codex-cache.jsonl` under the data directory. Off by default. This also logs
+metadata for `--no-session` print jobs when explicitly enabled. Each completed
+streaming Codex call records a timestamp, session UUID when available, call
+index, provider token counts, tool count, serialized component sizes and the
+first change compared with the previous completed request on that client.
+The comparison resets on client recreation. No prompt text, media, credentials,
+file paths or content fingerprints are written. Disable the variable after
+sampling; the file is append-only.
+
+`append` means all previous input items matched; `developer`, `tool_result`,
+`tool_call`, etc. name the first old item that no longer matched. `options`,
+`tools` and `instructions` are compared before input. `same_input_bytes` counts
+serialized matching input items only, not tokens or the provider's internal
+prompt. Compare `previous_input_tokens` with `cached_tokens` to spot misses;
+a stable request prefix alone cannot guarantee a cache hit.
+
+## Restricted jobs and command output
+
+`--tools read` exposes only the read handler and its schema. Repeat `--tools`
+for more names. Explicit MCP tools use their qualified names; unrestricted
+sessions still use deferred discovery. Permissions apply separately. For
+`-p --no-context-files` with only `read` or with `--no-tools`, the prompt omits
+skills, interactive presentation, search and goal guidance; it keeps scope,
+safety, the working directory, explicit files and suffix.
+
+`bash` and `shell` results above 4,096 characters show the first 1,024 and last
+2,048 characters plus a notice and a full-output path when saved. Existing
+command line limits apply before this step. Model truncation policy may shorten
+the excerpt further. Saved live results reuse the model-facing text on replay.
+
 ## Mid-turn compaction
 
 Auto-compaction protects long tool-call sequences in Emacs.

@@ -82,9 +82,17 @@ pub fn build_sections(context: &ContextFiles) -> Vec<crate::agent::world_state::
 /// history to carry section messages. Session-based UIs instead call
 /// [`build_static_preamble`] and emit [`build_sections`] through the session.
 pub fn build_preamble(context: &ContextFiles, _reasoning_enabled: bool) -> String {
+    one_shot_preamble(context, false)
+}
+
+fn one_shot_preamble(context: &ContextFiles, minimal: bool) -> String {
     let suffix = crate::session::storage::load_suffix();
     let context_agents = context.agents.as_deref().unwrap_or("");
-    let skills_prompt = crate::context::skills::format_for_prompt(&context.skills);
+    let skills_prompt = if minimal {
+        None
+    } else {
+        crate::context::skills::format_for_prompt(&context.skills)
+    };
     let context_skills = skills_prompt.as_deref().unwrap_or("");
     #[cfg(feature = "archmd")]
     let context_architecture = context.architecture.as_deref().unwrap_or("");
@@ -92,55 +100,13 @@ pub fn build_preamble(context: &ContextFiles, _reasoning_enabled: bool) -> Strin
         .ok()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-
-    let total_len = SYSTEM_PROMPT.len()
-        + 1
-        + TODO_TOOLS_PROMPT.len()
-        + if context.agents.is_some() {
-            2 + context_agents.len()
-        } else {
-            0
-        }
-        + if skills_prompt.is_some() {
-            2 + context_skills.len()
-        } else {
-            0
-        }
-        + if !cwd.is_empty() { 30 + cwd.len() } else { 0 };
-
-    #[cfg(feature = "veles")]
-    let total_len = total_len + crate::agent::prompt::CODE_SEARCH_PROMPT.len();
-
-    #[cfg(feature = "archmd")]
-    let total_len = total_len
-        + if context.architecture.is_some() {
-            2 + context_architecture.len()
-        } else {
-            0
-        };
-
-    let total_len = total_len + suffix.as_ref().map_or(0, |s| s.len() + 6); // "\n\n---\n\n"
-
-    // Add extra files content to preamble budget
-    let extra_files_content: Vec<String> = context
-        .extra_files
-        .iter()
-        .filter_map(|p| {
-            std::fs::read_to_string(p)
-                .ok()
-                .map(|content| format!("Content of {}:\n{}", p.display(), content))
-        })
-        .collect();
-    let extra_files_len: usize = extra_files_content.iter().map(|s| s.len() + 2).sum();
-    let total_len = total_len + extra_files_len;
-
-    let mut preamble = String::with_capacity(total_len);
-
-    preamble.push_str(SYSTEM_PROMPT);
-    preamble.push('\n');
-    preamble.push_str(TODO_TOOLS_PROMPT);
-    #[cfg(feature = "veles")]
-    preamble.push_str(crate::agent::prompt::CODE_SEARCH_PROMPT);
+    // Restricted batch jobs still need scope, safety and explicit instructions,
+    // but not interactive presentation, skill, goal or search guidance.
+    let mut preamble = if minimal {
+        crate::agent::prompt::core_instructions().to_owned()
+    } else {
+        build_static_preamble()
+    };
     if !context_agents.is_empty() {
         preamble.push_str("\n\n");
         preamble.push_str(context_agents);
@@ -158,9 +124,14 @@ pub fn build_preamble(context: &ContextFiles, _reasoning_enabled: bool) -> Strin
         preamble.push_str("\n\nCurrent working directory: ");
         preamble.push_str(&cwd);
     }
-    for content in &extra_files_content {
-        preamble.push_str("\n\n---\n\n");
-        preamble.push_str(content);
+    for path in &context.extra_files {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            preamble.push_str(&format!(
+                "\n\n---\n\nContent of {}:\n{}",
+                path.display(),
+                content
+            ));
+        }
     }
     if let Some(s) = &suffix {
         preamble.push_str("\n\n---\n\n");
@@ -200,6 +171,12 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         #[cfg(unix)]
         AgentRole::Personal => build_static_preamble() + crate::extras::tracks::tools::GUIDANCE,
         _ if cli.emacs => build_static_preamble(),
+        _ if cli.print
+            && cli.resolve_no_context_files(cfg)
+            && (cli.resolve_no_tools(cfg) || cli.tools == ["read"]) =>
+        {
+            one_shot_preamble(context, true)
+        }
         _ => build_preamble(context, reasoning_enabled),
     };
 
@@ -318,7 +295,9 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         }
 
         #[cfg(feature = "subagents")]
-        if crate::extras::subagents::is_enabled() {
+        if (cli.tools.is_empty() || cli.tools.iter().any(|name| name == "task"))
+            && crate::extras::subagents::is_enabled()
+        {
             use crate::extras::subagents::task_tool::TaskTool;
             builder = builder.tool(TaskTool::new(permission.clone(), ask_tx.clone()));
         }
@@ -336,7 +315,21 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
             let mcp_tools = manager
                 .collect_tools(permission.clone(), ask_tx.clone())
                 .await;
-            if !mcp_tools.is_empty() {
+            if !cli.tools.is_empty() {
+                // Explicit MCP names need no discovery round trip. Do not
+                // install discovery for servers outside the allowlist.
+                for tool in mcp_tools {
+                    let name = crate::extras::mcp::discovery::qualified_name(
+                        &tool.server_name,
+                        &tool.definition.name,
+                    );
+                    if cli.tools.contains(&name)
+                        && let Ok(tool) = tool.into_dynamic_named(&name)
+                    {
+                        builder = builder.dynamic_tool(tool);
+                    }
+                }
+            } else if !mcp_tools.is_empty() {
                 let (tools, hook) = crate::extras::mcp::discovery::deferred_tools(mcp_tools);
                 builder = builder.dynamic_tools(tools).add_hook(hook.clone());
                 discovery_hook = Some(hook);
@@ -349,6 +342,20 @@ pub async fn build_agent_inner<M: Into<rig::DynModel<rig::operation::Completion>
         }
 
         let agent = builder.build();
+        // Remove handlers as well as definitions, before the first snapshot
+        // used by a request. Permissions still apply to the retained tools.
+        if !cli.tools.is_empty() {
+            let server = agent.tool_server_handle();
+            for definition in server.snapshot().definitions() {
+                if !cli
+                    .tools
+                    .iter()
+                    .any(|name| name == definition.name.as_str())
+                {
+                    server.remove_tool(definition.name.as_str());
+                }
+            }
+        }
         #[cfg(feature = "mcp")]
         if let Some(hook) = discovery_hook {
             crate::extras::mcp::discovery::eager_names(
@@ -372,6 +379,53 @@ mod tests {
             #[cfg(feature = "archmd")]
             architecture: None,
         }
+    }
+
+    #[tokio::test]
+    async fn read_only_batch_has_only_read_in_its_actual_registry() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from([
+            "zerostack",
+            "--tools",
+            "read",
+            "--read-only",
+            "--no-context-files",
+            "--no-session",
+            "-p",
+            "listen",
+        ])
+        .unwrap();
+        let client = rig::providers::openai::OpenAIConfig::new("test")
+            .connect(rig::http_client::ReqwestClient::from(reqwest::Client::new()));
+        let agent = build_agent_inner(
+            client.chat("test"),
+            tools::read::AudioRoute::Codex,
+            tools::ImageRoute::Codex,
+            &cli,
+            &Config::default(),
+            &empty_context(),
+            None,
+            None,
+            Sandbox::new(false, "bwrap"),
+            false,
+            None,
+            None,
+            #[cfg(feature = "mcp")]
+            None,
+        )
+        .await;
+        let names = agent
+            .tool_server_handle()
+            .snapshot()
+            .definitions()
+            .iter()
+            .map(|d| d.name.to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["read"]);
+        let minimal = one_shot_preamble(&empty_context(), true);
+        assert!(minimal.contains("## Safety and context"));
+        assert!(!minimal.contains("html_preview"));
+        assert!(!minimal.contains(TODO_TOOLS_PROMPT));
     }
 
     #[test]

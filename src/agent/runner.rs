@@ -898,12 +898,14 @@ pub fn spawn_agent_in_turn(
             ..Default::default()
         };
         let mut surfaced_results = HashSet::new();
-        let mut stream = agent
-            .prompt(prompt)
-            .history(history)
-            .add_hook(provider_turn.clone())
-            .tool_concurrency(8)
-            .stream();
+        let mut stream = crate::provider::cache_trace::traced(
+            agent
+                .prompt(prompt)
+                .history(history)
+                .add_hook(provider_turn.clone())
+                .tool_concurrency(8)
+                .stream(),
+        );
 
         loop {
             while let Some(item) = tokio::select! {
@@ -1097,12 +1099,14 @@ pub fn spawn_agent_in_turn(
                                 .await;
                             sleep_for_retry(delay_ms).await;
                             provider_call_started = Instant::now();
-                            stream = agent
-                                .prompt(retry_prompt.clone())
-                                .history(retry_history.clone())
-                                .add_hook(provider_turn.clone())
-                                .tool_concurrency(8)
-                                .stream();
+                            stream = crate::provider::cache_trace::traced(
+                                agent
+                                    .prompt(retry_prompt.clone())
+                                    .history(retry_history.clone())
+                                    .add_hook(provider_turn.clone())
+                                    .tool_concurrency(8)
+                                    .stream(),
+                            );
                             continue;
                         }
                         let reasoning = std::mem::take(&mut response_reasoning);
@@ -1146,12 +1150,14 @@ pub async fn run_print(
     pure_stdout: bool,
 ) -> anyhow::Result<PrintRunResult> {
     let mut provider_call_started = Instant::now();
-    let mut stream = agent
-        .prompt(prompt.to_string())
-        .history(Vec::<Message>::new())
-        .max_turns(max_turns)
-        .tool_concurrency(8)
-        .stream();
+    let mut stream = crate::provider::cache_trace::traced(
+        agent
+            .prompt(prompt.to_string())
+            .history(Vec::<Message>::new())
+            .max_turns(max_turns)
+            .tool_concurrency(8)
+            .stream(),
+    );
 
     let mut full_response = String::new();
     let mut response_reasoning = Vec::new();
@@ -1406,14 +1412,16 @@ pub async fn run_subagent(
     let mut retry_prompt = prompt.to_string();
     let mut retry_history = Vec::<Message>::new();
     let mut tool_interactions = Vec::<Message>::new();
-    let mut stream = agent
-        .prompt(retry_prompt.clone())
-        .history(retry_history.clone())
-        .add_hook(SubagentPromptHook)
-        .max_invalid_tool_call_retries(SUBAGENT_INVALID_TOOL_RETRIES)
-        .max_turns(max_turns)
-        .tool_concurrency(8)
-        .stream();
+    let mut stream = crate::provider::cache_trace::traced(
+        agent
+            .prompt(retry_prompt.clone())
+            .history(retry_history.clone())
+            .add_hook(SubagentPromptHook)
+            .max_invalid_tool_call_retries(SUBAGENT_INVALID_TOOL_RETRIES)
+            .max_turns(max_turns)
+            .tool_concurrency(8)
+            .stream(),
+    );
 
     let mut full_response = String::new();
     let mut preserved_response = String::new();
@@ -1517,14 +1525,16 @@ pub async fn run_subagent(
                     full_response.clear();
                     stream_had_output = false;
                     sleep_for_retry(delay_ms).await;
-                    stream = agent
-                        .prompt(retry_prompt.clone())
-                        .history(retry_history.clone())
-                        .add_hook(SubagentPromptHook)
-                        .max_invalid_tool_call_retries(SUBAGENT_INVALID_TOOL_RETRIES)
-                        .max_turns(max_turns)
-                        .tool_concurrency(8)
-                        .stream();
+                    stream = crate::provider::cache_trace::traced(
+                        agent
+                            .prompt(retry_prompt.clone())
+                            .history(retry_history.clone())
+                            .add_hook(SubagentPromptHook)
+                            .max_invalid_tool_call_retries(SUBAGENT_INVALID_TOOL_RETRIES)
+                            .max_turns(max_turns)
+                            .tool_concurrency(8)
+                            .stream(),
+                    );
                     continue;
                 }
                 return Err(anyhow::anyhow!("subagent error: {}", e));
@@ -1598,11 +1608,13 @@ async fn subagent_timeout_cutoff_response(
 async fn run_subagent_cutoff_stream(agent: &Agent, prompt: String) -> anyhow::Result<String> {
     let mut retry_attempts = 0;
     'retry: loop {
-        let mut stream = agent
-            .prompt(prompt.clone())
-            .history(Vec::<Message>::new())
-            .tool_concurrency(8)
-            .stream();
+        let mut stream = crate::provider::cache_trace::traced(
+            agent
+                .prompt(prompt.clone())
+                .history(Vec::<Message>::new())
+                .tool_concurrency(8)
+                .stream(),
+        );
         let mut response = String::new();
         while let Some(item) = stream.next().await {
             match item {
@@ -2032,6 +2044,16 @@ mod tests {
             panic!("assistant");
         };
         assert_eq!(message.content[0], AssistantContent::Reasoning(reasoning));
+    }
+
+    #[test]
+    fn replay_does_not_replace_live_results_with_a_second_preview() {
+        let mut session = crate::session::Session::new("openai-codex", "test", 128000);
+        let original = "large result\n".repeat(1500);
+        session.add_live_tool_result("read", &original, "read-id", None, Vec::new(), 0);
+        let restored: crate::session::Session =
+            serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        assert_eq!(super::tool_result_output(&restored.messages[0]), original);
     }
 
     #[test]
