@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use super::MemoryMessage;
 use super::config::Settings;
+use super::timing::{self, Record};
 
 /// The timeout a session append or retain gets in the background.
 pub(crate) const WRITEBACK_TIMEOUT_MS: u64 = 15_000;
@@ -115,8 +116,12 @@ impl Client {
         )
     }
 
+    /// One timed request. Every call is recorded in the timing log, whether it
+    /// answered, timed out or failed, so the report shows real durations next
+    /// to the ceiling that bounded them.
     async fn post(
         &self,
+        op: timing::Op,
         url: &str,
         body: &Value,
         timeout_ms: u64,
@@ -133,9 +138,38 @@ impl Client {
         for (name, value) in &self.headers {
             request = request.header(name, value);
         }
-        let response = request.send().await.map_err(|error| format!("{error}"))?;
+        let started = std::time::Instant::now();
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                let outcome = if error.is_timeout() {
+                    timing::Outcome::Timeout
+                } else {
+                    timing::Outcome::Error
+                };
+                timing::record(&Record::timed(op, outcome, started, timeout_ms));
+                return Err(format!("{error}"));
+            }
+        };
         let status = response.status().as_u16();
-        let text = response.text().await.map_err(|error| format!("{error}"))?;
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(error) => {
+                let outcome = if error.is_timeout() {
+                    timing::Outcome::Timeout
+                } else {
+                    timing::Outcome::Error
+                };
+                timing::record(&Record::timed(op, outcome, started, timeout_ms));
+                return Err(format!("{error}"));
+            }
+        };
+        let outcome = if (200..300).contains(&status) {
+            timing::Outcome::Ok
+        } else {
+            timing::Outcome::Http { status }
+        };
+        timing::record(&Record::timed(op, outcome, started, timeout_ms));
         Ok((status, text))
     }
 
@@ -148,7 +182,12 @@ impl Client {
     ) -> Result<Vec<String>, String> {
         let body = Value::Object(recall_body(settings, query, &local_timestamp()));
         let (status, text) = self
-            .post(&self.bank_url("/memories/recall"), &body, timeout_ms)
+            .post(
+                timing::Op::Recall,
+                &self.bank_url("/memories/recall"),
+                &body,
+                timeout_ms,
+            )
             .await?;
         if status == 404 {
             return Ok(Vec::new());
@@ -170,7 +209,12 @@ impl Client {
     ) -> Result<String, String> {
         let body = json!({"query": query, "budget": settings.reflect_budget});
         let (status, text) = self
-            .post(&self.bank_url("/reflect"), &body, timeout_ms)
+            .post(
+                timing::Op::Reflect,
+                &self.bank_url("/reflect"),
+                &body,
+                timeout_ms,
+            )
             .await?;
         if !(200..300).contains(&status) {
             return Err(format!("reflect {status}: {}", truncate(&text)));
@@ -197,6 +241,7 @@ impl Client {
         let body = session_append_body(document, messages, turn_end);
         let (status, text) = self
             .post(
+                timing::Op::SessionAppend,
                 &self.bank_url(&format!("/sessions/{}", encode_component(session_id))),
                 &body,
                 timeout_ms,
@@ -243,7 +288,12 @@ impl Client {
             "operation_id": operation_id(session_id, first_id),
         });
         let (status, text) = self
-            .post(&self.bank_url("/memories"), &body, timeout_ms)
+            .post(
+                timing::Op::Retain,
+                &self.bank_url("/memories"),
+                &body,
+                timeout_ms,
+            )
             .await?;
         if !(200..300).contains(&status) {
             return Err(format!("retain {status}: {}", truncate(&text)));

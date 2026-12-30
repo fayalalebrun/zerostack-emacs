@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AgentConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<TelegramConfig>,
     pub host: Option<String>,
     /// Explicitly trusted SSH sources for unattended proposal collection.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -14,6 +16,13 @@ pub struct AgentConfig {
     /// Legacy setting accepted for config compatibility; scheduled turns use normal permissions.
     #[serde(skip_serializing_if = "HashMap::is_empty")]
     pub check_tools: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct TelegramConfig {
+    pub token_env: String,
+    pub user_id: std::num::NonZeroU64,
 }
 
 /// SSH destinations must come from the user's global config, not a checkout.

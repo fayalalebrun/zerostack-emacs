@@ -3484,6 +3484,48 @@ postMessage({zsControl:steps.shift()},'*');
        (should-not (string-match-p "aborted" text))
        (should (string-match-p "permission #8 bash" text))))))
 
+(ert-deftest zerostack-test-memory-activity-appears-in-status-line ()
+  (zerostack-test--with-buffer
+    (zerostack--ensure-prompt)
+    (zerostack--handle-event '(:type memory-activity :ops ("reflect")))
+    (should (string-match-p "hindsight reflect 0s" (buffer-string)))
+    (should (timerp zerostack--memory-timer))
+    (zerostack--handle-event '(:type memory-activity :ops ("reflect" "saving")))
+    (should (string-match-p "hindsight reflect 0s, saving 0s" (buffer-string)))
+    (zerostack--handle-event '(:type memory-activity :ops nil))
+    (should-not zerostack--memory-activity)
+    (should-not (timerp zerostack--memory-timer))
+    (should-not (string-match-p "hindsight" (buffer-string)))))
+
+(ert-deftest zerostack-test-memory-activity-keeps-the-start-of-a-running-operation ()
+  (zerostack-test--with-buffer
+    (zerostack--ensure-prompt)
+    (setq zerostack--memory-activity (list (cons "reflect" (- (float-time) 4.5))))
+    (zerostack--handle-event '(:type memory-activity :ops ("reflect" "saving")))
+    (should (equal (zerostack--memory-status-text)
+                   "hindsight reflect 4s, saving 0s"))))
+
+(ert-deftest zerostack-test-memory-status-response-shows-the-operation ()
+  (zerostack-test--with-buffer
+    (zerostack--ensure-prompt)
+    (zerostack--handle-status
+     '(:request 2 :session (:session "s" :pid 1 :title "" :cwd "/tmp"
+                       :activity "running" :memory ("reflect"))))
+    (should (string-match-p "hindsight reflect 0s" (buffer-string)))
+    (zerostack--handle-status
+     '(:request 3 :session (:session "s" :pid 1 :title "" :cwd "/tmp"
+                       :activity "idle" :memory nil)))
+    (should-not (string-match-p "hindsight" (buffer-string)))))
+
+(ert-deftest zerostack-test-disconnect-clears-memory-activity ()
+  (zerostack-test--with-buffer
+    (zerostack--ensure-prompt)
+    (zerostack--handle-event '(:type memory-activity :ops ("saving")))
+    (should (string-match-p "hindsight saving" (buffer-string)))
+    (zerostack-disconnect)
+    (should-not zerostack--memory-activity)
+    (should-not (timerp zerostack--memory-timer))
+    (should-not (string-match-p "hindsight" (buffer-string)))))
 (ert-deftest zerostack-test-prompt-indicates-thinking-until-done ()
   (zerostack-test--with-buffer
    (let (sent)
@@ -3496,6 +3538,24 @@ postMessage({zsControl:steps.shift()},'*');
               :input-tokens 1 :output-tokens 1))
      (should-not zerostack--thinking)
      (should (string-match-p "zs> " (buffer-string))))))
+
+(ert-deftest zerostack-test-hindsight-render-draws-a-clickable-artifact-row ()
+  (zerostack-test--with-buffer
+    (zerostack--ensure-prompt)
+    (zerostack--handle-event
+     '(:type hindsight-render :turn 1 :replace-from 0
+       :lines ((:text "◈ hindsight(15.0s) reflect → 3.4 KB in context"
+                :face zs-tool
+                :artifact (:kind hindsight
+                           :path "/tmp/hindsight-reflect-detail.txt"
+                           :mime "text/plain; charset=utf-8"
+                           :bytes 120 :preview "hindsight reflect")))))
+    (should (string-match-p "hindsight(15.0s) reflect" (buffer-string)))
+    (goto-char (point-min))
+    (search-forward "hindsight(15.0s)")
+    (let ((artifact (get-text-property (- (point) 6) 'zerostack-artifact)))
+      (should artifact)
+      (should (equal (plist-get artifact :path) "/tmp/hindsight-reflect-detail.txt")))))
 
 (ert-deftest zerostack-test-ready-notification-on-thinking-transition ()
   (zerostack-test--with-buffer

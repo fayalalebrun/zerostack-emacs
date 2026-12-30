@@ -1509,6 +1509,7 @@ impl Session {
         // was shown, so the next prompt asks memory again.
         if let Some(memory) = self.hindsight.as_mut() {
             memory.on_compaction();
+            memory.reindex(first_kept_index);
         }
         self.updated_at = CompactString::new(chrono::Utc::now().to_rfc3339());
     }

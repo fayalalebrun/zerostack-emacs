@@ -201,6 +201,7 @@ These are top-level CLI commands:
 | `zerostack auth logout opencode-go` | Remove stored OpenCode credentials. |
 | `zerostack auth status` | Show stored provider auth state. |
 | `zerostack auth logout codex` | Remove stored Codex credentials. |
+| `zerostack memory timings [--recent N] [--json]` | Show how long the recorded Hindsight requests took: per-op counts, timeouts, p50/p90/max next to the timeout that bounded them, and the newest records. `--json` prints the stored records as JSON lines. See [Hindsight memory](CONFIG.md#hindsight-memory). |
 
 The `config set-*` and `config save-model` commands, including those invoked
 from the Emacs board, use global settings only. They save the requested

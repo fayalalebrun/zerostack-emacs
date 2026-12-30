@@ -109,30 +109,73 @@ const RECALL_LEAD: &str =
     "(These memories were recalled from the bank for the request, unsynthesized.)";
 const RECALL_FALLBACK_LEAD: &str = "(Hindsight's synthesis was unavailable this turn; these memories were recalled from the bank for the request, unsynthesized.)";
 
+/// One fetch and what the transcript can say about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    /// What the session records and the section carries.
+    pub outcome: FetchOutcome,
+    /// The query the answering call was sent.
+    pub query: String,
+    /// The reflect goal that failed first, when a recall answered instead.
+    pub failed_query: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 /// Fetch the memory body for one prompt, given the source to run.
 ///
 /// `reflect` that fails or times out falls back to a raw recall within the
 /// inject timeout; a synthesis that succeeds with no text is an answer.
-pub async fn fetch(memory: &Memory, prompt: &str, source: AutoInject) -> FetchOutcome {
+///
+/// Also carries what the transcript shows about the call: what was asked, and
+/// the reflect goal that ran first when its failure fell back to recall.
+pub async fn fetch(memory: &Memory, prompt: &str, source: AutoInject) -> Fetched {
+    let started = std::time::Instant::now();
     match source {
-        AutoInject::None => FetchOutcome::Empty,
-        AutoInject::Recall => recall(memory, prompt, RECALL_LEAD).await,
+        AutoInject::None => Fetched {
+            outcome: FetchOutcome::Empty,
+            query: String::new(),
+            failed_query: None,
+            elapsed_ms: 0,
+        },
+        AutoInject::Recall => {
+            let query = bound_recall_query(prompt).to_string();
+            let outcome = recall(memory, prompt, RECALL_LEAD).await;
+            Fetched {
+                outcome,
+                query,
+                failed_query: None,
+                elapsed_ms: elapsed_ms(started),
+            }
+        }
         AutoInject::Reflect => {
-            let query = reflect_query(prompt);
-            match memory
+            let goal = reflect_query(prompt);
+            let (outcome, query, failed_query) = match memory
                 .client()
-                .reflect(&memory.settings, &query, memory.settings.reflect_timeout_ms)
+                .reflect(&memory.settings, &goal, memory.settings.reflect_timeout_ms)
                 .await
             {
-                Ok(text) if !text.trim().is_empty() => FetchOutcome::Body(frame(&text)),
-                Ok(_) => FetchOutcome::Empty,
+                Ok(text) if !text.trim().is_empty() => {
+                    (FetchOutcome::Body(frame(&text)), goal, None)
+                }
+                Ok(_) => (FetchOutcome::Empty, goal, None),
                 Err(error) => {
                     tracing::debug!("hindsight reflect failed: {error}");
-                    recall(memory, prompt, RECALL_FALLBACK_LEAD).await
+                    let outcome = recall(memory, prompt, RECALL_FALLBACK_LEAD).await;
+                    (outcome, bound_recall_query(prompt).to_string(), Some(goal))
                 }
+            };
+            Fetched {
+                outcome,
+                query,
+                failed_query,
+                elapsed_ms: elapsed_ms(started),
             }
         }
     }
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 async fn recall(memory: &Memory, prompt: &str, lead: &str) -> FetchOutcome {

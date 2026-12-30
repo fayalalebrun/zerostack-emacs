@@ -141,7 +141,11 @@ async fn main() -> anyhow::Result<()> {
         || cli.emacs_board_search.is_some()
         || matches!(
             cli.command,
-            Some(cli::Command::Board { .. } | cli::Command::Auth { .. })
+            Some(
+                cli::Command::Board { .. }
+                    | cli::Command::Auth { .. }
+                    | cli::Command::Memory { .. }
+            )
         );
     #[cfg(unix)]
     let global = global
@@ -211,6 +215,15 @@ async fn main() -> anyhow::Result<()> {
         )
         .await;
         print_config(&cli, &cfg);
+        return Ok(());
+    }
+
+    if let Some(cli::Command::Memory { command }) = &cli.command {
+        match command {
+            cli::MemoryCommand::Timings { recent, json } => {
+                extras::memory::timing::print_report(*recent, *json)?;
+            }
+        }
         return Ok(());
     }
 

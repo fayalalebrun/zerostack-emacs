@@ -136,6 +136,34 @@ from other hosts is off by default. Scheduled turns use personal chat's
 normal tools and permissions. The legacy `[agent.check-tools]` table is ignored.
 See [Tracks](TRACKS.md) for migration and review of imported tasks.
 
+### Telegram (optional)
+
+Create a dedicated bot with `@BotFather`, open its private chat and press Start.
+On the **personal agent owner**, add this to global `config.toml`:
+
+```toml
+[agent.telegram]
+token-env = "TELEGRAM_BOT_TOKEN"
+user-id = 123456789 # your numeric Telegram user ID, not the bot ID or username
+```
+
+Supply the bot token through that environment variable when starting the daemon.
+Restart an existing idle daemon with `zerostack agent stop` then `zerostack agent start`.
+Use only one poller and no webhook for this bot. No inbound port is needed.
+
+Send plain text for a new prompt in the same personal conversation as Emacs.
+Use Telegram's **Reply** on a pending question to answer it. Replies to unknown
+or expired questions are rejected. Tool approvals remain in Emacs; a turn
+waiting for approval can block later prompts. The bot accepts only the configured
+user in their private chat. That account can prompt the agent with its usual
+permissions. Telegram bot chats are not end-to-end encrypted: enabling this
+also forwards personal replies from Emacs, questions and new track observations
+(including review notices). Silent checks produce no message.
+
+Delivery is best effort. The bounded outgoing queue and question links do not
+survive restart, and failed sends are not retried. Telegram may deliver pending
+incoming messages after downtime. Track history and unread flags stay independent.
+
 ## SSH hosts for the Emacs board
 
 Remote support is off by default. To enable it, add this table to your **global**
@@ -1212,6 +1240,33 @@ reason changes. A failed memory request (unreachable server, rejected token,
 timeout) shows the same kind of line with the error. A directory with no
 shared config stays silent, as do `btw` chats, subagents, read-only attaches
 and `--no-session` runs.
+
+The client shows the work while it runs: the prompt status line carries
+`hindsight reflect 3s` (or `recall`, or `saving` for a turn's write-back)
+from the moment the request leaves the daemon until it answers, and the
+attached client keeps the elapsed seconds ticking. `reflect` can wait out
+its whole timeout before the recall fallback runs, so the wait is visible
+rather than silent. The daemon publishes the operations in flight
+(`(event :type memory-activity :ops ("reflect"))`) and repeats them in the
+`status` response, so a client that attaches mid-request still shows them.
+
+Every request also leaves one line in `hindsight-timings.jsonl` under the
+data directory (append-only, trimmed to the newest 4,000 records past
+512 KiB) with the op, the outcome (`ok`, `timeout`, `http <status>` or
+`error`), the measured milliseconds and the timeout that bounded it.
+`zerostack memory timings` prints per-op counts and p50/p90/max next to the
+ceiling, and the newest records; `--json` prints the records themselves.
+
+Each fetch and each write-back also shows up in the transcript as a
+tool-style row (`◈ hindsight(15.0s) reflect → 3.4 KB in context`,
+`◈ hindsight(36ms) save → 2 messages, 2.1 KB`) that opens its details: the
+bank, the duration, the exact query sent (after a fallback, both the reflect
+goal that failed and the recall query that answered) and, for an injection,
+the full text the model received in the `<hindsight_memory>` section, or for
+a save the messages that went back. The rows are not session messages, so
+they never reach the model as history; they are kept as traces on the
+session (the newest 200) and drawn again when a transcript is rebuilt, and
+their detail files live under `<data_dir>/archive-activity`.
 
 ## Interactive HTML in Emacs
 

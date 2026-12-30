@@ -5,8 +5,10 @@ mod imp {
     mod commands;
     mod login;
     pub use login::board_login;
+    mod telegram;
     mod tracks;
     use std::collections::HashMap;
+    use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Instant;
@@ -45,6 +47,8 @@ mod imp {
     const PROTOCOL_VERSION: u32 = 1;
     const DEFAULT_COLS: usize = 100;
     const EVENT_BUFFER: usize = 512;
+    /// Hindsight rows a session keeps; the oldest go first.
+    const MAX_MEMORY_TRACES: usize = 200;
     const ARTIFACT_PREVIEW_CHARS: usize = 240;
     /// How often a streaming reasoning segment refreshes its activity entry.
     const THINKING_RECORD_INTERVAL: Duration = Duration::from_millis(400);
@@ -82,6 +86,9 @@ mod imp {
         pub socket: String,
         #[serde(default)]
         pub activity: Option<String>,
+        /// Hindsight operations in flight, for the client's status line.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub memory: Vec<String>,
         #[serde(default = "default_thinking_level")]
         pub thinking: String,
         #[serde(default)]
@@ -106,6 +113,7 @@ mod imp {
     }
 
     struct Server {
+        telegram: std::sync::OnceLock<telegram::Channel>,
         html_clients: Mutex<Vec<html::Client>>,
         track_clients: Mutex<Vec<mpsc::Sender<String>>>,
         track_ack: tokio::sync::Notify,
@@ -113,6 +121,8 @@ mod imp {
         /// Serializes Hindsight write-back so one turn's append is not repeated
         /// while the previous one is in flight.
         memory_writeback: Mutex<()>,
+        /// Hindsight operations in flight, shown in the client's status line.
+        memory_ops: std::sync::Mutex<Vec<&'static str>>,
         activity: Mutex<ActivityState>,
         client: Mutex<AnyClient>,
         cli: Cli,
@@ -804,6 +814,7 @@ mod imp {
         eprintln!("socket {}", registration.socket_path.display());
 
         if _owner.is_some() {
+            telegram::start(&server);
             tokio::spawn(tracks::schedule(server.clone()));
             tokio::spawn(tracks::collect(server.clone()));
         }
@@ -966,11 +977,13 @@ mod imp {
             registry_dir.join("sock")
         };
         Arc::new(Server {
+            telegram: Default::default(),
             html_clients: Mutex::default(),
             track_clients: Mutex::default(),
             track_ack: tokio::sync::Notify::new(),
             tool_render_lock: Mutex::new(()),
             memory_writeback: Mutex::new(()),
+            memory_ops: std::sync::Mutex::new(Vec::new()),
             activity: Mutex::new(ActivityState::default()),
             client: Mutex::new(client),
             cli,
@@ -1223,6 +1236,7 @@ mod imp {
                 protocol: PROTOCOL_VERSION,
                 socket: socket_path.to_string_lossy().to_string(),
                 activity: Some("idle".to_string()),
+                memory: Vec::new(),
                 thinking: "on".to_string(),
                 reasoning_effort_supported: false,
                 reasoning_effort: None,
@@ -1275,6 +1289,24 @@ mod imp {
             }
             let form = self.event_form(event_type, fields).await;
             let _ = self.events.send(form);
+        }
+
+        /// Publish the Hindsight operations in flight, so clients can show them
+        /// in the status line. An empty list says nothing is downloading.
+        async fn publish_memory_activity(&self) {
+            let ops = self
+                .memory_ops
+                .lock()
+                .map(|ops| ops.clone())
+                .unwrap_or_default();
+            let labels: Vec<String> = ops.iter().map(|label| sexp_quote(label)).collect();
+            let list = if labels.is_empty() {
+                "nil".to_string()
+            } else {
+                format!("({})", labels.join(" "))
+            };
+            self.broadcast_event("memory-activity", format!(" :ops {list}"))
+                .await;
         }
 
         async fn send_render_event(
@@ -3549,13 +3581,73 @@ mod imp {
             .await;
     }
 
+    /// One Hindsight operation the status line shows while it runs.
+    ///
+    /// The guard publishes the current set of in-flight operations when it
+    /// starts and again when it ends. Dropping it covers an aborted turn: the
+    /// futures awaiting Hindsight are dropped with the turn, and a status that
+    /// named them would otherwise stay on screen.
+    struct MemoryOp {
+        server: Arc<Server>,
+        label: &'static str,
+    }
+
+    impl MemoryOp {
+        async fn start(server: &Arc<Server>, label: &'static str) -> Self {
+            if let Ok(mut ops) = server.memory_ops.lock() {
+                ops.push(label);
+            }
+            server.publish_memory_activity().await;
+            Self {
+                server: server.clone(),
+                label,
+            }
+        }
+    }
+
+    impl Drop for MemoryOp {
+        fn drop(&mut self) {
+            if let Ok(mut ops) = self.server.memory_ops.lock()
+                && let Some(index) = ops.iter().position(|label| *label == self.label)
+            {
+                ops.remove(index);
+            }
+            // Drop is synchronous: publish once the task that dropped the
+            // guard has given up its locks.
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let server = self.server.clone();
+                handle.spawn(async move { server.publish_memory_activity().await });
+            }
+        }
+    }
+
+    /// What one prompt's memory fetch did, for the transcript.
+    struct MemoryTraceDraft {
+        /// File label for the detail artifact.
+        label: &'static str,
+        /// What the row says after the operation name.
+        summary: String,
+        ms: u64,
+        /// Everything the request asked and everything the model was given.
+        detail: String,
+    }
+
+    /// The memory result for one prompt: the section body, a notice when the
+    /// request failed, and what the transcript should show.
+    #[derive(Default)]
+    struct MemoryFetch {
+        body: Option<String>,
+        failure: Option<String>,
+        trace: Option<MemoryTraceDraft>,
+    }
+
     /// Ask Hindsight for the memory section body to apply for this prompt.
     /// The second value is a notice for a failed request, when one happened.
     async fn memory_section_body(
-        server: &Server,
+        server: &Arc<Server>,
         memory: &crate::extras::memory::Memory,
         prompt: &str,
-    ) -> (Option<String>, Option<String>) {
+    ) -> MemoryFetch {
         let (source, cached) = {
             let mut session = server.session.lock().await;
             let state = session.hindsight.get_or_insert_with(Default::default);
@@ -3571,25 +3663,260 @@ mod imp {
             }
         };
         let Some(source) = source else {
-            return (cached, None);
+            return MemoryFetch {
+                body: cached,
+                ..MemoryFetch::default()
+            };
         };
-        let outcome = crate::extras::memory::fetch(memory, prompt, source).await;
-        let failure = match &outcome {
+        let label = if source == crate::extras::memory::AutoInject::Reflect {
+            "reflect"
+        } else {
+            "recall"
+        };
+        let _activity = MemoryOp::start(server, label).await;
+        let fetched = crate::extras::memory::inject::fetch(memory, prompt, source).await;
+        let failure = match &fetched.outcome {
             crate::extras::memory::FetchOutcome::Failed(error) => {
                 Some(crate::extras::memory::failure_notice(error))
             }
             _ => None,
         };
+        let trace = memory_fetch_trace(memory, source, &fetched);
         let mut session = server.session.lock().await;
         let state = session.hindsight.get_or_insert_with(Default::default);
-        (
-            crate::extras::memory::record_fetch(state, source, outcome),
+        MemoryFetch {
+            body: crate::extras::memory::record_fetch(state, source, fetched.outcome),
             failure,
+            trace: Some(trace),
+        }
+    }
+
+    /// A one-line, length-bounded rendering of TEXT for a transcript row.
+    fn transcript_excerpt(text: &str, max: usize) -> String {
+        let one_line = sanitize_output(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if one_line.chars().count() > max {
+            let cut: String = one_line.chars().take(max.saturating_sub(1)).collect();
+            format!("{cut}…")
+        } else {
+            one_line
+        }
+    }
+
+    /// The transcript row and detail text for one fetch: what we asked and
+    /// what the model was given.
+    fn memory_fetch_trace(
+        memory: &crate::extras::memory::Memory,
+        source: crate::extras::memory::AutoInject,
+        fetched: &crate::extras::memory::inject::Fetched,
+    ) -> MemoryTraceDraft {
+        use crate::extras::memory::FetchOutcome;
+        let reflect = source == crate::extras::memory::AutoInject::Reflect;
+        let op = if reflect { "reflect" } else { "recall" };
+        let body = match &fetched.outcome {
+            FetchOutcome::Body(body) => Some(body.as_str()),
+            _ => None,
+        };
+        let summary = match (&fetched.outcome, fetched.failed_query.is_some()) {
+            (FetchOutcome::Body(body), true) => format!(
+                "reflect → recall fallback, {} in context",
+                format_bytes(body.len())
+            ),
+            (FetchOutcome::Body(body), false) => {
+                format!("{op} → {} in context", format_bytes(body.len()))
+            }
+            (FetchOutcome::Empty, true) => "reflect → recall fallback, nothing matched".to_string(),
+            (FetchOutcome::Empty, false) => format!("{op} → nothing to inject"),
+            (FetchOutcome::Failed(error), _) => {
+                format!("{op} → failed: {}", transcript_excerpt(error, 60))
+            }
+        };
+        let mut detail = String::new();
+        let _ = writeln!(detail, "hindsight {op}");
+        let _ = writeln!(detail, "when: {}", chrono::Utc::now().to_rfc3339());
+        let _ = writeln!(detail, "bank: {}", memory.bank);
+        let _ = writeln!(
+            detail,
+            "took: {}",
+            crate::session::format::fmt_duration_ms(fetched.elapsed_ms)
+        );
+        if let Some(goal) = &fetched.failed_query {
+            let _ = writeln!(
+                detail,
+                "outcome: reflect did not answer; the recall fallback did"
+            );
+            let _ = writeln!(detail, "\nasked (reflect goal):\n{goal}");
+            let _ = writeln!(detail, "\nasked (recall fallback):\n{}", fetched.query);
+        } else {
+            match &fetched.outcome {
+                FetchOutcome::Body(_) => {
+                    let _ = writeln!(detail, "outcome: answered");
+                }
+                FetchOutcome::Empty => {
+                    let _ = writeln!(detail, "outcome: nothing matched");
+                }
+                FetchOutcome::Failed(error) => {
+                    let _ = writeln!(detail, "outcome: failed: {error}");
+                }
+            }
+            let _ = writeln!(detail, "\nasked:\n{}", fetched.query);
+        }
+        match body {
+            Some(body) => {
+                let _ = writeln!(
+                    detail,
+                    "\ngiven to the model as the <hindsight_memory> section:\n{body}"
+                );
+            }
+            None => {
+                let _ = writeln!(detail, "\ngiven to the model: nothing");
+            }
+        }
+        MemoryTraceDraft {
+            label: if reflect {
+                "hindsight-reflect"
+            } else {
+                "hindsight-recall"
+            },
+            summary,
+            ms: fetched.elapsed_ms,
+            detail,
+        }
+    }
+
+    /// The transcript row and detail text for one write-back: the messages we
+    /// gave the bank, and how it answered.
+    fn memory_write_trace(
+        memory: &crate::extras::memory::Memory,
+        session_id: &str,
+        pending: &[crate::extras::memory::MemoryMessage],
+        elapsed_ms: u64,
+        result: &Result<crate::extras::memory::WriteOutcome, String>,
+    ) -> MemoryTraceDraft {
+        let bytes: usize = pending
+            .iter()
+            .map(|message| message.role.len() + message.content.len() + 2)
+            .sum();
+        let summary = match result {
+            Ok(_) => format!("save → {} messages, {}", pending.len(), format_bytes(bytes)),
+            Err(error) => format!("save → failed: {}", transcript_excerpt(error, 60)),
+        };
+        let mut detail = String::new();
+        let _ = writeln!(detail, "hindsight save");
+        let _ = writeln!(detail, "when: {}", chrono::Utc::now().to_rfc3339());
+        let _ = writeln!(detail, "bank: {}", memory.bank);
+        let _ = writeln!(detail, "document: conversation:{session_id}");
+        let _ = writeln!(
+            detail,
+            "took: {}",
+            crate::session::format::fmt_duration_ms(elapsed_ms)
+        );
+        match result {
+            Ok(_) => {
+                let _ = writeln!(
+                    detail,
+                    "outcome: appended {} messages ({bytes} bytes)",
+                    pending.len()
+                );
+            }
+            Err(error) => {
+                let _ = writeln!(detail, "outcome: failed: {error}");
+            }
+        }
+        let _ = writeln!(detail, "\nsent:");
+        for message in pending {
+            let _ = writeln!(detail, "\n[{}] {}", message.role, message.content);
+        }
+        MemoryTraceDraft {
+            label: "hindsight-save",
+            summary,
+            ms: elapsed_ms,
+            detail,
+        }
+    }
+
+    /// Record one Hindsight operation on the session and hand back the row the
+    /// transcript shows for it. The detail is written under the data directory
+    /// rather than the daemon's own directory, so a session read back later
+    /// still opens it.
+    async fn push_memory_trace(
+        server: &Arc<Server>,
+        message_index: usize,
+        draft: MemoryTraceDraft,
+    ) -> Option<WireLine> {
+        let artifact =
+            match create_render_artifact(None, 0, "hindsight", draft.label, &draft.detail).await {
+                Ok(artifact) => artifact,
+                Err(error) => {
+                    tracing::warn!("failed to write the Hindsight trace detail: {error}");
+                    return None;
+                }
+            };
+        {
+            let mut session = server.session.lock().await;
+            let state = session.hindsight.get_or_insert_with(Default::default);
+            state.traces.push(crate::extras::memory::MemoryTrace {
+                message_index,
+                summary: draft.summary.clone(),
+                ms: draft.ms,
+                artifact: crate::extras::memory::TraceArtifact {
+                    path: artifact.path.to_string_lossy().to_string(),
+                    bytes: artifact.bytes,
+                    preview: artifact.preview.clone(),
+                },
+            });
+            let excess = state.traces.len().saturating_sub(MAX_MEMORY_TRACES);
+            if excess > 0 {
+                state.traces.drain(..excess);
+            }
+        }
+        Some(hindsight_trace_line(
+            &format!("hindsight {}", draft.summary),
+            draft.ms,
+            artifact,
+        ))
+    }
+
+    /// The row one stored trace draws, for a transcript rebuilt from the
+    /// session or opened as an archive.
+    fn hindsight_trace_line(summary: &str, ms: u64, artifact: ArtifactInfo) -> WireLine {
+        tool_call_row(
+            summary,
+            Some(artifact),
+            &crate::session::format::fmt_duration_ms(ms),
         )
     }
 
+    /// Draw the traces a session kept, keyed by the message each row sits
+    /// before (`messages.len()` draws at the end of the transcript).
+    fn hindsight_trace_rows(session: &Session) -> std::collections::BTreeMap<usize, Vec<WireLine>> {
+        let mut rows: std::collections::BTreeMap<usize, Vec<WireLine>> = Default::default();
+        let Some(state) = session.hindsight.as_ref() else {
+            return rows;
+        };
+        for trace in &state.traces {
+            let artifact = ArtifactInfo {
+                kind: "hindsight",
+                path: PathBuf::from(&trace.artifact.path),
+                mime: "text/plain; charset=utf-8",
+                bytes: trace.artifact.bytes,
+                preview: trace.artifact.preview.clone(),
+                ephemeral: false,
+            };
+            rows.entry(trace.message_index)
+                .or_default()
+                .push(hindsight_trace_line(
+                    &format!("hindsight {}", trace.summary),
+                    trace.ms,
+                    artifact,
+                ));
+        }
+        rows
+    }
     /// Write this turn's messages back to the bank in the background.
-    fn spawn_memory_writeback(server: Arc<Server>) {
+    fn spawn_memory_writeback(server: Arc<Server>, turn: u64) {
         tokio::spawn(async move {
             let memory = match session_memory(&server).await {
                 SessionMemory::Active(memory) => memory,
@@ -3616,14 +3943,19 @@ mod imp {
             let Some((session_id, pending, sessions_unsupported)) = batch else {
                 return;
             };
-            match crate::extras::memory::writeback(
+            let index = server.session.lock().await.messages.len();
+            let _activity = MemoryOp::start(&server, "saving").await;
+            let started = Instant::now();
+            let result = crate::extras::memory::writeback(
                 &memory,
                 &session_id,
                 &pending,
                 sessions_unsupported,
             )
-            .await
-            {
+            .await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let draft = memory_write_trace(&memory, &session_id, &pending, elapsed_ms, &result);
+            match result {
                 Ok(outcome) => {
                     let mut session = server.session.lock().await;
                     if let Some(state) = session.hindsight.as_mut() {
@@ -3635,6 +3967,17 @@ mod imp {
                     }
                 }
                 Err(error) => tracing::debug!("hindsight write-back failed: {error}"),
+            }
+            if let Some(row) = push_memory_trace(&server, index, draft).await {
+                {
+                    let session = server.session.lock().await;
+                    if !server.cli.no_session {
+                        let _ = crate::session::storage::save_session(&session);
+                    }
+                }
+                server
+                    .append_lines("hindsight-render", turn, vec![row])
+                    .await;
             }
         });
     }
@@ -4124,6 +4467,11 @@ mod imp {
             meta.thinking = thinking_label(mutable.reasoning_enabled).to_string();
             apply_reasoning_effort_meta(&mut meta, &server.cli, &server.cfg, &mutable);
         }
+        meta.memory = server
+            .memory_ops
+            .lock()
+            .map(|ops| ops.iter().map(|label| label.to_string()).collect())
+            .unwrap_or_default();
         out.send(format!(
             "(status :request {} :session {})",
             request_arg(cmd).unwrap_or_else(|| "nil".to_string()),
@@ -4170,6 +4518,8 @@ mod imp {
             }
             if let Some(check) = track.take() {
                 tracks::finish(&check, response.as_deref(), state.last_error.as_deref());
+            } else if let (Some(channel), Some(text)) = (server.telegram.get(), response.as_ref()) {
+                channel.post(text.to_string(), None);
             }
             let queued = state.queue.as_mut().and_then(|queue| queue.pop_front());
             let is_nudge = queued.is_none();
@@ -4251,7 +4601,7 @@ mod imp {
                 None
             }
         };
-        spawn_memory_writeback(server.clone());
+        spawn_memory_writeback(server.clone(), turn);
         let active_before_cleanup = server.sandbox.active_group_count();
         if active_before_cleanup > 0 {
             server.sandbox.kill_active();
@@ -4346,13 +4696,15 @@ mod imp {
             }
             SessionMemory::Silent => None,
         };
-        let (memory_body, memory_failure) = match &memory {
+        let fetched_memory = match &memory {
             Some(memory) => memory_section_body(&server, memory, &text).await,
-            None => (None, None),
+            None => MemoryFetch::default(),
         };
-        if let Some(notice) = memory_failure {
+        if let Some(notice) = fetched_memory.failure {
             announce_memory_notice(&server, turn, notice).await;
         }
+        let memory_body = fetched_memory.body;
+        let memory_trace = fetched_memory.trace;
         let mut sections = session_sections(&server).await;
         if let (Some(sections), Some(body)) = (&mut sections, memory_body) {
             sections.push(crate::extras::memory::section(body));
@@ -4415,6 +4767,13 @@ mod imp {
                 audio_note,
             )
         };
+        if let Some(draft) = memory_trace
+            && let Some(row) = push_memory_trace(&server, user_index, draft).await
+        {
+            server
+                .append_lines("hindsight-render", turn, vec![row])
+                .await;
+        }
         server
             .append_lines(
                 "user-render",
@@ -5679,6 +6038,16 @@ mod imp {
                         blocked_scope(server.status_signals.as_ref(), BlockedReason::Permission);
                 }
                 let event = ask_event(id, &req);
+                if let (Some(channel), Some(options)) = (server.telegram.get(), &req.options) {
+                    channel.post(
+                        format!(
+                            "{}\n{}\nUse Reply to answer.",
+                            req.input,
+                            options.join("\n")
+                        ),
+                        Some(id),
+                    );
+                }
                 mutable.pending_permissions.insert(id, req);
                 event
             };
@@ -6097,9 +6466,15 @@ mod imp {
             .as_deref_mut()
             .unwrap_or(&mut offline_activity);
         activity.sync_session(session);
+        // Hindsight rows sit before the message they were recorded for, so a
+        // rebuilt transcript keeps them where the live one had them.
+        let mut memory_rows = hindsight_trace_rows(session);
         // The daemon counter restarts on resume. Use the same user index as live turns.
         let mut turn = 0usize;
         for (message_index, msg) in session.messages.iter().enumerate() {
+            if let Some(rows) = memory_rows.remove(&message_index) {
+                out.extend(rows);
+            }
             if msg.role == MessageRole::System
                 && crate::agent::world_state::is_section(&msg.content)
             {
@@ -6297,6 +6672,11 @@ mod imp {
                     );
                 }
             }
+        }
+        // Rows anchored past the last message (a write-back, or a trace with
+        // no message to sit before) end the transcript.
+        for rows in memory_rows.into_values() {
+            out.extend(rows);
         }
 
         if session.messages.is_empty() && session.btw_history.is_none() {
@@ -8513,7 +8893,7 @@ mod imp {
 
     fn meta_to_sexp(meta: &SessionMeta) -> String {
         format!(
-            "(:session {} :pid {} :cwd {} :model {} :provider {} :created-at {} :updated-at {} :title {} :tokens {} :reasoning-tokens {} :context-window {} :protocol {} :socket {} :thinking {} :reasoning-effort-supported {} :reasoning-effort {} :reasoning-efforts {} :fast-mode-available {} :fast-mode {} :activity {})",
+            "(:session {} :pid {} :cwd {} :model {} :provider {} :created-at {} :updated-at {} :title {} :tokens {} :reasoning-tokens {} :context-window {} :protocol {} :socket {} :thinking {} :reasoning-effort-supported {} :reasoning-effort {} :reasoning-efforts {} :fast-mode-available {} :fast-mode {} :activity {} :memory {})",
             sexp_quote(&meta.session_id),
             meta.pid,
             sexp_quote(&meta.cwd),
@@ -8544,6 +8924,7 @@ mod imp {
                 .as_deref()
                 .map(sexp_quote)
                 .unwrap_or_else(|| "nil".to_string()),
+            string_list_to_sexp(&meta.memory),
         )
     }
 
@@ -11627,6 +12008,213 @@ mod imp {
             assert!(event.contains("Hindsight memory: other"), "{event}");
             let _ = std::fs::remove_dir_all(&registration.dir);
         }
+
+        #[tokio::test]
+        async fn memory_activity_is_published_while_an_operation_runs() {
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let mut events = server.events.subscribe();
+
+            let activity = MemoryOp::start(&server, "reflect").await;
+            let started = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(started.contains(":type memory-activity"), "{started}");
+            assert!(started.contains(":ops (\"reflect\")"), "{started}");
+
+            // A second operation joins the list instead of replacing it.
+            let saving = MemoryOp::start(&server, "saving").await;
+            let both = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(both.contains(":ops (\"reflect\" \"saving\")"), "{both}");
+
+            // Each guard clears only its own operation, so a dropped turn
+            // still takes its operation off the status line.
+            drop(activity);
+            let left = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(left.contains(":ops (\"saving\")"), "{left}");
+            drop(saving);
+            let finished = timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(finished.contains(":ops nil"), "{finished}");
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
+        async fn status_reports_the_memory_operations_in_flight() {
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let activity = MemoryOp::start(&server, "reflect").await;
+            let (out, mut input) = mpsc::channel(4);
+            let command = Command {
+                name: "status".to_string(),
+                args: HashMap::new(),
+            };
+            handle_status(&server, &command, &out).await.unwrap();
+            let response = input.recv().await.unwrap();
+            assert!(response.contains(":memory (\"reflect\")"), "{response}");
+            drop(activity);
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[test]
+        fn memory_write_trace_lists_what_was_sent() {
+            let root =
+                std::env::temp_dir().join(format!("zs-hindsight-write-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&root).unwrap();
+            let config = root.join("coding-agent.json");
+            std::fs::write(
+                &config,
+                r#"{"apiUrl":"http://127.0.0.1:1","apiToken":"t","bankId":"test-bank"}"#,
+            )
+            .unwrap();
+            let config_path = config.display().to_string();
+            let memory =
+                crate::extras::memory::Memory::resolve_with(&root.display().to_string(), &|key| {
+                    match key {
+                        "HINDSIGHT_CONFIG" => Some(config_path.clone()),
+                        _ => None,
+                    }
+                })
+                .expect("memory resolves");
+            let pending = vec![
+                crate::extras::memory::MemoryMessage {
+                    id: "zs-1".to_string(),
+                    role: "user".to_string(),
+                    content: "fix the retry loop".to_string(),
+                    timestamp: None,
+                },
+                crate::extras::memory::MemoryMessage {
+                    id: "zs-2".to_string(),
+                    role: "assistant".to_string(),
+                    content: "Done.".to_string(),
+                    timestamp: None,
+                },
+            ];
+            let ok = crate::extras::memory::WriteOutcome {
+                delivered: vec!["zs-1".to_string(), "zs-2".to_string()],
+                sessions_unsupported: false,
+            };
+            let draft = memory_write_trace(&memory, "sess-1", &pending, 36, &Ok(ok));
+            assert_eq!(draft.summary, "save → 2 messages, 40 B");
+            assert!(draft.detail.contains("document: conversation:sess-1"));
+            assert!(draft.detail.contains("[user] fix the retry loop"));
+            assert!(draft.detail.contains("[assistant] Done."));
+            assert!(
+                draft.detail.contains("appended 2 messages"),
+                "{}",
+                draft.detail
+            );
+
+            let draft = memory_write_trace(
+                &memory,
+                "sess-1",
+                &pending,
+                15_000,
+                &Err("session append 500: oops".to_string()),
+            );
+            assert_eq!(draft.summary, "save → failed: session append 500: oops");
+            assert!(
+                draft
+                    .detail
+                    .contains("outcome: failed: session append 500: oops")
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        #[tokio::test]
+        async fn hindsight_traces_render_as_tool_rows_and_rebuild_from_the_session() {
+            struct TestData(PathBuf, Option<PathBuf>);
+            impl Drop for TestData {
+                fn drop(&mut self) {
+                    crate::session::storage::set_test_data_dir(self.1.take());
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let root =
+                std::env::temp_dir().join(format!("zs-hindsight-trace-{}", uuid::Uuid::new_v4()));
+            let _data = TestData(
+                root.clone(),
+                crate::session::storage::set_test_data_dir(Some(root)),
+            );
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let mut events = server.events.subscribe();
+            {
+                let mut session = server.session.lock().await;
+                session.add_message(MessageRole::User, "first prompt");
+                session.add_message(MessageRole::Assistant, "first answer");
+            }
+
+            let draft = MemoryTraceDraft {
+                label: "hindsight-reflect",
+                summary: "reflect → 1.0 KB in context".to_string(),
+                ms: 1_500,
+                detail: "hindsight reflect\noutcome: answered\n".to_string(),
+            };
+            let row = push_memory_trace(&server, 0, draft)
+                .await
+                .expect("the trace row");
+            assert!(row.text.starts_with("◈ hindsight("), "{}", row.text);
+            assert!(
+                row.text.contains("reflect → 1.0 KB in context"),
+                "{}",
+                row.text
+            );
+            let artifact = row.artifact.as_ref().expect("a detail artifact");
+            assert!(artifact.path.exists(), "{}", artifact.path.display());
+            assert_eq!(artifact.kind, "hindsight");
+
+            server.append_lines("hindsight-render", 1, vec![row]).await;
+            let event = timeout(Duration::from_secs(2), async {
+                loop {
+                    let form = events.recv().await.unwrap();
+                    if form.contains(":type hindsight-render") {
+                        return form;
+                    }
+                }
+            })
+            .await
+            .expect("a hindsight-render event");
+            assert!(event.contains("hindsight("), "{event}");
+
+            // A transcript rebuilt from the session draws the same row before
+            // the message it was recorded for.
+            let session = server.session.lock().await;
+            let stored = session.hindsight.as_ref().expect("memory state");
+            assert_eq!(stored.traces.len(), 1);
+            assert_eq!(stored.traces[0].message_index, 0);
+            let cli = Cli::default();
+            let cfg = Config::default();
+            let context = crate::context::load(true);
+            let lines = render_session_lines_for(
+                &session,
+                &cli,
+                &cfg,
+                &context,
+                100,
+                None,
+                SessionRenderView::Compact,
+            )
+            .await;
+            let row_index = lines
+                .iter()
+                .position(|line| line.text.contains("reflect → 1.0 KB"))
+                .expect("the rebuilt transcript draws the trace");
+            let prompt_index = lines
+                .iter()
+                .position(|line| line.role == Some(MessageRole::User))
+                .expect("the prompt line");
+            assert!(row_index < prompt_index, "the row sits before its prompt");
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
         #[tokio::test]
         async fn question_request_marks_attention_until_answered() {
             let (server, registration, listener) = test_server(Arc::default());
@@ -12457,11 +13045,13 @@ mod imp {
             let (registration, listener) = Registration::create(&session).unwrap();
             let socket_path = registration.socket_path.clone();
             let server = Arc::new(Server {
+                telegram: Default::default(),
                 html_clients: Mutex::default(),
                 track_clients: Mutex::default(),
                 track_ack: tokio::sync::Notify::new(),
                 tool_render_lock: Mutex::new(()),
                 memory_writeback: Mutex::new(()),
+                memory_ops: std::sync::Mutex::new(Vec::new()),
                 activity: Mutex::new(ActivityState::default()),
                 client: Mutex::new(client),
                 cli: Cli {

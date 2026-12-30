@@ -355,10 +355,26 @@ pub enum Command {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    #[command(about = "Inspect the shared Hindsight memory integration")]
+    Memory {
+        #[command(subcommand)]
+        command: MemoryCommand,
+    },
     #[command(about = "Inspect or update configuration defaults")]
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum MemoryCommand {
+    #[command(about = "Show how long the recorded Hindsight requests took")]
+    Timings {
+        #[arg(long, default_value_t = 10, help = "Recent requests to list")]
+        recent: usize,
+        #[arg(long, help = "Print the records as JSON")]
+        json: bool,
     },
 }
 

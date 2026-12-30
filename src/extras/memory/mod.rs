@@ -19,6 +19,7 @@ pub mod bank;
 pub mod client;
 pub mod config;
 pub mod inject;
+pub mod timing;
 
 use std::path::Path;
 
@@ -69,6 +70,33 @@ pub struct MemoryState {
     /// The server answered `404`/`405` on a session append.
     #[serde(default)]
     pub sessions_unsupported: bool,
+    /// Hindsight operations the transcript shows, in the order they ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traces: Vec<MemoryTrace>,
+}
+
+/// One Hindsight operation as the transcript shows it: a tool-style row whose
+/// details are the exact text that went over the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryTrace {
+    /// The message the row is drawn before; `messages.len()` draws it at the end.
+    pub message_index: usize,
+    /// What the row says after the operation name, e.g. `reflect → 3.4 KB in context`.
+    pub summary: String,
+    /// How long the request took.
+    pub ms: u64,
+    /// The detail file the row opens.
+    pub artifact: TraceArtifact,
+}
+
+/// Where a trace's detail text lives. It is written under the data directory,
+/// not the daemon's runtime directory, so a session read back later still
+/// opens it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceArtifact {
+    pub path: String,
+    pub bytes: usize,
+    pub preview: String,
 }
 
 /// What one fetch produced.
@@ -107,6 +135,19 @@ impl MemoryState {
         self.attempted = false;
         self.attempts = 0;
         self.since_inject = 0;
+    }
+
+    /// Keep the traces whose row still has a message to sit before, and move
+    /// the rest to where compaction put their message.
+    pub fn reindex(&mut self, first_kept_index: usize) {
+        self.traces.retain_mut(|trace| {
+            if trace.message_index < first_kept_index {
+                false
+            } else {
+                trace.message_index = trace.message_index - first_kept_index + 1;
+                true
+            }
+        });
     }
 
     /// Drop the messages a successful write-back delivered.
@@ -421,8 +462,9 @@ impl Memory {
     }
 }
 
-/// Fetch memories for one prompt and return the section body to apply.
-pub async fn fetch(memory: &Memory, prompt: &str, source: AutoInject) -> FetchOutcome {
+/// Fetch memories for one prompt: the outcome the session records, plus what
+/// the transcript can show about the call.
+pub async fn fetch(memory: &Memory, prompt: &str, source: AutoInject) -> inject::Fetched {
     inject::fetch(memory, prompt, source).await
 }
 

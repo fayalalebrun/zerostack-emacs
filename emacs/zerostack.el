@@ -333,6 +333,10 @@ math macros while keeping the original LaTeX source and artifact link intact."
 (defvar-local zerostack--reasoning-effort nil)
 (defvar-local zerostack--reasoning-efforts nil)
 (defvar-local zerostack--status nil)
+(defvar-local zerostack--memory-activity nil
+  "Hindsight operations in flight, as (LABEL . START) pairs.")
+(defvar-local zerostack--memory-timer nil
+  "Timer refreshing elapsed Hindsight time in the status line.")
 (defvar-local zerostack--notice nil)
 (defvar-local zerostack--notice-timer nil)
 (defvar-local zerostack--ready-notify-timer nil)
@@ -546,6 +550,8 @@ Optional INPUT goes to stdin, never into command arguments."
   (setq-local zerostack--reasoning-effort nil)
   (setq-local zerostack--reasoning-efforts nil)
   (setq-local zerostack--status nil)
+  (setq-local zerostack--memory-activity nil)
+  (setq-local zerostack--memory-timer nil)
    (setq-local zerostack--notice nil)
    (setq-local zerostack--notice-timer nil)
    (setq-local zerostack--ready-notify-timer nil)
@@ -5515,6 +5521,7 @@ _F_ fork        _/_ all commands                          _b_ login
   (zerostack--cleanup-clipboard-temp-files)
   (zerostack--restore-prompts)
   (zerostack--reset-execution)
+  (zerostack--apply-memory-activity nil)
   (zerostack--delete-current-processes)
   (zerostack--append-local-line "disconnected" 'zs-muted))
 
@@ -5686,6 +5693,7 @@ _F_ fork        _/_ all commands                          _b_ login
        (zerostack--clear-pending-permissions)
        (zerostack--set-thinking t))
       ((or "waiting-permission" "waiting-input") (zerostack--set-thinking t)))
+    (zerostack--apply-memory-activity (plist-get session :memory))
     (when internal
       (setq zerostack--metadata-status-request nil)
       (when-let ((text zerostack--initial-prompt))
@@ -5701,6 +5709,7 @@ _F_ fork        _/_ all commands                          _b_ login
   "Handle event PLIST."
   (pcase (plist-get plist :type)
     ('track-handoff (zerostack--relay-handoff plist))
+    ('memory-activity (zerostack--apply-memory-activity (plist-get plist :ops)))
     ((or 'html_preview 'html_render) (zerostack--html-request plist))
     ('session-render
      (zerostack--clear-render-caches)
@@ -5708,7 +5717,7 @@ _F_ fork        _/_ all commands                          _b_ login
                                (or (plist-get plist :lines) nil)))
     ('session-prepend
      (zerostack--queue-prepend-lines (or (plist-get plist :lines) nil)))
-    ((or 'user-render 'assistant-render 'reasoning-render 'tool-render 'error-render 'retry-render 'notice-render)
+    ((or 'user-render 'assistant-render 'reasoning-render 'tool-render 'error-render 'retry-render 'notice-render 'hindsight-render)
      (when (memq (plist-get plist :type)
                  '(user-render assistant-render reasoning-render tool-render retry-render))
        (zerostack--set-thinking t)
@@ -7254,6 +7263,7 @@ inserted into the transcript."
    (delq nil
          (list zerostack--notice
                zerostack--status
+               (zerostack--memory-status-text)
                (and zerostack--fast-mode-available zerostack--fast-mode
                     "fast (requested)")
                (and zerostack--reasoning-effort-supported zerostack--reasoning-effort
@@ -7274,11 +7284,65 @@ inserted into the transcript."
   (setq zerostack--status (and text (zerostack--status-text text)))
   (when text
     (message "%s" zerostack--status))
+  (zerostack--refresh-prompt-if-ready))
+
+(defun zerostack--refresh-prompt-if-ready ()
+  "Refresh the prompt line when the buffer has one."
   (when (and (markerp zerostack--prompt-start-marker)
              (markerp zerostack--input-marker)
              (marker-position zerostack--prompt-start-marker)
              (marker-position zerostack--input-marker))
     (zerostack--refresh-prompt)))
+
+(defun zerostack--memory-status-text ()
+  "Return the in-flight Hindsight work shown in the prompt status line."
+  (when zerostack--memory-activity
+    (format "hindsight %s"
+            (string-join
+             (mapcar (lambda (entry)
+                       (format "%s %ds" (car entry)
+                               (max 0 (floor (- (float-time) (cdr entry))))))
+                     zerostack--memory-activity)
+             ", "))))
+
+(defun zerostack--memory-start-timer ()
+  "Refresh the elapsed Hindsight time once a second for this buffer."
+  (let (timer)
+    (setq timer
+          (run-at-time
+           1 1
+           (lambda (buffer)
+             (if (not (buffer-live-p buffer))
+                 (cancel-timer timer)
+               (with-current-buffer buffer
+                 (if zerostack--memory-activity
+                     (zerostack--refresh-prompt-if-ready)
+                   (cancel-timer timer)
+                   (setq zerostack--memory-timer nil)))))
+           (current-buffer)))
+    (setq zerostack--memory-timer timer)))
+
+(defun zerostack--apply-memory-activity (labels)
+  "Show Hindsight operations LABELS in the prompt status line.
+
+Each label keeps its start time across updates, so the elapsed seconds do
+not restart when a second operation joins the first."
+  (let ((now (float-time))
+        (previous zerostack--memory-activity))
+    (setq zerostack--memory-activity
+          (delq nil
+                (mapcar (lambda (label)
+                          (let ((label (format "%s" label)))
+                            (unless (string-empty-p label)
+                              (or (assoc label previous) (cons label now)))))
+                        labels)))
+    (if zerostack--memory-activity
+        (unless (timerp zerostack--memory-timer)
+          (zerostack--memory-start-timer))
+      (when zerostack--memory-timer
+        (cancel-timer zerostack--memory-timer)
+        (setq zerostack--memory-timer nil)))
+    (zerostack--refresh-prompt-if-ready)))
 
 (defun zerostack--set-notice (text)
   "Set transient single-line prompt notice TEXT without adding transcript lines."

@@ -180,8 +180,9 @@ pub(super) async fn collect(server: Arc<Server>) {
 }
 
 pub(super) async fn schedule(server: Arc<Server>) {
+    let mut cursor = telegram::Cursor::new();
     loop {
-        let delay = tick(&server).await.unwrap_or_else(|e| {
+        let delay = tick(&server, &mut cursor).await.unwrap_or_else(|e| {
             tracing::warn!("Personal schedule: {e:#}");
             Duration::from_secs(30)
         });
@@ -193,10 +194,13 @@ pub(super) async fn schedule(server: Arc<Server>) {
     }
 }
 
-async fn tick(server: &Arc<Server>) -> Result<Duration> {
+async fn tick(server: &Arc<Server>, cursor: &mut telegram::Cursor) -> Result<Duration> {
     use crate::extras::tracks::store::{Autonomy, Status};
     let now = Utc::now();
     let store = Store::read()?;
+    if let Some(channel) = server.telegram.get() {
+        cursor.forward(&store, channel);
+    }
     let active = store.tracks.iter().filter(|t| t.status == Status::Active);
     if active
         .clone()

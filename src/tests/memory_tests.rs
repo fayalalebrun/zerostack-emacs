@@ -11,6 +11,7 @@ use tokio::net::TcpListener;
 
 use crate::extras::memory::{
     self, AutoInject, Availability, FetchOutcome, Memory, MemoryState, Unavailable, config, inject,
+    timing,
 };
 use crate::session::Session;
 
@@ -38,6 +39,9 @@ struct Fixture {
     root: PathBuf,
     home: PathBuf,
     config_path: PathBuf,
+    /// Data directory the timing log writes to, so a test never appends to the
+    /// real one.
+    previous_data_dir: Option<PathBuf>,
 }
 
 impl Fixture {
@@ -45,7 +49,9 @@ impl Fixture {
         let root = fixture_base().join(format!("zs-memory-{}", uuid::Uuid::new_v4()));
         let home = root.join("home");
         std::fs::create_dir_all(&home).unwrap();
+        let previous_data_dir = crate::session::storage::set_test_data_dir(Some(root.join("data")));
         Self {
+            previous_data_dir,
             config_path: root.join("coding-agent.json"),
             home,
             root,
@@ -72,6 +78,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
+        crate::session::storage::set_test_data_dir(self.previous_data_dir.take());
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -714,7 +721,9 @@ async fn reflect_and_recall_speak_the_shared_api() {
     .await;
     let memory = memory_for(&fx, &server.base, &cwd, json!({}));
 
-    let outcome = memory::fetch(&memory, "fix the flaky retry test", AutoInject::Reflect).await;
+    let outcome = memory::fetch(&memory, "fix the flaky retry test", AutoInject::Reflect)
+        .await
+        .outcome;
     let FetchOutcome::Body(body) = outcome else {
         panic!("expected a body, got {outcome:?}");
     };
@@ -739,7 +748,9 @@ async fn reflect_and_recall_speak_the_shared_api() {
     assert!(query.contains("fix the flaky retry test"));
     assert!(query.contains("past-tense"));
 
-    let outcome = memory::fetch(&memory, "another question", AutoInject::Recall).await;
+    let outcome = memory::fetch(&memory, "another question", AutoInject::Recall)
+        .await
+        .outcome;
     let FetchOutcome::Body(body) = outcome else {
         panic!("expected a body, got {outcome:?}");
     };
@@ -775,7 +786,9 @@ async fn recall_options_and_tags_pass_through() {
         }),
     );
 
-    let outcome = memory::fetch(&memory, "question", AutoInject::Recall).await;
+    let outcome = memory::fetch(&memory, "question", AutoInject::Recall)
+        .await
+        .outcome;
     assert_eq!(outcome, FetchOutcome::Empty);
     let requests = server.requests();
     let sent = body_of(&requests[0]);
@@ -802,7 +815,9 @@ async fn reflect_failure_falls_back_and_empty_sources_are_empty() {
     })
     .await;
     let memory = memory_for(&fx, &failing.base, &cwd, json!({}));
-    let outcome = memory::fetch(&memory, "prompt", AutoInject::Reflect).await;
+    let outcome = memory::fetch(&memory, "prompt", AutoInject::Reflect)
+        .await
+        .outcome;
     let FetchOutcome::Body(body) = outcome else {
         panic!("expected the recall fallback, got {outcome:?}");
     };
@@ -824,14 +839,18 @@ async fn reflect_failure_falls_back_and_empty_sources_are_empty() {
     .await;
     let memory = memory_for(&fx, &empty.base, &cwd, json!({}));
     assert_eq!(
-        memory::fetch(&memory, "prompt", AutoInject::Reflect).await,
+        memory::fetch(&memory, "prompt", AutoInject::Reflect)
+            .await
+            .outcome,
         FetchOutcome::Empty
     );
 
     let missing = fake_server(|_| (404, "{}".to_string())).await;
     let memory = memory_for(&fx, &missing.base, &cwd, json!({}));
     assert_eq!(
-        memory::fetch(&memory, "prompt", AutoInject::Recall).await,
+        memory::fetch(&memory, "prompt", AutoInject::Recall)
+            .await
+            .outcome,
         FetchOutcome::Empty
     );
     // An unreachable server is a failure, so the session's attempts are counted.
@@ -850,7 +869,10 @@ async fn reflect_failure_falls_back_and_empty_sources_are_empty() {
         Some(reqwest::Client::builder().no_proxy().build().unwrap()),
     )
     .unwrap();
-    let error = match memory::fetch(&unreachable, "prompt", AutoInject::Reflect).await {
+    let error = match memory::fetch(&unreachable, "prompt", AutoInject::Reflect)
+        .await
+        .outcome
+    {
         FetchOutcome::Failed(error) => error,
         other => panic!("expected a failed fetch, got {other:?}"),
     };
@@ -1156,4 +1178,237 @@ fn each_gate_explains_itself() {
         assert!(notice.starts_with("Hindsight memory"), "{notice}");
         assert!(notice.contains("continuing without memory"), "{notice}");
     }
+}
+
+#[test]
+fn timing_records_become_a_summary_and_a_report() {
+    let dir = fixture_base().join(format!("zs-timing-{}", uuid::Uuid::new_v4()));
+    let previous = crate::session::storage::set_test_data_dir(Some(dir.clone()));
+    for (op, outcome, ms) in [
+        (timing::Op::Reflect, timing::Outcome::Timeout, 15_000u64),
+        (timing::Op::Reflect, timing::Outcome::Ok, 9_000),
+        (timing::Op::Recall, timing::Outcome::Ok, 140),
+        (timing::Op::Recall, timing::Outcome::Ok, 180),
+        (
+            timing::Op::Recall,
+            timing::Outcome::Http { status: 500 },
+            30,
+        ),
+    ] {
+        timing::record(&timing::Record::new(
+            op,
+            outcome,
+            std::time::Duration::from_millis(ms),
+            15_000,
+        ));
+    }
+
+    let records = timing::read();
+    assert_eq!(records.len(), 5);
+    assert_eq!(records[0].op, timing::Op::Reflect);
+    assert_eq!(records[0].outcome, timing::Outcome::Timeout);
+    assert_eq!(records[0].ms, 15_000);
+    let stored = std::fs::read_to_string(timing::path()).unwrap();
+    assert!(
+        stored
+            .lines()
+            .next()
+            .unwrap()
+            .contains("\"op\":\"reflect\"")
+    );
+
+    let summaries = timing::summarize(&records);
+    let reflect = &summaries[0];
+    assert_eq!(reflect.op, timing::Op::Reflect);
+    assert_eq!(
+        (reflect.count, reflect.ok, reflect.timeout, reflect.other),
+        (2, 1, 1, 0)
+    );
+    assert_eq!(
+        (reflect.p50_ms, reflect.p90_ms, reflect.max_ms),
+        (9_000, 15_000, 15_000)
+    );
+    let recall = &summaries[1];
+    assert_eq!(recall.op, timing::Op::Recall);
+    assert_eq!(
+        (recall.count, recall.ok, recall.timeout, recall.other),
+        (3, 2, 0, 1)
+    );
+    assert_eq!(
+        (recall.p50_ms, recall.p90_ms, recall.max_ms),
+        (140, 180, 180)
+    );
+
+    let report = timing::report(&records, 2);
+    assert!(report.contains("reflect"), "{report}");
+    assert!(report.contains("timeout"), "{report}");
+    // The newest record is the last line, with its op, outcome and duration.
+    let last = report.lines().last().unwrap();
+    assert!(
+        last.contains("recall") && last.contains("http 500"),
+        "{last}"
+    );
+
+    crate::session::storage::set_test_data_dir(previous);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn requests_are_recorded_with_duration_and_outcome() {
+    let fx = Fixture::new();
+    let cwd = dir(&fx, "proj");
+    let server = fake_server(|request| match request.path.as_str() {
+        "/v1/default/banks/test-bank/reflect" => (200, json!({"text": "synthesized"}).to_string()),
+        "/v1/default/banks/test-bank/memories/recall" => (200, json!({"results": []}).to_string()),
+        _ => (404, "{}".to_string()),
+    })
+    .await;
+    let memory = memory_for(&fx, &server.base, &cwd, json!({"retainSessions": true}));
+
+    let _ = memory::fetch(&memory, "prompt", AutoInject::Reflect)
+        .await
+        .outcome;
+    let _ = memory::fetch(&memory, "prompt", AutoInject::Recall)
+        .await
+        .outcome;
+    let pending = vec![memory::MemoryMessage {
+        id: "zs-1".to_string(),
+        role: "user".to_string(),
+        content: "hello".to_string(),
+        timestamp: None,
+    }];
+    // 404 on the sessions API falls through to the retain request.
+    let _ = memory::writeback(&memory, "s-1", &pending, false).await;
+
+    let records = timing::read();
+    let ops: Vec<timing::Op> = records.iter().map(|record| record.op).collect();
+    assert_eq!(
+        ops,
+        vec![
+            timing::Op::Reflect,
+            timing::Op::Recall,
+            timing::Op::SessionAppend,
+            timing::Op::Retain,
+        ]
+    );
+    assert_eq!(records[0].outcome, timing::Outcome::Ok);
+    assert_eq!(records[0].timeout_ms, 15_000);
+    assert_eq!(records[1].outcome, timing::Outcome::Ok);
+    assert_eq!(records[1].timeout_ms, 5_000);
+    assert_eq!(records[2].outcome, timing::Outcome::Http { status: 404 });
+    assert_eq!(records[3].outcome, timing::Outcome::Http { status: 404 });
+    assert_eq!(records[3].timeout_ms, 15_000);
+}
+
+#[tokio::test]
+async fn a_timed_out_request_is_recorded_as_a_timeout() {
+    let fx = Fixture::new();
+    let cwd = dir(&fx, "proj");
+    // A listener that accepts and never answers: only the client's own timeout
+    // ends the request.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let held = Arc::new(StdMutex::new(Vec::new()));
+    let collector = held.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            collector.lock().unwrap().push(socket);
+        }
+    });
+    let memory = memory_for(
+        &fx,
+        &format!("http://{addr}"),
+        &cwd,
+        json!({"reflectTimeoutMs": 80, "injectTimeoutMs": 80}),
+    );
+
+    let outcome = memory::fetch(&memory, "prompt", AutoInject::Reflect)
+        .await
+        .outcome;
+    assert!(matches!(outcome, FetchOutcome::Failed(_)), "{outcome:?}");
+
+    let records = timing::read();
+    let seen: Vec<(timing::Op, timing::Outcome)> = records
+        .iter()
+        .map(|record| (record.op, record.outcome.clone()))
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            (timing::Op::Reflect, timing::Outcome::Timeout),
+            (timing::Op::Recall, timing::Outcome::Timeout),
+        ]
+    );
+    assert_eq!(records[0].timeout_ms, 80);
+    assert!(records[0].ms >= 70, "{}", records[0].ms);
+    drop(held);
+}
+
+#[tokio::test]
+async fn fetch_reports_the_query_it_sent_and_a_reflect_fallback() {
+    let fx = Fixture::new();
+    let cwd = dir(&fx, "proj");
+    let server = fake_server(|request| match request.path.as_str() {
+        "/v1/default/banks/test-bank/reflect" => {
+            (200, json!({"text": "- a past decision"}).to_string())
+        }
+        _ => (404, "{}".to_string()),
+    })
+    .await;
+    let memory = memory_for(&fx, &server.base, &cwd, json!({}));
+    let fetched = memory::fetch(&memory, "fix the retry loop", AutoInject::Reflect).await;
+    assert!(matches!(fetched.outcome, FetchOutcome::Body(_)));
+    assert!(
+        fetched
+            .query
+            .contains("<goal>\nfix the retry loop\n</goal>")
+    );
+    assert!(fetched.failed_query.is_none());
+
+    // A reflect that fails hands the transcript both queries: the goal it
+    // asked and the recall that answered instead.
+    let failing = fake_server(|request| match request.path.as_str() {
+        "/v1/default/banks/test-bank/reflect" => (500, "{}".to_string()),
+        "/v1/default/banks/test-bank/memories/recall" => (
+            200,
+            json!({"results": [{"text": "remembered"}]}).to_string(),
+        ),
+        _ => (404, "{}".to_string()),
+    })
+    .await;
+    let memory = memory_for(&fx, &failing.base, &cwd, json!({}));
+    let fetched = memory::fetch(&memory, "fix the retry loop", AutoInject::Reflect).await;
+    assert!(matches!(fetched.outcome, FetchOutcome::Body(_)));
+    let goal = fetched.failed_query.as_deref().expect("the failed goal");
+    assert!(goal.contains("Report what this bank's history"), "{goal}");
+    assert_eq!(fetched.query, "fix the retry loop");
+}
+
+#[test]
+fn compaction_keeps_only_the_traces_whose_message_survived() {
+    let trace = |message_index: usize, summary: &str| crate::extras::memory::MemoryTrace {
+        message_index,
+        summary: summary.to_string(),
+        ms: 10,
+        artifact: crate::extras::memory::TraceArtifact {
+            path: "/tmp/detail.txt".to_string(),
+            bytes: 4,
+            preview: "text".to_string(),
+        },
+    };
+    let mut state = MemoryState::default();
+    state.traces.push(trace(0, "dropped"));
+    state.traces.push(trace(2, "dropped too"));
+    state.traces.push(trace(4, "kept"));
+    state.traces.push(trace(7, "kept later"));
+    // Compaction replaces messages `..3` with one summary message at index 0.
+    state.reindex(3);
+    assert_eq!(
+        state
+            .traces
+            .iter()
+            .map(|trace| (trace.message_index, trace.summary.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(2, "kept"), (5, "kept later")]
+    );
 }
