@@ -194,9 +194,22 @@ impl Config {
     }
 
     pub fn known_context_window(&self, provider: &str, model_id: &str) -> Option<u64> {
-        if let Some(cw) = self.context_window {
-            return Some(cw);
+        let known = self.model_context_window(provider, model_id);
+        match (self.context_window, known) {
+            // A configured value caps the model's window, never raises it: a
+            // larger request fails at the provider, after compaction was
+            // already given the wrong budget.
+            (Some(cap), Some(known)) => Some(cap.min(known)),
+            // Nothing describes this model, so the configured value is the
+            // only number there is.
+            (Some(cap), None) => Some(cap),
+            (None, known) => known,
         }
+    }
+
+    /// The window discovery or the baked catalog reports, ignoring the
+    /// `context_window` cap.
+    fn model_context_window(&self, provider: &str, model_id: &str) -> Option<u64> {
         if self.use_live_model_catalog.unwrap_or(true)
             && let Some(window) = crate::model_discovery::capabilities(provider, model_id)
                 .and_then(|caps| caps.effective_window())

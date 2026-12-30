@@ -171,13 +171,26 @@ fn catalog_context_window_none_for_unknown() {
 }
 
 #[test]
-fn resolve_context_window_prefers_config_pin_over_catalog() {
+fn resolve_context_window_caps_known_model_and_never_raises_it() {
     let cfg: Config = serde_json::from_str(r#"{ "context_window": 128000 }"#).unwrap();
     assert_eq!(
         cfg.resolve_context_window("openrouter", "deepseek/deepseek-v4-pro"),
         128_000
     );
-    // Without a pin, the catalog's 1M wins.
+    // A cap above the model's window cannot raise it: the provider would
+    // reject the request after compaction had already used the larger budget.
+    let raised: Config = serde_json::from_str(r#"{ "context_window": 2000000 }"#).unwrap();
+    assert_eq!(
+        raised.resolve_context_window("openrouter", "deepseek/deepseek-v4-pro"),
+        1_048_576
+    );
+    // A model no catalog describes keeps the configured value: there is
+    // nothing to cap it against.
+    assert_eq!(
+        raised.resolve_context_window("ollama", "llama3.1"),
+        2_000_000
+    );
+    // Without a cap, the catalog's 1M wins.
     let cfg = Config::default();
     assert_eq!(
         cfg.resolve_context_window("openrouter", "deepseek/deepseek-v4-pro"),

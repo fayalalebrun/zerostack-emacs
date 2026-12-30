@@ -149,7 +149,10 @@ The catalog stores total `context` and, when published, a separate `input`
 ceiling. zerostack uses the smaller value for budgeting: Luna's total window is
 1,050,000 but its input ceiling is 922,000; Hy3's are 256,000 and 192,000.
 The configured response reserve is still subtracted before auto-compaction.
-An explicit `context_window` configuration overrides catalog lookup.
+An explicit `context_window` configuration caps these limits. It cannot raise
+them: a request above the model's window would fail at the provider after
+compaction had already been given the larger budget. Models with no catalog
+entry keep the configured value.
 
 `M-x zerostack-refresh-models` retains these limits for known models; unknown IDs still use
 the 128,000-token fallback unless configured explicitly. Restart and resume
