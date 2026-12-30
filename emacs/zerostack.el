@@ -3930,9 +3930,10 @@ addEventListener('message',e=>{
              (when (and ready-hook (buffer-live-p chat))
                (with-current-buffer chat
                  (remove-hook 'pre-redisplay-functions ready-hook t)))
-             ;; Stop scripts and animations in unpublished documents.
+             ;; Previews and failed renders are never displayed. Kill their
+             ;; WebKit view so it does not keep a process and GPU contexts alive.
              (when (and widget (or (not render) (eq field :error)))
-               (ignore-errors (xwidget-webkit-goto-uri widget "about:blank")))
+               (ignore-errors (kill-xwidget widget)))
              (when (buffer-live-p chat)
                (with-current-buffer chat
                  (when (eq proc zerostack--process)
