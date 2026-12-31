@@ -322,6 +322,9 @@ status carries the same `:title`.
 Compaction completion events include the post-compaction `:tokens` and
 `:context-window` values. End-of-turn automatic compaction immediately continues
 the same agent turn from the compacted session instead of entering the idle state.
+A user-initiated `(compact ...)` has no continuation after it finishes and leaves
+the session marked for attention, like a completed turn. Re-rendering an open
+session with `(render ...)` does not dismiss that mark; only `(attach ...)` does.
 
 When a loop is active, one-off `(prompt ...)` commands are rejected until the loop
 is stopped. Loop events are broadcast as ordinary protocol events:
@@ -630,8 +633,9 @@ The snapshot shape is:
 ```
 
 `:needs-attention` in each machine snapshot lists that machine's sessions that
-completed a native Emacs turn since they were last opened, and sessions waiting
-for a permission decision or an answer to an agent question. The Emacs board
+completed a native Emacs turn since they were last opened, sessions with a
+finished user-initiated compaction, and sessions waiting for a permission
+decision or an answer to an agent question. The Emacs board
 merges the local snapshot and every loaded remote snapshot into one global Needs
 attention queue above the machines. Each row keeps its host, so opening,
 dismissing, stopping or trashing it acts on the owning machine even while that

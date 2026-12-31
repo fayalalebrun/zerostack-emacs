@@ -1754,7 +1754,12 @@ mod imp {
         const BACKFILL_CHUNK_LINES: usize = 400;
 
         crate::startup_profile::mark("emacs:attach_start");
-        dismiss_attention_marker(server).await;
+        // Rendering an already-open session does not open it. A
+        // user-initiated compaction leaves the session waiting for the user
+        // and then asks for a fresh render, which must keep the mark.
+        if cmd.name == "attach" {
+            dismiss_attention_marker(server).await;
+        }
         if let Some(cols) = usize_arg(cmd, "cols") {
             server.mutable.lock().await.cols = cols.max(20);
         }
@@ -12254,6 +12259,39 @@ mod imp {
                     .is_empty()
             );
             pump.abort();
+            let _ = std::fs::remove_dir_all(&registration.dir);
+        }
+
+        #[tokio::test]
+        async fn user_compaction_marks_attention_and_render_keeps_it() {
+            let (server, registration, listener) = test_server(Arc::default());
+            drop(listener);
+            let session_id = server.current_session_id().await;
+            let (out, _out_rx) = mpsc::channel(8);
+
+            let compact = parse_command("(compact :request 1)").unwrap();
+            handle_command(server.clone(), compact, &out).await;
+            assert!(
+                crate::extras::emacs_attention::list_in(&server.attention_root)
+                    .unwrap()
+                    .contains(&session_id)
+            );
+
+            let render = parse_command("(render :request 2 :cols 80)").unwrap();
+            handle_command(server.clone(), render, &out).await;
+            assert!(
+                crate::extras::emacs_attention::list_in(&server.attention_root)
+                    .unwrap()
+                    .contains(&session_id)
+            );
+
+            let attach = parse_command("(attach :request 3 :cols 80)").unwrap();
+            handle_command(server.clone(), attach, &out).await;
+            assert!(
+                crate::extras::emacs_attention::list_in(&server.attention_root)
+                    .unwrap()
+                    .is_empty()
+            );
             let _ = std::fs::remove_dir_all(&registration.dir);
         }
 
